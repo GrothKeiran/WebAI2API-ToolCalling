@@ -4,6 +4,7 @@
  */
 
 import { getErrorDetails } from './errors.js';
+import { createToolStreamFilter } from './tools/xmlParser.js';
 
 /**
  * 发送 JSON 响应
@@ -104,56 +105,373 @@ export function sendApiError(res, options) {
 
 /**
  * 构造 OpenAI 格式的聊天完成响应（非流式）
- * @param {string} content - 响应内容
+ * @param {string|null} content - 响应内容
  * @param {string} [modelName] - 模型名称
- * @param {string} [reasoningContent] - 思考/推理过程内容 (OpenAI o1 格式)
+ * @param {string|null} [reasoningContent] - 思考/推理过程内容 (OpenAI o1 格式)
+ * @param {object} [options] - 可选扩展参数
+ * @param {Array<object>} [options.toolCalls] - OpenAI 标准 tool_calls 数组
  * @returns {object} OpenAI 格式的响应对象
  */
-export function buildChatCompletion(content, modelName, reasoningContent) {
+export function buildChatCompletion(content, modelName, reasoningContent, options = {}) {
+    const hasToolCalls = Array.isArray(options?.toolCalls) && options.toolCalls.length > 0;
     const message = {
         role: 'assistant',
-        content: content
+        content: hasToolCalls ? (content || null) : content
     };
     if (reasoningContent) {
         message.reasoning_content = reasoningContent;
     }
+    if (hasToolCalls) {
+        message.tool_calls = options.toolCalls;
+    }
 
     return {
-        id: 'chatcmpl-' + Date.now(),
+        id: options?.id || ('chatcmpl-' + Date.now()),
         object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
+        created: options?.created || Math.floor(Date.now() / 1000),
         model: modelName || 'default-model',
         choices: [{
             index: 0,
             message,
-            finish_reason: 'stop'
+            finish_reason: hasToolCalls ? 'tool_calls' : 'stop'
         }]
     };
 }
 
 /**
  * 构造 OpenAI 格式的流式聊天完成响应块
- * @param {string} content - 响应内容
+ * @param {string|null|undefined} content - 响应内容
  * @param {string} [modelName] - 模型名称
  * @param {string|null} [finishReason='stop'] - 完成原因
- * @param {string} [reasoningContent] - 思考/推理过程内容 (OpenAI o1 格式)
+ * @param {string|null} [reasoningContent] - 思考/推理过程内容 (OpenAI o1 格式)
+ * @param {object} [options] - 可选扩展参数（用于标准分片流与 tool_calls 增量）
  * @returns {object} OpenAI 格式的流式响应块
  */
-export function buildChatCompletionChunk(content, modelName, finishReason = 'stop', reasoningContent) {
-    const delta = { content };
+export function buildChatCompletionChunk(content, modelName, finishReason = 'stop', reasoningContent, options = {}) {
+    const delta = {};
+    if (options?.role) {
+        delta.role = options.role;
+    }
+    if (content !== undefined && !options?.omitContent) {
+        delta.content = content;
+    }
     if (reasoningContent) {
         delta.reasoning_content = reasoningContent;
     }
+    if (Array.isArray(options?.toolCalls) && options.toolCalls.length > 0) {
+        delta.tool_calls = options.toolCalls;
+    }
 
     return {
-        id: 'chatcmpl-' + Date.now(),
+        id: options?.id || ('chatcmpl-' + Date.now()),
         object: 'chat.completion.chunk',
-        created: Math.floor(Date.now() / 1000),
+        created: options?.created || Math.floor(Date.now() / 1000),
         model: modelName || 'default-model',
         choices: [{
             index: 0,
             delta,
             finish_reason: finishReason
         }]
+    };
+}
+
+/**
+ * 以标准 OpenAI SSE 格式输出 tool_calls 响应序列
+ * @param {import('http').ServerResponse} res - HTTP 响应对象
+ * @param {object} params
+ * @param {string} [params.id]
+ * @param {number} [params.created]
+ * @param {string} [params.modelName]
+ * @param {string|null} [params.content] - 工具调用前的引导正文（可选）
+ * @param {string|null} [params.reasoningContent] - 思考过程（可选）
+ * @param {Array<object>} params.toolCalls - 标准 OpenAI tool_calls 数组
+ * @param {boolean} [params.skipRoleChunk=false] - 流式阶段已发过 role 首包时置 true
+ * @param {boolean} [params.skipContent=false] - 流式阶段已透传正文时置 true
+ * @param {boolean} [params.skipReasoning=false] - 流式阶段已透传思考块时置 true
+ */
+export function sendToolCallSse(res, {
+    id,
+    created,
+    modelName,
+    content = null,
+    reasoningContent = null,
+    toolCalls = [],
+    skipRoleChunk = false,
+    skipContent = false,
+    skipReasoning = false
+}) {
+    const chunkId = id || ('chatcmpl-' + Date.now());
+    const chunkCreated = created || Math.floor(Date.now() / 1000);
+    let roleSent = skipRoleChunk;
+
+    const sendRoleIfNeeded = () => {
+        if (roleSent) return;
+        roleSent = true;
+        sendSse(res, buildChatCompletionChunk('', modelName, null, null, {
+            id: chunkId,
+            created: chunkCreated,
+            role: 'assistant'
+        }));
+    };
+
+    if (reasoningContent && !skipReasoning) {
+        const chunkOpts = {
+            id: chunkId,
+            created: chunkCreated,
+            omitContent: true,
+            ...(roleSent ? {} : { role: 'assistant' })
+        };
+        roleSent = true;
+        sendSse(res, buildChatCompletionChunk(undefined, modelName, null, reasoningContent, chunkOpts));
+    }
+
+    if (content && !skipContent) {
+        const chunkOpts = {
+            id: chunkId,
+            created: chunkCreated,
+            ...(roleSent ? {} : { role: 'assistant' })
+        };
+        roleSent = true;
+        sendSse(res, buildChatCompletionChunk(content, modelName, null, null, chunkOpts));
+    }
+
+    sendRoleIfNeeded();
+
+    for (let i = 0; i < toolCalls.length; i++) {
+        const tc = toolCalls[i];
+        const fnName = tc?.function?.name || '';
+        const fnArgs = typeof tc?.function?.arguments === 'string'
+            ? tc.function.arguments
+            : JSON.stringify(tc?.function?.arguments || {});
+
+        // 1. 先发工具调用头（id / type / name / 空 arguments）
+        sendSse(res, buildChatCompletionChunk(undefined, modelName, null, null, {
+            id: chunkId,
+            created: chunkCreated,
+            omitContent: true,
+            toolCalls: [{
+                index: i,
+                id: tc.id,
+                type: 'function',
+                function: {
+                    name: fnName,
+                    arguments: ''
+                }
+            }]
+        }));
+
+        // 2. 再发参数载荷
+        if (fnArgs) {
+            sendSse(res, buildChatCompletionChunk(undefined, modelName, null, null, {
+                id: chunkId,
+                created: chunkCreated,
+                omitContent: true,
+                toolCalls: [{
+                    index: i,
+                    function: {
+                        arguments: fnArgs
+                    }
+                }]
+            }));
+        }
+    }
+
+    // 3. 发送 finish_reason: "tool_calls" 终结块 + [DONE]
+    sendSse(res, buildChatCompletionChunk(undefined, modelName, 'tool_calls', null, {
+        id: chunkId,
+        created: chunkCreated,
+        omitContent: true
+    }));
+    sendSseDone(res);
+}
+
+/**
+ * 创建带流式防泄漏/防抢答状态机的 SSE 输出控制器（仅工具调用流水线使用）
+ * - 支持逐块真流式适配器：正文实时透传，检测到 `<tool_call>` 前缀立即暂停并缓冲，
+ *   闭合 `</tool_call>` 后检测到伪造 `<tool_result>` 或多余复读立即截断；
+ * - 支持非流式整段返回适配器：在整段校验/清洗完毕后统一按 OpenAI 标准 SSE 输出。
+ *
+ * @param {import('http').ServerResponse} res
+ * @param {object} options
+ * @param {string} [options.modelName]
+ * @param {{mode: string, name?: string}} [options.toolChoice]
+ * @param {Function} [options.onFirstChunk] - 首次写出业务 SSE 数据块时回调（用于停止心跳）
+ * @param {Function} [options.onAbortStream] - 防抢答截断回调
+ */
+export function createToolSseStreamController(res, options = {}) {
+    const {
+        modelName,
+        toolChoice = { mode: 'auto' },
+        onFirstChunk = null,
+        onAbortStream = null
+    } = options;
+
+    const streamId = 'chatcmpl-' + Date.now();
+    const created = Math.floor(Date.now() / 1000);
+
+    let roleSent = false;
+    let firstChunkNotified = false;
+    let receivedAnyDelta = false;
+    let emittedReasoning = '';
+
+    const notifyFirstChunk = () => {
+        if (!firstChunkNotified) {
+            firstChunkNotified = true;
+            if (typeof onFirstChunk === 'function') {
+                onFirstChunk();
+            }
+        }
+    };
+
+    const filter = createToolStreamFilter({
+        toolChoice,
+        onTextDelta: (safeText) => {
+            if (!safeText || res.writableEnded) return;
+            notifyFirstChunk();
+            const chunkOpts = {
+                id: streamId,
+                created,
+                ...(roleSent ? {} : { role: 'assistant' })
+            };
+            roleSent = true;
+            sendSse(res, buildChatCompletionChunk(safeText, modelName, null, null, chunkOpts));
+        },
+        onAbortStream
+    });
+
+    return {
+        streamId,
+        created,
+
+        /**
+         * 推送思考块增量（与工具解析器严格隔离，直接透传 reasoning_content）
+         * @param {string} chunk
+         */
+        pushReasoningDelta(chunk) {
+            if (!chunk || typeof chunk !== 'string' || res.writableEnded) return;
+            receivedAnyDelta = true;
+            emittedReasoning += chunk;
+            notifyFirstChunk();
+            const chunkOpts = {
+                id: streamId,
+                created,
+                omitContent: true,
+                ...(roleSent ? {} : { role: 'assistant' })
+            };
+            roleSent = true;
+            sendSse(res, buildChatCompletionChunk(undefined, modelName, null, chunk, chunkOpts));
+        },
+
+        /**
+         * 推送正文增量（经状态机防泄漏/防抢答过滤）
+         * @param {string} chunk
+         */
+        pushContentDelta(chunk) {
+            if (!chunk || typeof chunk !== 'string') return;
+            receivedAnyDelta = true;
+            filter.push(chunk);
+        },
+
+        /**
+         * 适配器是否真实推送过流式分片
+         * @returns {boolean}
+         */
+        hasReceivedStreamDelta() {
+            return receivedAnyDelta;
+        },
+
+        /**
+         * 结束上游流采集并汇总缓冲结果
+         */
+        finishStream() {
+            const summary = filter.finish();
+            return {
+                ...summary,
+                hasStreamed: receivedAnyDelta,
+                roleSent,
+                emittedReasoning,
+                streamId,
+                created
+            };
+        },
+
+        /**
+         * 以标准 OpenAI tool_calls SSE 完成响应
+         */
+        completeWithToolCalls({ content = null, reasoningContent = null, toolCalls = [] }) {
+            notifyFirstChunk();
+            const alreadyEmittedText = filter.getEmittedText();
+            // 如果流式阶段已经透传了引导正文，不再重复发送 content
+            const skipContent = alreadyEmittedText.length > 0;
+            const skipReasoning = emittedReasoning.length > 0;
+
+            sendToolCallSse(res, {
+                id: streamId,
+                created,
+                modelName,
+                content,
+                reasoningContent,
+                toolCalls,
+                skipRoleChunk: roleSent,
+                skipContent,
+                skipReasoning
+            });
+        },
+
+        /**
+         * 以纯文本（或安全降级正文）SSE 完成响应
+         */
+        completeWithPlainText({ content = '', reasoningContent = null }) {
+            notifyFirstChunk();
+            const alreadyEmittedText = filter.getEmittedText();
+            const skipReasoning = emittedReasoning.length > 0;
+
+            if (reasoningContent && !skipReasoning) {
+                const opts = {
+                    id: streamId,
+                    created,
+                    omitContent: true,
+                    ...(roleSent ? {} : { role: 'assistant' })
+                };
+                roleSent = true;
+                sendSse(res, buildChatCompletionChunk(undefined, modelName, null, reasoningContent, opts));
+            }
+
+            if (alreadyEmittedText.length > 0) {
+                // 流式阶段已透传过部分/全部正文，仅补发尚未发出的残余（如无残余则发空 stop 终结块）
+                let remaining = '';
+                if (content && content.startsWith(alreadyEmittedText)) {
+                    remaining = content.slice(alreadyEmittedText.length);
+                }
+                if (remaining) {
+                    sendSse(res, buildChatCompletionChunk(remaining, modelName, null, null, {
+                        id: streamId,
+                        created
+                    }));
+                }
+                sendSse(res, buildChatCompletionChunk(undefined, modelName, 'stop', null, {
+                    id: streamId,
+                    created,
+                    omitContent: true
+                }));
+                sendSseDone(res);
+                return;
+            }
+
+            // 整段返回或 HOLD_ALL 模式：按标准 SSE 分发正文 + 终结块
+            const opts = {
+                id: streamId,
+                created,
+                ...(roleSent ? {} : { role: 'assistant' })
+            };
+            roleSent = true;
+            sendSse(res, buildChatCompletionChunk(content, modelName, null, null, opts));
+            sendSse(res, buildChatCompletionChunk(undefined, modelName, 'stop', null, {
+                id: streamId,
+                created,
+                omitContent: true
+            }));
+            sendSseDone(res);
+        }
     };
 }

@@ -194,6 +194,122 @@ function flattenInstancesToWorkers(instances, globalProxy) {
 }
 
 /**
+ * 解析布尔类型环境变量
+ * @param {string|undefined} value
+ * @returns {boolean|undefined}
+ */
+function parseEnvBoolean(value) {
+    if (value === undefined || value === null || value === '') return undefined;
+    const normalized = String(value).trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+    if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+    return undefined;
+}
+
+/**
+ * 归一化工具调用配置（确保旧版 config.yaml 缺省时安全启动，并支持环境变量覆盖关键密钥）
+ * @param {object|undefined} rawToolCalling - 原始 tool_calling 配置
+ * @param {NodeJS.ProcessEnv} [env=process.env] - 环境变量对象
+ * @returns {object} 归一化后的 tool_calling 配置
+ */
+export function normalizeToolCallingConfig(rawToolCalling, env = process.env) {
+    const raw = (rawToolCalling && typeof rawToolCalling === 'object') ? rawToolCalling : {};
+    const rawCleaner = (raw.fallback_cleaner && typeof raw.fallback_cleaner === 'object') ? raw.fallback_cleaner : {};
+    const rawRetry = (raw.silent_retry && typeof raw.silent_retry === 'object') ? raw.silent_retry : {};
+
+    const forceDisableWebTools = typeof raw.force_disable_web_tools === 'boolean'
+        ? raw.force_disable_web_tools
+        : true;
+
+    // 环境变量覆盖 fallback_cleaner 敏感密钥与端点
+    const envCleanerEnabled = parseEnvBoolean(
+        env.WEBAI_TOOL_CLEANER_ENABLED ?? env.TOOL_CALLING_FALLBACK_ENABLED
+    );
+    const envCleanerBaseUrl = (env.WEBAI_TOOL_CLEANER_BASE_URL ?? env.TOOL_CALLING_FALLBACK_BASE_URL ?? '').trim();
+    const envCleanerApiKey = (env.WEBAI_TOOL_CLEANER_API_KEY ?? env.TOOL_CALLING_FALLBACK_API_KEY ?? '').trim();
+    const envCleanerModel = (env.WEBAI_TOOL_CLEANER_MODEL ?? env.TOOL_CALLING_FALLBACK_MODEL ?? '').trim();
+    const rawEnvThinking = env.WEBAI_TOOL_CLEANER_ENABLE_THINKING ?? env.TOOL_CALLING_FALLBACK_ENABLE_THINKING;
+
+    let cleanerEnabled = typeof rawCleaner.enabled === 'boolean' ? rawCleaner.enabled : false;
+    if (envCleanerEnabled !== undefined) {
+        cleanerEnabled = envCleanerEnabled;
+    }
+
+    // enable_thinking 支持 boolean 或 null（null 表示不发送该字段由上游默认；未配置时默认 false 关闭思考提速）
+    let enableThinking = rawCleaner.enable_thinking === null
+        ? null
+        : (typeof rawCleaner.enable_thinking === 'boolean' ? rawCleaner.enable_thinking : false);
+    if (rawEnvThinking !== undefined && String(rawEnvThinking).trim() !== '') {
+        const lowerThinking = String(rawEnvThinking).trim().toLowerCase();
+        if (lowerThinking === 'auto' || lowerThinking === 'null') {
+            enableThinking = null;
+        } else {
+            const parsedThinking = parseEnvBoolean(rawEnvThinking);
+            if (parsedThinking !== undefined) {
+                enableThinking = parsedThinking;
+            }
+        }
+    }
+
+    const baseUrl = envCleanerBaseUrl || (typeof rawCleaner.base_url === 'string' ? rawCleaner.base_url.trim() : '');
+    const apiKey = envCleanerApiKey || (typeof rawCleaner.api_key === 'string' ? rawCleaner.api_key.trim() : '');
+    const model = envCleanerModel || (typeof rawCleaner.model === 'string' ? rawCleaner.model.trim() : '');
+    const systemPrompt = typeof rawCleaner.system_prompt === 'string' ? rawCleaner.system_prompt.trim() : '';
+    const runtimeSystemPrompt = typeof rawCleaner.runtime_system_prompt === 'string' ? rawCleaner.runtime_system_prompt.trim() : '';
+
+    let timeoutMs = 8000;
+    if (rawCleaner.timeout_ms !== undefined) {
+        const parsedTimeout = Number(rawCleaner.timeout_ms);
+        if (Number.isInteger(parsedTimeout) && parsedTimeout >= 500 && parsedTimeout <= 120000) {
+            timeoutMs = parsedTimeout;
+        } else {
+            logger.warn('配置器', `无效的 tool_calling.fallback_cleaner.timeout_ms: ${rawCleaner.timeout_ms}，使用默认值 8000`);
+        }
+    }
+
+    const silentRetryEnabled = typeof rawRetry.enabled === 'boolean' ? rawRetry.enabled : true;
+    let maxRetries = 1;
+    if (rawRetry.max_retries !== undefined) {
+        const parsedMaxRetries = Number(rawRetry.max_retries);
+        if (Number.isInteger(parsedMaxRetries) && parsedMaxRetries >= 0 && parsedMaxRetries <= 5) {
+            maxRetries = parsedMaxRetries;
+        } else {
+            logger.warn('配置器', `无效的 tool_calling.silent_retry.max_retries: ${rawRetry.max_retries}，使用默认值 1`);
+        }
+    }
+
+    if (cleanerEnabled && (!baseUrl || !model || !apiKey)) {
+        logger.warn('配置器', 'tool_calling.fallback_cleaner 已开启，但 base_url / api_key / model 不完整，慢通道将在运行时自动跳过');
+    }
+
+    return {
+        force_disable_web_tools: forceDisableWebTools,
+        fallback_cleaner: {
+            enabled: cleanerEnabled,
+            base_url: baseUrl,
+            api_key: apiKey,
+            model,
+            enable_thinking: enableThinking,
+            timeout_ms: timeoutMs,
+            ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+            ...(runtimeSystemPrompt ? { runtime_system_prompt: runtimeSystemPrompt } : {})
+        },
+        silent_retry: {
+            enabled: silentRetryEnabled,
+            max_retries: maxRetries
+        }
+    };
+}
+
+/**
+ * 重置配置缓存（供单元测试或重新加载使用）
+ */
+export function resetConfigCache() {
+    cachedConfig = null;
+    activeConfigPath = null;
+}
+
+/**
  * 加载并校验配置（只读）
  * @returns {object} 配置对象
  */
@@ -231,6 +347,13 @@ export function loadConfig() {
     if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error(`server.port 必须是 1-65535 范围内的整数，当前值: ${port}`);
     }
+    // 支持通过环境变量覆盖 server.auth，避免公开仓库或容器中明文落盘密钥
+    const envServerAuth = (process.env.WEBAI_SERVER_AUTH || process.env.WEBAI_AUTH_TOKEN || '').trim();
+    if (envServerAuth) {
+        config.server.auth = envServerAuth;
+        logger.info('配置器', '已通过环境变量覆盖 server.auth');
+    }
+
     // Auth Token 校验：允许留空，但输出安全警告
     if (!config.server.auth) {
         logger.warn('配置器', 'server.auth 未配置！API 和 WebUI 将无需认证即可访问！');
@@ -327,6 +450,9 @@ export function loadConfig() {
     if (hasGeminiBizWorker && !config.backend.adapter.gemini_biz?.entryUrl) {
         throw new Error('存在 gemini_biz 类型的 Worker，但 backend.adapter.gemini_biz.entryUrl 未配置');
     }
+
+    // 归一化工具调用配置（兼容旧版 config.yaml，未配置时采用安全默认值）
+    config.tool_calling = normalizeToolCallingConfig(config.tool_calling, process.env);
 
     // 设置日志级别
     if (config.logLevel) {

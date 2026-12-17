@@ -11,11 +11,13 @@ import {
     sendHeartbeat,
     sendApiError,
     buildChatCompletion,
-    buildChatCompletionChunk
+    buildChatCompletionChunk,
+    createToolSseStreamController
 } from './respond.js';
 import { ERROR_CODES } from './errors.js';
 import { incrementSuccess, incrementFailed } from '../utils/stats.js';
 import { createRecord, updateRecord, processResponseMedia } from '../utils/history.js';
+import { runToolCallingPipeline } from './tools/index.js';
 
 /**
  * @typedef {object} TaskContext
@@ -94,7 +96,18 @@ export function createQueueManager(queueConfig, callbacks) {
      * @param {TaskContext} task - 任务上下文
      */
     async function processTask(task) {
-        const { res, prompt, imagePaths, modelId, modelName, id, isStreaming, reasoning } = task;
+        const {
+            res,
+            prompt,
+            imagePaths,
+            modelId,
+            modelName,
+            id,
+            isStreaming,
+            reasoning,
+            toolContext,
+            disableWebTools
+        } = task;
         const startTime = Date.now();
 
         logger.info('服务器', '[队列] 开始处理任务', { id, remaining: queue.length });
@@ -116,10 +129,17 @@ export function createQueueManager(queueConfig, callbacks) {
 
         // 启动心跳（流式请求）
         let heartbeatInterval = null;
+        const stopHeartbeat = () => {
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+            }
+        };
+
         if (isStreaming) {
             heartbeatInterval = setInterval(() => {
                 if (res.writableEnded) {
-                    clearInterval(heartbeatInterval);
+                    stopHeartbeat();
                     return;
                 }
                 sendHeartbeat(res, keepaliveMode, modelName);
@@ -132,11 +152,142 @@ export function createQueueManager(queueConfig, callbacks) {
                 poolContext = await initBrowser(config);
             }
 
-            // 调用核心生图逻辑 (通过 Pool 分发)
+            // ============================================================
+            // 工具调用专用流水线（仅当请求携带 tools[] / functions[] 且为文本模型时触发）
+            // 普通聊天与生图/生视频请求完全走下方原有逻辑，零影响。
+            // ============================================================
+            if (toolContext) {
+                const streamController = isStreaming
+                    ? createToolSseStreamController(res, {
+                        modelName,
+                        toolChoice: toolContext.toolChoice,
+                        onFirstChunk: stopHeartbeat,
+                        onAbortStream: (reason) => {
+                            logger.info('工具调用', '[ToolCall] stream_truncated_fabrication', { id, reason });
+                        }
+                    })
+                    : null;
+
+                const generateMeta = {
+                    id,
+                    reasoning,
+                    disableWebTools: !!disableWebTools
+                };
+
+                if (streamController) {
+                    generateMeta.onDelta = (delta) => {
+                        if (delta?.reasoning) {
+                            streamController.pushReasoningDelta(delta.reasoning);
+                        }
+                        if (delta?.content) {
+                            streamController.pushContentDelta(delta.content);
+                        }
+                    };
+                }
+
+                const result = await generate(poolContext, prompt, imagePaths, modelId, generateMeta);
+
+                if (result.error) {
+                    stopHeartbeat();
+                    await incrementFailed();
+                    try {
+                        updateRecord(id, {
+                            status: 'failed',
+                            errorMessage: result.error,
+                            durationMs: Date.now() - startTime
+                        });
+                    } catch (e) {
+                        logger.debug('服务器', `更新历史记录失败: ${e.message}`);
+                    }
+                    sendApiError(res, {
+                        code: ERROR_CODES.GENERATION_FAILED,
+                        message: result.error,
+                        status: result.retryable ? 503 : 502,
+                        isStreaming
+                    });
+                    return;
+                }
+
+                // 若上游适配器推送过真流式增量，汇总状态机缓冲结果；否则直接使用整段 result
+                let initialResult = result;
+                if (streamController && streamController.hasReceivedStreamDelta()) {
+                    const streamSummary = streamController.finishStream();
+                    initialResult = {
+                        ...result,
+                        text: streamSummary.fullText || result.text || '',
+                        reasoning: result.reasoning || streamSummary.emittedReasoning || null
+                    };
+                }
+
+                // 执行快慢双通道 + 静默纠错重试闭环（心跳在非流式整段/静默重试期间保持保活）
+                const pipelineResult = await runToolCallingPipeline({
+                    initialResult,
+                    toolContext,
+                    toolConfig: config?.tool_calling,
+                    retryGenerate: async (retryPrompt, attempt) => {
+                        return await generate(poolContext, retryPrompt, imagePaths, modelId, {
+                            id,
+                            reasoning,
+                            disableWebTools: !!disableWebTools,
+                            silentRetryAttempt: attempt
+                        });
+                    },
+                    meta: { id, modelId, modelName }
+                });
+
+                stopHeartbeat();
+                await incrementSuccess();
+
+                const historyText = pipelineResult.mode === 'tool_calls'
+                    ? JSON.stringify({
+                        content: pipelineResult.content,
+                        tool_calls: pipelineResult.toolCalls
+                    })
+                    : (pipelineResult.content || '');
+
+                try {
+                    updateRecord(id, {
+                        status: 'success',
+                        responseText: historyText,
+                        reasoningContent: pipelineResult.reasoning || null,
+                        responseMedia: [],
+                        durationMs: Date.now() - startTime
+                    });
+                } catch (e) {
+                    logger.debug('服务器', `更新历史记录失败: ${e.message}`);
+                }
+
+                if (isStreaming) {
+                    if (pipelineResult.mode === 'tool_calls') {
+                        streamController.completeWithToolCalls({
+                            content: pipelineResult.content,
+                            reasoningContent: pipelineResult.reasoning,
+                            toolCalls: pipelineResult.toolCalls
+                        });
+                    } else {
+                        streamController.completeWithPlainText({
+                            content: pipelineResult.content || '',
+                            reasoningContent: pipelineResult.reasoning
+                        });
+                    }
+                    logger.info('服务器', '流式工具调用响应已结束', { id, mode: pipelineResult.mode, path: pipelineResult.path });
+                } else {
+                    const response = pipelineResult.mode === 'tool_calls'
+                        ? buildChatCompletion(pipelineResult.content, modelName, pipelineResult.reasoning, {
+                            toolCalls: pipelineResult.toolCalls
+                        })
+                        : buildChatCompletion(pipelineResult.content || '', modelName, pipelineResult.reasoning);
+                    sendJson(res, 200, response);
+                    logger.info('服务器', 'JSON 工具调用响应已发送', { id, mode: pipelineResult.mode, path: pipelineResult.path });
+                }
+                return;
+            }
+
+            // 调用核心生图/普通对话逻辑 (通过 Pool 分发，100% 原逻辑)
             const result = await generate(poolContext, prompt, imagePaths, modelId, { id, reasoning });
 
             // 清除心跳
-            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            stopHeartbeat();
 
             // 处理结果
             if (result.error) {
@@ -220,7 +371,7 @@ export function createQueueManager(queueConfig, callbacks) {
 
         } catch (err) {
             // 清除心跳
-            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            stopHeartbeat();
 
             // 记录失败统计和历史
             await incrementFailed();

@@ -19,36 +19,40 @@ const TARGET_URL = 'https://chat.deepseek.com/';
 const INPUT_SELECTOR = 'textarea';
 
 /**
- * 切换功能按钮状态
+ * 切换功能按钮状态（兼容中英文按钮名）
  * @param {import('playwright-core').Page} page - 页面对象
- * @param {string} buttonName - 按钮名称 (DeepThink / Search)
+ * @param {string|RegExp} buttonName - 按钮名称或正则 (DeepThink/深度思考、Search/联网搜索)
  * @param {boolean} targetState - 目标状态 (true=开启, false=关闭)
  * @param {object} meta - 日志元数据
  * @returns {Promise<boolean>} 是否成功切换
  */
 async function toggleButton(page, buttonName, targetState, meta = {}) {
+    const labelStr = buttonName instanceof RegExp ? buttonName.source : String(buttonName);
     try {
-        const btn = page.getByRole('button', { name: buttonName });
+        const btn = page.getByRole('button', { name: buttonName }).first();
         const btnCount = await btn.count();
         if (btnCount === 0) {
-            logger.debug('适配器', `未找到 ${buttonName} 按钮`, meta);
+            logger.debug('适配器', `未找到 ${labelStr} 按钮`, meta);
             return false;
         }
 
-        // 获取当前状态 (检查 class 是否包含 ds-toggle-button--selected)
-        const isSelected = await btn.evaluate(el => el.classList.contains('ds-toggle-button--selected'));
+        // 获取当前状态 (检查 class 是否包含 ds-toggle-button--selected 或 aria-pressed="true")
+        const isSelected = await btn.evaluate(el =>
+            el.classList.contains('ds-toggle-button--selected') ||
+            el.getAttribute('aria-pressed') === 'true'
+        );
 
         if (isSelected !== targetState) {
-            logger.info('适配器', `切换 ${buttonName}: ${isSelected} -> ${targetState}`, meta);
+            logger.info('适配器', `切换 ${labelStr}: ${isSelected} -> ${targetState}`, meta);
             await safeClick(page, btn, { bias: 'button' });
             await sleep(300, 500);
             return true;
         } else {
-            logger.debug('适配器', `${buttonName} 已是目标状态: ${targetState}`, meta);
+            logger.debug('适配器', `${labelStr} 已是目标状态: ${targetState}`, meta);
             return true;
         }
     } catch (e) {
-        logger.warn('适配器', `切换 ${buttonName} 失败: ${e.message}`, meta);
+        logger.warn('适配器', `切换 ${labelStr} 失败: ${e.message}`, meta);
         return false;
     }
 }
@@ -56,19 +60,27 @@ async function toggleButton(page, buttonName, targetState, meta = {}) {
 /**
  * 配置模型功能 (thinking / search)
  * @param {import('playwright-core').Page} page - 页面对象
- * @param {object} modelConfig - 模型配置
+ * @param {object|undefined} modelConfig - 模型配置
  * @param {object} meta - 日志元数据
  */
 async function configureModel(page, modelConfig, meta = {}) {
     const thinking = modelConfig?.thinking || false;
-    const search = modelConfig?.search || false;
+    const disableWebTools = meta?.disableWebTools === true;
+    // 工具调用模式开启 force_disable_web_tools 时，强制关闭 DeepSeek 网页端联网搜索
+    const search = disableWebTools ? false : (modelConfig?.search || false);
 
-    // 切换 DeepThink 状态
-    await toggleButton(page, 'DeepThink', thinking, meta);
-    await sleep(200, 400);
+    if (disableWebTools) {
+        logger.info('适配器', '工具调用模式: 强制关闭 DeepSeek 网页端 Search/联网搜索', meta);
+    }
+
+    // 切换 DeepThink 状态（仅在存在模型配置时调整思考开关）
+    if (modelConfig) {
+        await toggleButton(page, /DeepThink|深度思考/i, thinking, meta);
+        await sleep(200, 400);
+    }
 
     // 切换 Search 状态
-    await toggleButton(page, 'Search', search, meta);
+    await toggleButton(page, /Search|联网搜索/i, search, meta);
     await sleep(200, 400);
 }
 
@@ -107,9 +119,9 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             logger.debug('适配器', `模式切换异常 (部分账号可能无此入口): ${e.message}`, meta);
         }
 
-        // 2. 配置模型功能 (thinking / search)
+        // 2. 配置模型功能 (thinking / search；工具调用模式强制关闭 Search)
         const modelConfig = manifest.models.find(m => m.id === modelId);
-        if (modelConfig) {
+        if (modelConfig || meta?.disableWebTools === true) {
             await configureModel(page, modelConfig, meta);
         }
 
@@ -310,14 +322,14 @@ export const manifest = {
 
     // 模型列表
     models: [
-        { id: 'deepseek', imagePolicy: 'forbidden' },
-        { id: 'deepseek-thinking', imagePolicy: 'forbidden', thinking: true },
-        { id: 'deepseek-search', imagePolicy: 'forbidden', search: true },
-        { id: 'deepseek-thinking-search', imagePolicy: 'forbidden', thinking: true, search: true },
-        { id: 'deepseek-expert', imagePolicy: 'forbidden' },
-        { id: 'deepseek-thinking-expert', imagePolicy: 'forbidden', thinking: true },
-        { id: 'deepseek-search-expert', imagePolicy: 'forbidden', search: true },
-        { id: 'deepseek-thinking-search-expert', imagePolicy: 'forbidden', thinking: true, search: true },
+        { id: 'deepseek', imagePolicy: 'forbidden', type: 'text' },
+        { id: 'deepseek-thinking', imagePolicy: 'forbidden', type: 'text', thinking: true },
+        { id: 'deepseek-search', imagePolicy: 'forbidden', type: 'text', search: true },
+        { id: 'deepseek-thinking-search', imagePolicy: 'forbidden', type: 'text', thinking: true, search: true },
+        { id: 'deepseek-expert', imagePolicy: 'forbidden', type: 'text' },
+        { id: 'deepseek-thinking-expert', imagePolicy: 'forbidden', type: 'text', thinking: true },
+        { id: 'deepseek-search-expert', imagePolicy: 'forbidden', type: 'text', search: true },
+        { id: 'deepseek-thinking-search-expert', imagePolicy: 'forbidden', type: 'text', thinking: true, search: true },
     ],
 
     // 无需导航处理器

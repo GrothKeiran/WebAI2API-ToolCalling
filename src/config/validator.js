@@ -68,6 +68,14 @@ export function validateServerConfig(data) {
         errors.push('imageMarkdown 必须是布尔值');
     }
 
+    // 可选嵌套 tool_calling 校验
+    if (data.tool_calling !== undefined) {
+        const tcValidation = validateToolCallingConfig(data.tool_calling);
+        if (!tcValidation.valid) {
+            errors.push(...tcValidation.errors);
+        }
+    }
+
     return { valid: errors.length === 0, errors };
 }
 
@@ -289,6 +297,83 @@ export function validateAdaptersConfig(data) {
                 errors.push('gemini_biz.entryUrl 必须是字符串');
             } else if (data.gemini_biz.entryUrl && !data.gemini_biz.entryUrl.startsWith('https://')) {
                 errors.push('gemini_biz.entryUrl 必须以 https:// 开头');
+            }
+        }
+    }
+
+    return { valid: errors.length === 0, errors };
+}
+
+/**
+ * 校验 Tool Calling 配置
+ * @param {object} data - tool_calling 配置
+ * @returns {{valid: boolean, errors: string[]}}
+ */
+export function validateToolCallingConfig(data) {
+    const errors = [];
+
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+        return { valid: false, errors: ['tool_calling 必须是对象'] };
+    }
+
+    if (data.force_disable_web_tools !== undefined && typeof data.force_disable_web_tools !== 'boolean') {
+        errors.push('tool_calling.force_disable_web_tools 必须是布尔值');
+    }
+
+    if (data.fallback_cleaner !== undefined) {
+        const fc = data.fallback_cleaner;
+        if (typeof fc !== 'object' || fc === null || Array.isArray(fc)) {
+            errors.push('tool_calling.fallback_cleaner 必须是对象');
+        } else {
+            if (fc.enabled !== undefined && typeof fc.enabled !== 'boolean') {
+                errors.push('tool_calling.fallback_cleaner.enabled 必须是布尔值');
+            }
+            if (fc.base_url !== undefined) {
+                if (typeof fc.base_url !== 'string') {
+                    errors.push('tool_calling.fallback_cleaner.base_url 必须是字符串');
+                } else if (fc.base_url.trim() && !/^https?:\/\//i.test(fc.base_url.trim())) {
+                    errors.push('tool_calling.fallback_cleaner.base_url 必须以 http:// 或 https:// 开头');
+                }
+            }
+            if (fc.api_key !== undefined && typeof fc.api_key !== 'string') {
+                errors.push('tool_calling.fallback_cleaner.api_key 必须是字符串');
+            }
+            if (fc.model !== undefined && typeof fc.model !== 'string') {
+                errors.push('tool_calling.fallback_cleaner.model 必须是字符串');
+            }
+            if (fc.enable_thinking !== undefined && fc.enable_thinking !== null && typeof fc.enable_thinking !== 'boolean') {
+                errors.push('tool_calling.fallback_cleaner.enable_thinking 必须是布尔值或 null');
+            }
+            if (fc.system_prompt !== undefined && typeof fc.system_prompt !== 'string') {
+                errors.push('tool_calling.fallback_cleaner.system_prompt 必须是字符串');
+            }
+            if (fc.runtime_system_prompt !== undefined && typeof fc.runtime_system_prompt !== 'string') {
+                errors.push('tool_calling.fallback_cleaner.runtime_system_prompt 必须是字符串');
+            }
+            if (fc.timeout_ms !== undefined) {
+                if (typeof fc.timeout_ms !== 'number' || !Number.isInteger(fc.timeout_ms)) {
+                    errors.push('tool_calling.fallback_cleaner.timeout_ms 必须是整数');
+                } else if (fc.timeout_ms < 500 || fc.timeout_ms > 120000) {
+                    errors.push('tool_calling.fallback_cleaner.timeout_ms 必须在 500-120000 范围内');
+                }
+            }
+        }
+    }
+
+    if (data.silent_retry !== undefined) {
+        const sr = data.silent_retry;
+        if (typeof sr !== 'object' || sr === null || Array.isArray(sr)) {
+            errors.push('tool_calling.silent_retry 必须是对象');
+        } else {
+            if (sr.enabled !== undefined && typeof sr.enabled !== 'boolean') {
+                errors.push('tool_calling.silent_retry.enabled 必须是布尔值');
+            }
+            if (sr.max_retries !== undefined) {
+                if (typeof sr.max_retries !== 'number' || !Number.isInteger(sr.max_retries)) {
+                    errors.push('tool_calling.silent_retry.max_retries 必须是整数');
+                } else if (sr.max_retries < 0 || sr.max_retries > 5) {
+                    errors.push('tool_calling.silent_retry.max_retries 必须在 0-5 范围内');
+                }
             }
         }
     }

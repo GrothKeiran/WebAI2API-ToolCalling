@@ -38,10 +38,11 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     // Worker 已验证，直接解析模型配置
     const modelConfig = manifest.models.find(m => m.id === modelId);
     const { search } = modelConfig || {};
-    const targetUrl = search ? TARGET_URL_SEARCH : TARGET_URL;
+    const useSearch = meta?.disableWebTools === true ? false : !!search;
+    const targetUrl = useSearch ? TARGET_URL_SEARCH : TARGET_URL;
 
     try {
-        logger.info('适配器', `开启新会话... (搜索模式: ${!!search})`, meta);
+        logger.info('适配器', `开启新会话... (搜索模式: ${useSearch})`, meta);
         await gotoWithCheck(page, targetUrl);
 
         // 1. 等待输入框加载

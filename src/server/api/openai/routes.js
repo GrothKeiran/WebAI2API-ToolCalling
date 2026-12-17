@@ -22,7 +22,9 @@ export function createOpenAIRouter(context) {
         getModelType,
         tempDir,
         imageLimit,
-        queueManager
+        queueManager,
+        config,
+        fetchImpl
     } = context;
 
     /**
@@ -109,6 +111,8 @@ export function createOpenAIRouter(context) {
                 getSupportedModels: getModels,
                 getImagePolicy,
                 getModelType,
+                toolConfig: config?.tool_calling,
+                fetchImpl,
                 requestId,
                 logger
             });
@@ -122,10 +126,21 @@ export function createOpenAIRouter(context) {
                 return;
             }
 
-            const { prompt, imagePaths, modelId, modelName } = parseResult.data;
+            const {
+                prompt,
+                imagePaths,
+                modelId,
+                modelName,
+                toolContext,
+                disableWebTools
+            } = parseResult.data;
             const reasoning = data.reasoning === true;
 
-            logger.info('服务器', `[队列] 请求入队: ${prompt.slice(0, 100)}...`, { id: requestId, images: imagePaths.length });
+            logger.info('服务器', `[队列] 请求入队: ${prompt.slice(0, 100)}...`, {
+                id: requestId,
+                images: imagePaths.length,
+                ...(toolContext ? { toolCalling: true, tools: toolContext.tools.length, disableWebTools: !!disableWebTools } : {})
+            });
 
             // 加入队列
             queueManager.addTask({
@@ -137,7 +152,9 @@ export function createOpenAIRouter(context) {
                 modelName,
                 id: requestId,
                 isStreaming,
-                reasoning
+                reasoning,
+                toolContext,
+                disableWebTools
             });
 
         } catch (err) {

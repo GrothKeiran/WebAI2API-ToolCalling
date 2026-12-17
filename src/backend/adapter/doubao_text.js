@@ -11,7 +11,8 @@ import {
 import {
     normalizePageError,
     waitForInput,
-    gotoWithCheck
+    gotoWithCheck,
+    disableWebToolToggles
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
@@ -83,6 +84,11 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
             await safeClick(page, menuItem, { bias: 'button' });
             await sleep(600, 1000); // 留出充足时间等待模型选择浮窗自动关闭，防止遮挡上传图标
+        }
+
+        // 2.5 工具调用模式：强制关闭豆包网页端联网搜索/深度研究/画布等内置工具
+        if (meta?.disableWebTools === true) {
+            await disableWebToolToggles(page, { containerSelector: '#input-engine-container' }, meta);
         }
 
         // 3. 上传图片 (如果有)

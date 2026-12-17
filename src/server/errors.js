@@ -37,6 +37,8 @@ export const ERROR_CODES = {
     TOO_MANY_IMAGES: 'TOO_MANY_IMAGES',
     /** 模型无效/后端不支持 */
     INVALID_MODEL: 'INVALID_MODEL',
+    /** 工具定义或 tool_choice 参数无效 */
+    INVALID_TOOLS: 'INVALID_TOOLS',
     /** 该模型需要参考图 */
     IMAGE_REQUIRED: 'IMAGE_REQUIRED',
     /** 该模型不支持图片输入 */
@@ -86,6 +88,11 @@ const ERROR_DETAILS = {
     },
     [ERROR_CODES.INVALID_MODEL]: {
         message: '模型无效/后端不支持',
+        status: 400,
+        type: ERROR_TYPES.INVALID_REQUEST,
+    },
+    [ERROR_CODES.INVALID_TOOLS]: {
+        message: 'tools 或 tool_choice 参数无效',
         status: 400,
         type: ERROR_TYPES.INVALID_REQUEST,
     },

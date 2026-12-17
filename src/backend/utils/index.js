@@ -30,6 +30,7 @@ export {
     tryGotoWithCheck,
     waitApiResponse,
     scrollToElement,
+    disableWebToolToggles,
 } from './page.js';
 
 // 错误归一化

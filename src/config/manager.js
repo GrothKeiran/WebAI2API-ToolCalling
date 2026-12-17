@@ -331,3 +331,68 @@ export function savePoolConfig(data) {
 
     writeConfig(config);
 }
+
+/**
+ * 获取工具调用配置
+ * @returns {object}
+ */
+export function getToolCallingConfig() {
+    const config = readRawConfig();
+    const tc = config.tool_calling || {};
+    const fc = tc.fallback_cleaner || {};
+    const sr = tc.silent_retry || {};
+
+    return {
+        force_disable_web_tools: tc.force_disable_web_tools !== false,
+        fallback_cleaner: {
+            enabled: fc.enabled === true,
+            base_url: fc.base_url || '',
+            api_key: fc.api_key || '',
+            model: fc.model || '',
+            enable_thinking: fc.enable_thinking === null ? null : (fc.enable_thinking === true),
+            timeout_ms: fc.timeout_ms ?? 8000,
+            ...(typeof fc.system_prompt === 'string' && fc.system_prompt ? { system_prompt: fc.system_prompt } : {}),
+            ...(typeof fc.runtime_system_prompt === 'string' && fc.runtime_system_prompt ? { runtime_system_prompt: fc.runtime_system_prompt } : {})
+        },
+        silent_retry: {
+            enabled: sr.enabled !== false,
+            max_retries: sr.max_retries ?? 1
+        }
+    };
+}
+
+/**
+ * 保存工具调用配置
+ * @param {object} data - 工具调用配置
+ */
+export function saveToolCallingConfig(data) {
+    const config = readRawConfig();
+
+    if (!config.tool_calling) config.tool_calling = {};
+
+    if (data.force_disable_web_tools !== undefined) {
+        config.tool_calling.force_disable_web_tools = data.force_disable_web_tools;
+    }
+
+    if (data.fallback_cleaner) {
+        if (!config.tool_calling.fallback_cleaner) config.tool_calling.fallback_cleaner = {};
+        const fc = data.fallback_cleaner;
+        if (fc.enabled !== undefined) config.tool_calling.fallback_cleaner.enabled = fc.enabled;
+        if (fc.base_url !== undefined) config.tool_calling.fallback_cleaner.base_url = fc.base_url;
+        if (fc.api_key !== undefined) config.tool_calling.fallback_cleaner.api_key = fc.api_key;
+        if (fc.model !== undefined) config.tool_calling.fallback_cleaner.model = fc.model;
+        if (fc.enable_thinking !== undefined) config.tool_calling.fallback_cleaner.enable_thinking = fc.enable_thinking;
+        if (fc.system_prompt !== undefined) config.tool_calling.fallback_cleaner.system_prompt = fc.system_prompt;
+        if (fc.runtime_system_prompt !== undefined) config.tool_calling.fallback_cleaner.runtime_system_prompt = fc.runtime_system_prompt;
+        if (fc.timeout_ms !== undefined) config.tool_calling.fallback_cleaner.timeout_ms = fc.timeout_ms;
+    }
+
+    if (data.silent_retry) {
+        if (!config.tool_calling.silent_retry) config.tool_calling.silent_retry = {};
+        const sr = data.silent_retry;
+        if (sr.enabled !== undefined) config.tool_calling.silent_retry.enabled = sr.enabled;
+        if (sr.max_retries !== undefined) config.tool_calling.silent_retry.max_retries = sr.max_retries;
+    }
+
+    writeConfig(config);
+}

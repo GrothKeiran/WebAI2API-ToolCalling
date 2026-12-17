@@ -146,8 +146,8 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         logger.debug('适配器', '已启用请求拦截', meta);
         await page.unroute('**/*').catch(() => { });
 
-        // 判断是否为 grounding 模式
-        const isGrounding = modelId.endsWith('-grounding');
+        // 判断是否为 grounding 模式（工具调用模式开启 disableWebTools 时强制关闭 Grounding）
+        const isGrounding = meta?.disableWebTools === true ? false : modelId.endsWith('-grounding');
         // 从 models 列表中查找对应的 codeName
         const modelConfig = manifest.models.find(m => m.id === modelId);
         const baseCodeName = modelConfig?.codeName || modelId;

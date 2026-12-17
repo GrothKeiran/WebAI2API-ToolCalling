@@ -5,6 +5,7 @@
 
 import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random } from '../engine/utils.js';
 import { TIMEOUTS } from '../../utils/constants.js';
+import { logger } from '../../utils/logger.js';
 
 // ==========================================
 // 页面认证锁
@@ -361,5 +362,94 @@ export function waitApiResponse(page, options = {}) {
     promise.catch(() => {});
 
     return promise;
+}
+
+/**
+ * 强制关闭网页端已激活的内置工具按钮（如联网搜索 / Search / 深度研究 / 画布等）
+ * 仅在工具调用模式且 meta.disableWebTools === true 时由文本适配器调用。
+ * 容错设计：若页面未启用任何内置工具或元素结构变更，静默跳过绝不阻断正常发送。
+ *
+ * @param {import('playwright-core').Page} page - Playwright 页面对象
+ * @param {object} [options={}]
+ * @param {string} [options.containerSelector='body'] - 限定扫描区域选择器
+ * @param {RegExp} [options.labelPattern] - 匹配需要关闭的内置工具名称正则
+ * @param {RegExp} [options.deselectPattern] - 匹配可取消/移除已选工具芯片的按钮正则
+ * @param {object} [meta={}] - 日志元数据
+ * @returns {Promise<number>} 成功关闭的工具数量
+ */
+export async function disableWebToolToggles(page, options = {}, meta = {}) {
+    if (!page || !isPageValid(page)) return 0;
+
+    const {
+        containerSelector = 'body',
+        labelPattern = /\b(search|web\s*search|deep\s*research|canvas|create\s*image|code\s*interpreter)\b|联网搜索|联网|网络搜索|深度研究|画布|AI\s*搜索|代码解释器/i,
+        deselectPattern = /(?:deselect|remove|close|clear|取消|关闭).*(?:search|research|canvas|image|联网|搜索|研究|画布)/i
+    } = options;
+
+    let disabledCount = 0;
+
+    try {
+        // 1. 先检查带“取消/移除已选工具”语义的独立芯片关闭按钮
+        const deselectBtns = page.locator(containerSelector).locator('button[aria-label], [role="button"][aria-label]');
+        const deselectTotal = await deselectBtns.count().catch(() => 0);
+        for (let i = 0; i < Math.min(deselectTotal, 40); i++) {
+            const btn = deselectBtns.nth(i);
+            const ariaLabel = await btn.getAttribute('aria-label').catch(() => '') || '';
+            if (!deselectPattern.test(ariaLabel)) continue;
+            const visible = await btn.isVisible().catch(() => false);
+            if (!visible) continue;
+            try {
+                logger.info('适配器', `工具调用模式: 取消网页内置工具芯片 "${ariaLabel}"`, meta);
+                await safeClick(page, btn, { bias: 'button', timeout: 3000, waitStable: false });
+                await sleep(200, 350);
+                disabledCount++;
+            } catch (e) {
+                logger.debug('适配器', `取消内置工具芯片失败 (${ariaLabel}): ${e.message}`, meta);
+            }
+        }
+
+        // 2. 检查处于激活/选中状态的切换按钮（aria-pressed / aria-checked / data-state / active class）
+        const toggleButtons = page.locator(containerSelector).locator('button, [role="button"], [role="switch"]');
+        const toggleTotal = await toggleButtons.count().catch(() => 0);
+        for (let i = 0; i < Math.min(toggleTotal, 60); i++) {
+            const btn = toggleButtons.nth(i);
+            const info = await btn.evaluate((el) => {
+                const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.innerText || el.textContent || ''}`.trim();
+                const ariaPressed = el.getAttribute('aria-pressed');
+                const ariaChecked = el.getAttribute('aria-checked');
+                const dataState = (el.getAttribute('data-state') || '').toLowerCase();
+                const dataSelected = el.getAttribute('data-selected');
+                const cls = typeof el.className === 'string' ? el.className : '';
+                const isActive =
+                    ariaPressed === 'true' ||
+                    ariaChecked === 'true' ||
+                    dataSelected === 'true' ||
+                    dataState === 'on' ||
+                    dataState === 'checked' ||
+                    dataState === 'active' ||
+                    /(?:^|[\s_-])(selected|active|checked|pressed|toggled|enabled)(?:$|[\s_-])/i.test(cls);
+                return { label, isActive };
+            }).catch(() => null);
+
+            if (!info || !info.isActive || !info.label) continue;
+            if (!labelPattern.test(info.label)) continue;
+
+            const visible = await btn.isVisible().catch(() => false);
+            if (!visible) continue;
+
+            try {
+                logger.info('适配器', `工具调用模式: 强制关闭网页内置工具 "${info.label.slice(0, 40)}"`, meta);
+                await safeClick(page, btn, { bias: 'button', timeout: 3000, waitStable: false });
+                await sleep(200, 350);
+                disabledCount++;
+            } catch (e) {
+                logger.debug('适配器', `关闭内置工具失败 (${info.label}): ${e.message}`, meta);
+            }
+        }
+    } catch (err) {
+        logger.debug('适配器', `扫描网页内置工具按钮异常（已忽略）: ${err.message}`, meta);
+    }
+
+    return disabledCount;
 }
 

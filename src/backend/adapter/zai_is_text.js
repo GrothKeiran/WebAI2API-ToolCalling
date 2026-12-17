@@ -17,7 +17,8 @@ import {
     unlockPageAuth,
     isPageAuthLocked,
     waitForInput,
-    gotoWithCheck
+    gotoWithCheck,
+    disableWebToolToggles
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
@@ -148,6 +149,11 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         // 1. 等待输入框加载
         logger.debug('适配器', '正在寻找输入框...', meta);
         await waitForInput(page, INPUT_SELECTOR, { click: false });
+
+        // 1.5 工具调用模式：强制关闭 zAI 网页端 Web Search / Code Interpreter 等内置工具
+        if (meta?.disableWebTools === true) {
+            await disableWebToolToggles(page, {}, meta);
+        }
 
         // 2. 上传图片 (如果有多张图片，会一张一张上传，每次都是 v1/files POST 请求)
         if (imgPaths && imgPaths.length > 0) {
@@ -356,23 +362,23 @@ export const manifest = {
 
     // 模型列表 - 文本生成模型
     models: [
-        { id: 'glm-4.6', codeName: 'GLM 4.6', imagePolicy: 'optional' },
-        { id: 'gemini-3-pro-preview', codeName: 'Gemini 3 Pro Preview', imagePolicy: 'optional' },
-        { id: 'gemini-2.5-pro', codeName: 'Gemini 2.5 Pro', imagePolicy: 'optional' },
-        { id: 'gemini-3-flash-preview', codeName: 'Gemini 3 Flash Preview', imagePolicy: 'optional' },
-        { id: 'claude-sonnet-4.5', codeName: 'Claude Sonnet 4.5', imagePolicy: 'optional' },
-        { id: 'claude-sonnet-4', codeName: 'Claude Sonnet 4', imagePolicy: 'optional' },
-        { id: 'claude-haiku-4.5', codeName: 'Claude Haiku 4.5', imagePolicy: 'optional' },
-        { id: 'gpt-5.1', codeName: 'GPT-5.1', imagePolicy: 'optional' },
-        { id: 'gpt-5', codeName: 'GPT-5', imagePolicy: 'optional' },
-        { id: 'gpt-4.1', codeName: 'GPT-4.1', imagePolicy: 'optional' },
-        { id: 'gpt-5.2', codeName: 'GPT-5.2 Chat', imagePolicy: 'optional' },
-        { id: 'o3-high', codeName: 'o3-high', imagePolicy: 'optional' },
-        { id: 'o3-mini', codeName: 'o3-mini', imagePolicy: 'optional' },
-        { id: 'o4-mini', codeName: 'o4-mini', imagePolicy: 'optional' },
-        { id: 'grok-4.1-fast', codeName: 'Grok 4.1 Fast', imagePolicy: 'optional' },
-        { id: 'grok-4', codeName: 'Grok 4', imagePolicy: 'optional' },
-        { id: 'kimi-k2-thinking', codeName: 'Kimi K2 Thinking', imagePolicy: 'optional' },
+        { id: 'glm-4.6', codeName: 'GLM 4.6', imagePolicy: 'optional', type: 'text' },
+        { id: 'gemini-3-pro-preview', codeName: 'Gemini 3 Pro Preview', imagePolicy: 'optional', type: 'text' },
+        { id: 'gemini-2.5-pro', codeName: 'Gemini 2.5 Pro', imagePolicy: 'optional', type: 'text' },
+        { id: 'gemini-3-flash-preview', codeName: 'Gemini 3 Flash Preview', imagePolicy: 'optional', type: 'text' },
+        { id: 'claude-sonnet-4.5', codeName: 'Claude Sonnet 4.5', imagePolicy: 'optional', type: 'text' },
+        { id: 'claude-sonnet-4', codeName: 'Claude Sonnet 4', imagePolicy: 'optional', type: 'text' },
+        { id: 'claude-haiku-4.5', codeName: 'Claude Haiku 4.5', imagePolicy: 'optional', type: 'text' },
+        { id: 'gpt-5.1', codeName: 'GPT-5.1', imagePolicy: 'optional', type: 'text' },
+        { id: 'gpt-5', codeName: 'GPT-5', imagePolicy: 'optional', type: 'text' },
+        { id: 'gpt-4.1', codeName: 'GPT-4.1', imagePolicy: 'optional', type: 'text' },
+        { id: 'gpt-5.2', codeName: 'GPT-5.2 Chat', imagePolicy: 'optional', type: 'text' },
+        { id: 'o3-high', codeName: 'o3-high', imagePolicy: 'optional', type: 'text' },
+        { id: 'o3-mini', codeName: 'o3-mini', imagePolicy: 'optional', type: 'text' },
+        { id: 'o4-mini', codeName: 'o4-mini', imagePolicy: 'optional', type: 'text' },
+        { id: 'grok-4.1-fast', codeName: 'Grok 4.1 Fast', imagePolicy: 'optional', type: 'text' },
+        { id: 'grok-4', codeName: 'Grok 4', imagePolicy: 'optional', type: 'text' },
+        { id: 'kimi-k2-thinking', codeName: 'Kimi K2 Thinking', imagePolicy: 'optional', type: 'text' },
     ],
 
     // 导航处理器

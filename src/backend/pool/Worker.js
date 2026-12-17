@@ -589,7 +589,14 @@ export class Worker {
                 }
             }
         } else {
-            return registry.getImagePolicy(this.type, modelKey);
+            let actualModel = modelKey;
+            if (typeof modelKey === 'string' && modelKey.includes('/')) {
+                const [specifiedType, rest] = modelKey.split('/', 2);
+                if (specifiedType === this.type) {
+                    actualModel = rest;
+                }
+            }
+            return registry.getImagePolicy(this.type, actualModel);
         }
 
         // 宽松策略：只要有一个 optional 就返回 optional
@@ -617,7 +624,14 @@ export class Worker {
             }
             return 'image';
         } else {
-            return registry.getModelType(this.type, modelKey);
+            let actualModel = modelKey;
+            if (typeof modelKey === 'string' && modelKey.includes('/')) {
+                const [specifiedType, rest] = modelKey.split('/', 2);
+                if (specifiedType === this.type) {
+                    actualModel = rest;
+                }
+            }
+            return registry.getModelType(this.type, actualModel);
         }
     }
 

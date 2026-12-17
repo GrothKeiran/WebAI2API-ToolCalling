@@ -1,0 +1,12 @@
+node_modules
+data
+camoufox
+.git
+.github
+test
+tests
+.tmp-verify-tests
+.pnpm-store*
+.pnpm-cache*
+*.log
+config.yaml

@@ -1,0 +1,1179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import yaml from 'yaml';
+
+import { normalizeToolCallingConfig } from '../src/config/index.js';
+import { validateToolCallingConfig, validateServerConfig } from '../src/config/validator.js';
+import {
+    hasToolDefinitions,
+    sanitizeJsonSchemaNode,
+    sanitizeToolDefinition,
+    normalizeToolDefinitions,
+    formatToolsAsTypeScript,
+    parseXmlToolCalls,
+    validateToolCalls,
+    createToolStreamFilter,
+    buildToolConversationPrompt,
+    TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT,
+    isUnsupportedThinkingParamError,
+    isUnsupportedJsonSchemaError,
+    repairToolDefinitionsWithSmallModel,
+    cleanToolCallsWithSmallModel,
+    verifyCleanedCallsAgainstRawOutput,
+    runToolCallingPipeline
+} from '../src/server/tools/index.js';
+import { parseRequest } from '../src/server/api/openai/parse.js';
+import { createToolSseStreamController } from '../src/server/respond.js';
+import { createQueueManager } from '../src/server/queue.js';
+import { createOpenAIRouter } from '../src/server/api/openai/routes.js';
+import { registry } from '../src/backend/registry.js';
+import { Worker } from '../src/backend/pool/Worker.js';
+import { disableWebToolToggles } from '../src/backend/utils/page.js';
+
+const SAMPLE_TOOLS = [
+    {
+        type: 'function',
+        function: {
+            name: 'write_file',
+            description: 'Write raw code content to a file path on disk.',
+            parameters: {
+                type: 'object',
+                required: ['path', 'content', 'overwrite'],
+                properties: {
+                    path: { type: 'string', description: 'Target file path' },
+                    content: { type: 'string', description: 'Raw file contents' },
+                    overwrite: { type: 'boolean', description: 'Whether to overwrite existing file' },
+                    line_limit: { type: 'integer', description: 'Optional max line count' },
+                    tags: { type: 'array', items: { type: 'string' }, description: 'Tags' },
+                    meta: {
+                        type: 'object',
+                        properties: { author: { type: 'string' }, rev: { type: 'number' } },
+                        required: ['author']
+                    }
+                }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'get_weather',
+            description: 'Get current weather for a city.',
+            parameters: {
+                type: 'object',
+                required: ['city'],
+                properties: {
+                    city: { type: 'string', description: 'City name' },
+                    unit: { type: 'string', enum: ['celsius', 'fahrenheit'] }
+                }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'fetch_url',
+            description: 'Fetch a plain text URL.',
+            parameters: {
+                type: 'object',
+                required: ['url'],
+                properties: {
+                    url: { type: 'string', description: 'Target URL' }
+                }
+            }
+        }
+    }
+];
+
+function createMockRes() {
+    const chunks = [];
+    let statusCode = 200;
+    let headers = {};
+    const res = {
+        writableEnded: false,
+        writeHead(code, hdrs = {}) {
+            statusCode = code;
+            headers = { ...headers, ...hdrs };
+        },
+        write(data) {
+            chunks.push(String(data));
+            return true;
+        },
+        end(data) {
+            if (data !== undefined) chunks.push(String(data));
+            res.writableEnded = true;
+        },
+        get statusCode() { return statusCode; },
+        get headers() { return headers; },
+        get body() { return chunks.join(''); }
+    };
+    return res;
+}
+
+function parseSseEvents(rawBody) {
+    const events = [];
+    for (const block of rawBody.split('\n\n')) {
+        const line = block.trim();
+        if (!line || line.startsWith(':')) continue;
+        if (line === 'data: [DONE]') {
+            events.push('[DONE]');
+            continue;
+        }
+        if (line.startsWith('data: ')) {
+            events.push(JSON.parse(line.slice(6)));
+        }
+    }
+    return events;
+}
+
+// =========================================================================
+// 1. Config defaults, backward compatibility, validator, env overrides
+// =========================================================================
+test('1. Config example, defaults, validator, and env overrides (including enable_thinking true/false/null)', () => {
+    const exampleYaml = fs.readFileSync(path.join(process.cwd(), 'config.example.yaml'), 'utf8');
+    const parsedExample = yaml.parse(exampleYaml);
+
+    assert.ok(parsedExample.tool_calling);
+    assert.equal(validateToolCallingConfig(parsedExample.tool_calling).valid, true);
+
+    const defaults = normalizeToolCallingConfig(undefined, {});
+    assert.equal(defaults.force_disable_web_tools, true);
+    assert.equal(defaults.fallback_cleaner.enabled, false);
+    assert.equal(defaults.fallback_cleaner.enable_thinking, false);
+    assert.equal(defaults.fallback_cleaner.timeout_ms, 8000);
+    assert.equal(defaults.silent_retry.enabled, true);
+    assert.equal(defaults.silent_retry.max_retries, 1);
+
+    const overridden = normalizeToolCallingConfig(
+        { fallback_cleaner: { enabled: false, api_key: 'yaml-key', enable_thinking: false } },
+        {
+            WEBAI_TOOL_CLEANER_ENABLED: 'true',
+            WEBAI_TOOL_CLEANER_API_KEY: 'sk-env-secret',
+            WEBAI_TOOL_CLEANER_BASE_URL: 'https://cleaner.example.com/v1',
+            WEBAI_TOOL_CLEANER_MODEL: 'qwen-turbo',
+            WEBAI_TOOL_CLEANER_ENABLE_THINKING: 'true'
+        }
+    );
+    assert.equal(overridden.fallback_cleaner.enabled, true);
+    assert.equal(overridden.fallback_cleaner.api_key, 'sk-env-secret');
+    assert.equal(overridden.fallback_cleaner.enable_thinking, true);
+
+    const nullThinking = normalizeToolCallingConfig({ fallback_cleaner: { enable_thinking: null } }, {});
+    assert.equal(nullThinking.fallback_cleaner.enable_thinking, null);
+
+    const autoThinking = normalizeToolCallingConfig({}, { WEBAI_TOOL_CLEANER_ENABLE_THINKING: 'auto' });
+    assert.equal(autoThinking.fallback_cleaner.enable_thinking, null);
+
+    const bad = validateServerConfig({
+        port: 3000,
+        tool_calling: {
+            force_disable_web_tools: 'yes',
+            fallback_cleaner: { base_url: 'ftp://invalid', timeout_ms: 50, enable_thinking: 'maybe' },
+            silent_retry: { max_retries: -1 }
+        }
+    });
+    assert.equal(bad.valid, false);
+    assert.ok(bad.errors.length >= 4);
+});
+
+// =========================================================================
+// 2. Tool Definition & Schema normalization: 3 key typos, 6 type aliases,
+//    required array, protocol outer preservation, URL & business fidelity
+// =========================================================================
+test('2. Schema sanitization fixes paramters/propeties/requried, 6 type aliases, required array, and preserves protocol & URLs', () => {
+    const brokenOpenAiTool = {
+        type: 'function',
+        function: {
+            name: 'query_docs',
+            description: 'Fetch API docs from https://docs.example.com/v1/schema?lang=zh without rewriting URL',
+            category: 'dict', // ordinary business field must NOT be rewritten
+            paramters: {
+                type: 'dict',
+                propeties: {
+                    query: { type: 'str', description: 'See https://docs.example.com/query' },
+                    limit: { type: 'int' },
+                    threshold: { type: 'float' },
+                    strict: { type: 'bool' },
+                    tags: { type: 'list', items: { type: 'str' } },
+                    options: {
+                        type: 'dict',
+                        propeties: {
+                            nested_flag: { type: 'bool' }
+                        },
+                        requried: 'nested_flag'
+                    },
+                    // Parameter literally named "type" must keep its name & enum verbatim
+                    type: { type: 'str', enum: ['str', 'int'] }
+                },
+                requried: 'query, limit'
+            }
+        }
+    };
+
+    const sanitized = sanitizeToolDefinition(brokenOpenAiTool);
+
+    // 1. Outer OpenAI protocol & business fields preserved untouched
+    assert.equal(sanitized.type, 'function');
+    assert.equal(sanitized.function.name, 'query_docs');
+    assert.equal(
+        sanitized.function.description,
+        'Fetch API docs from https://docs.example.com/v1/schema?lang=zh without rewriting URL'
+    );
+    assert.equal(sanitized.function.category, 'dict');
+    assert.equal('paramters' in sanitized.function, false);
+
+    // 2. Three typo keys fixed & required normalized to string[]
+    const params = sanitized.function.parameters;
+    assert.equal(params.type, 'object');
+    assert.equal('propeties' in params, false);
+    assert.equal('requried' in params, false);
+    assert.deepEqual(params.required, ['query', 'limit']);
+
+    // 3. All 6 type aliases fixed strictly inside Schema type positions, no invented minimum/maximum
+    assert.equal(params.properties.query.type, 'string');
+    assert.equal(params.properties.query.description, 'See https://docs.example.com/query');
+    assert.equal(params.properties.limit.type, 'integer');
+    assert.equal('minimum' in params.properties.limit, false);
+    assert.equal(params.properties.threshold.type, 'number');
+    assert.equal(params.properties.strict.type, 'boolean');
+    assert.equal(params.properties.tags.type, 'array');
+    assert.equal(params.properties.tags.items.type, 'string');
+    assert.equal(params.properties.options.type, 'object');
+    assert.equal(params.properties.options.properties.nested_flag.type, 'boolean');
+    assert.deepEqual(params.properties.options.required, ['nested_flag']);
+    assert.equal(params.properties.type.type, 'string');
+    assert.deepEqual(params.properties.type.enum, ['str', 'int']);
+
+    // 4. Anthropic / MCP / Gemini / Custom protocol outer structures preserved
+    const anthropicDef = sanitizeToolDefinition({
+        name: 'anthropic_tool',
+        description: 'Anthropic tool https://anthropic.example.com',
+        input_schema: { type: 'dict', propeties: { count: { type: 'int' } }, requried: 'count' }
+    });
+    assert.equal(anthropicDef.name, 'anthropic_tool');
+    assert.equal(anthropicDef.input_schema.type, 'object');
+    assert.equal(anthropicDef.input_schema.properties.count.type, 'integer');
+    assert.deepEqual(anthropicDef.input_schema.required, ['count']);
+
+    const mcpDef = sanitizeToolDefinition({
+        name: 'mcp_tool',
+        description: 'MCP tool',
+        inputSchema: { type: 'dict', propeties: { active: { type: 'bool' } }, requried: ['active'] }
+    });
+    assert.equal(mcpDef.inputSchema.properties.active.type, 'boolean');
+    assert.deepEqual(mcpDef.inputSchema.required, ['active']);
+
+    // 5. normalizeToolDefinitions + Ajv actually enforces constraints from typo-ridden input!
+    const norm = normalizeToolDefinitions({ tools: [brokenOpenAiTool] });
+    assert.equal(norm.valid, true);
+    assert.deepEqual(norm.tools[0].parameters.required, ['query', 'limit']);
+
+    const missingRequired = validateToolCalls(
+        [{ name: 'query_docs', rawParams: { query: 'abc' } }],
+        norm.tools,
+        { fromXml: true }
+    );
+    assert.equal(missingRequired.valid, false);
+    assert.ok(missingRequired.errors.some(e => e.includes('limit')));
+
+    const validCall = validateToolCalls(
+        [{ name: 'query_docs', rawParams: { query: 'abc', limit: '10', threshold: '0.75', strict: 'true', tags: '["a"]' } }],
+        norm.tools,
+        { fromXml: true }
+    );
+    assert.equal(validCall.valid, true, `Unexpected errors: ${validCall.errors.join('; ')}`);
+
+    // Invalid required type (e.g. boolean) safely normalized to []
+    const badReqSchema = sanitizeJsonSchemaNode({ type: 'dict', propeties: { a: { type: 'str' } }, requried: true });
+    assert.deepEqual(badReqSchema.required, []);
+});
+
+// =========================================================================
+// 3. Dedicated Tool Definition Repair Mode uses verbatim user prompt
+//    (isolated from runtime status/tool_calls cleaner mode)
+// =========================================================================
+test('3. Dedicated repairToolDefinitionsWithSmallModel uses verbatim prompt, honors enable_thinking true/false/null, and rejects URL markdown rewrite', async () => {
+    assert.ok(TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT.includes('你是工具调用定义（Tool Definition）与 JSON Schema 的通用语法纠错器'));
+    assert.ok(TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT.includes('paramters'));
+    assert.ok(TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT.includes('不要改动最外层的 `"type": "function"`'));
+    assert.equal(TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT.includes('missing_params'), false);
+
+    // 3a. Default prompt sent verbatim without appending status/tool_calls protocol; enable_thinking=true
+    let capturedBody = null;
+    const resTrue = await repairToolDefinitionsWithSmallModel({
+        rawInput: "{'type': 'function', 'function': {'name': 'ping', 'description': 'See https://a.com/x', 'paramters': {'type': 'dict', 'propeties': {'n': {'type': 'int'}}, 'requried': 'n',}}}",
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'cleaner-mini',
+            enable_thinking: true,
+            timeout_ms: 5000
+        },
+        fetchImpl: async (_url, init) => {
+            capturedBody = JSON.parse(init.body);
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{
+                        message: {
+                            content: JSON.stringify({
+                                type: 'function',
+                                function: {
+                                    name: 'ping',
+                                    description: 'See https://a.com/x',
+                                    parameters: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] }
+                                }
+                            })
+                        }
+                    }]
+                })
+            };
+        }
+    });
+
+    assert.equal(resTrue.ok, true);
+    assert.equal(capturedBody.enable_thinking, true);
+    assert.equal(capturedBody.messages[0].content, TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT);
+    assert.equal(resTrue.repaired.type, 'function');
+    assert.equal(resTrue.repaired.function.description, 'See https://a.com/x');
+
+    // 3b. Custom system_prompt sent 100% verbatim (no forced status/tool_calls suffix) + enable_thinking=null omits field
+    let customCaptured = null;
+    const customPrompt = 'CUSTOM_EXACT_PROMPT_ONLY';
+    const resCustom = await repairToolDefinitionsWithSmallModel({
+        rawInput: '[{"name":"t"}]',
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'cleaner-mini',
+            enable_thinking: null,
+            system_prompt: customPrompt,
+            timeout_ms: 5000
+        },
+        fetchImpl: async (_url, init) => {
+            customCaptured = JSON.parse(init.body);
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ choices: [{ message: { content: '[{"name":"t"}]' } }] })
+            };
+        }
+    });
+    assert.equal(resCustom.ok, true);
+    assert.equal(customCaptured.messages[0].content, customPrompt);
+    assert.equal('enable_thinking' in customCaptured, false);
+    assert.equal('response_format' in customCaptured, false); // root array preserves array structure
+
+    // 3c. Rejects URL rewritten into Markdown link
+    const resMdUrl = await repairToolDefinitionsWithSmallModel({
+        rawInput: '{"name":"ping","description":"Visit https://a.com/docs"}',
+        config: { enabled: true, base_url: 'https://api.test/v1', api_key: 'sk-1', model: 'm', enable_thinking: false, timeout_ms: 5000 },
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{ message: { content: '{"name":"ping","description":"Visit [https://a.com/docs](https://a.com/docs)"}' } }]
+            })
+        })
+    });
+    assert.equal(resMdUrl.ok, false);
+    assert.ok(resMdUrl.error.includes('Markdown'));
+});
+
+// =========================================================================
+// 4. Strict HTTP 400/422 fallback: unrelated 400 NEVER downgrades or drops enable_thinking;
+//    explicit unsupported parameter triggers targeted retry ONLY
+// =========================================================================
+test('4. Strict HTTP 400/422 downgrade guards in runtime cleaner', async () => {
+    const norm = normalizeToolDefinitions({ tools: SAMPLE_TOOLS });
+
+    // Error detectors unit check
+    assert.equal(isUnsupportedThinkingParamError('Extra inputs are not permitted: enable_thinking'), true);
+    assert.equal(isUnsupportedThinkingParamError('Model does not exist'), false);
+    assert.equal(isUnsupportedJsonSchemaError('response_format type json_schema is not supported'), true);
+    assert.equal(isUnsupportedJsonSchemaError('Invalid model name: foo'), false);
+
+    // 4a. Unrelated HTTP 400 (model not found) -> MUST NOT retry, MUST NOT drop enable_thinking or downgrade json_schema!
+    const unrelatedPayloads = [];
+    const unrelatedRes = await cleanToolCallsWithSmallModel({
+        rawOutput: '<tool_call><name>get_weather</name><param name="city">Beijing</param>',
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'non-existent-model',
+            enable_thinking: false,
+            timeout_ms: 5000
+        },
+        fetchImpl: async (_url, init) => {
+            unrelatedPayloads.push(JSON.parse(init.body));
+            return {
+                ok: false,
+                status: 400,
+                text: async () => '{"error":{"message":"The model `non-existent-model` does not exist","code":"model_not_found"}}'
+            };
+        }
+    });
+    assert.equal(unrelatedPayloads.length, 1, 'Unrelated HTTP 400 must not trigger fallback retries');
+    assert.equal(unrelatedPayloads[0].enable_thinking, false);
+    assert.equal(unrelatedPayloads[0].response_format.type, 'json_schema');
+    assert.equal(unrelatedRes.usedJsonObjectFallback, false);
+    assert.equal(unrelatedRes.enableThinkingSent, false);
+    assert.ok(unrelatedRes.error.includes('HTTP 400'));
+
+    // 4b. Unrelated HTTP 422 (messages too long) -> MUST NOT retry or strip enable_thinking!
+    let count422 = 0;
+    const res422 = await cleanToolCallsWithSmallModel({
+        rawOutput: '<tool_call><name>get_weather</name>',
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'mini',
+            enable_thinking: true,
+            timeout_ms: 5000
+        },
+        fetchImpl: async () => {
+            count422++;
+            return { ok: false, status: 422, text: async () => '{"error":"context_length_exceeded"}' };
+        }
+    });
+    assert.equal(count422, 1);
+    assert.equal(res422.enableThinkingSent, true);
+
+    // 4c. Explicit unsupported json_schema -> downgrades ONLY response_format to json_object while preserving enable_thinking!
+    const schemaFallbackPayloads = [];
+    const resSchemaFallback = await cleanToolCallsWithSmallModel({
+        rawOutput: '<tool_call><name>get_weather</name><param name="city">Shenzhen</param>',
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'mini',
+            enable_thinking: false,
+            timeout_ms: 5000
+        },
+        fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            schemaFallbackPayloads.push(body);
+            if (body.response_format?.type === 'json_schema') {
+                return { ok: false, status: 400, text: async () => '{"error":"response_format json_schema is not supported"}' };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{ message: { content: '{"status":"ok","tool_calls":[{"name":"get_weather","arguments":{"city":"Shenzhen"}}]}' } }]
+                })
+            };
+        }
+    });
+    assert.equal(schemaFallbackPayloads.length, 2);
+    assert.equal(schemaFallbackPayloads[0].response_format.type, 'json_schema');
+    assert.equal(schemaFallbackPayloads[0].enable_thinking, false);
+    assert.equal(schemaFallbackPayloads[1].response_format.type, 'json_object');
+    assert.equal(schemaFallbackPayloads[1].enable_thinking, false);
+    assert.equal(resSchemaFallback.status, 'ok');
+    assert.equal(resSchemaFallback.usedJsonObjectFallback, true);
+
+    // 4d. Explicit unsupported enable_thinking -> drops ONLY enable_thinking while preserving json_schema!
+    const thinkingFallbackPayloads = [];
+    const resThinkingFallback = await cleanToolCallsWithSmallModel({
+        rawOutput: '{"name":"get_weather","arguments":{"city":"Hangzhou"}}',
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        config: {
+            enabled: true,
+            base_url: 'https://api.test/v1',
+            api_key: 'sk-1',
+            model: 'o4-mini',
+            enable_thinking: false,
+            timeout_ms: 5000
+        },
+        fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            thinkingFallbackPayloads.push(body);
+            if ('enable_thinking' in body) {
+                return { ok: false, status: 400, text: async () => '{"error":"Extra inputs are not permitted: enable_thinking"}' };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{ message: { content: '{"status":"ok","tool_calls":[{"name":"get_weather","arguments":{"city":"Hangzhou"}}]}' } }]
+                })
+            };
+        }
+    });
+    assert.equal(thinkingFallbackPayloads.length, 2);
+    assert.equal(thinkingFallbackPayloads[0].enable_thinking, false);
+    assert.equal('enable_thinking' in thinkingFallbackPayloads[1], false);
+    assert.equal(thinkingFallbackPayloads[1].response_format.type, 'json_schema');
+    assert.equal(resThinkingFallback.status, 'ok');
+    assert.equal(resThinkingFallback.enableThinkingSent, null);
+
+    // 4e. enable_thinking: null -> never sends enable_thinking field at all
+    let nullPayload = null;
+    await cleanToolCallsWithSmallModel({
+        rawOutput: '{"name":"get_weather","arguments":{"city":"Xian"}}',
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        config: { enabled: true, base_url: 'https://api.test/v1', api_key: 'sk-1', model: 'm', enable_thinking: null, timeout_ms: 5000 },
+        fetchImpl: async (_url, init) => {
+            nullPayload = JSON.parse(init.body);
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{ message: { content: '{"status":"ok","tool_calls":[{"name":"get_weather","arguments":{"city":"Xian"}}]}' } }]
+                })
+            };
+        }
+    });
+    assert.equal('enable_thinking' in nullPayload, false);
+});
+
+// =========================================================================
+// 5. Source provenance & anti-hallucination verification in pipeline.js:
+//    Rejects Ajv-valid cleaner output when params are fabricated, business values
+//    altered, tool name replaced, or URL turned into Markdown link!
+// =========================================================================
+test('5. Pipeline rejects Ajv-valid hallucinated params, rewritten values, replaced tool names, and markdown-rewritten URLs', async () => {
+    const norm = normalizeToolDefinitions({ tools: SAMPLE_TOOLS });
+
+    // 5a. Cleaner fabricates missing required params (passes Ajv!) -> MUST be rejected and trigger silent retry!
+    let retryTriggered = false;
+    const rawMissingParams = 'I will set content and overwrite to true later.\n<tool_call><name>write_file</name><param name="path">src/a.js</param></tool_call>';
+    const resHallucinated = await runToolCallingPipeline({
+        initialResult: { text: rawMissingParams },
+        toolContext: { ...norm, prompt: 'BASE_PROMPT' },
+        toolConfig: {
+            fallback_cleaner: { enabled: true, base_url: 'https://api.test/v1', api_key: 'sk-1', model: 'mini', enable_thinking: false, timeout_ms: 3000 },
+            silent_retry: { enabled: true, max_retries: 1 }
+        },
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{
+                    message: {
+                        // Schema-valid according to Ajv, yet content & overwrite were NOT in <tool_call>!
+                        content: JSON.stringify({
+                            status: 'ok',
+                            tool_calls: [{ name: 'write_file', arguments: { path: 'src/a.js', content: 'later', overwrite: true } }]
+                        })
+                    }
+                }]
+            })
+        }),
+        retryGenerate: async () => {
+            retryTriggered = true;
+            return {
+                text: '<tool_call><name>write_file</name><param name="path">src/a.js</param><param name="content">console.log("real");</param><param name="overwrite">true</param></tool_call>'
+            };
+        }
+    });
+    assert.equal(retryTriggered, true, 'Hallucinated schema-valid params must be rejected and escalate to silent retry');
+    assert.equal(resHallucinated.mode, 'tool_calls');
+    assert.equal(resHallucinated.path, 'silent_retry_1_ok');
+    assert.equal(JSON.parse(resHallucinated.toolCalls[0].function.arguments).content, 'console.log("real");');
+
+    // 5b. Cleaner alters explicit business value (Beijing -> Shanghai) -> rejected, degrades cleanly if max_retries=0
+    const resAltered = await runToolCallingPipeline({
+        initialResult: { text: 'Compare Beijing and Shanghai.\n<tool_call><name>get_weather</name><param name="city">Beijing</param>' },
+        toolContext: { ...norm, prompt: 'BASE_PROMPT' },
+        toolConfig: {
+            fallback_cleaner: { enabled: true, base_url: 'https://api.test/v1', api_key: 'sk-1', model: 'mini', enable_thinking: false, timeout_ms: 3000 },
+            silent_retry: { enabled: false, max_retries: 0 }
+        },
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{
+                    message: {
+                        content: JSON.stringify({
+                            status: 'ok',
+                            tool_calls: [{ name: 'get_weather', arguments: { city: 'Shanghai' } }]
+                        })
+                    }
+                }]
+            })
+        })
+    });
+    assert.equal(resAltered.mode, 'plain_text');
+    assert.equal(resAltered.path, 'degraded_plain_text');
+
+    // 5c. Cleaner replaces tool name (get_weather -> fetch_url) -> rejected by verifyCleanedCallsAgainstRawOutput
+    const replacedToolCheck = verifyCleanedCallsAgainstRawOutput(
+        [{ function: { name: 'fetch_url', arguments: JSON.stringify({ url: 'https://a.com' }) } }],
+        '<tool_call><name>get_weather</name><param name="url">https://a.com</param>'
+    );
+    assert.equal(replacedToolCheck.valid, false);
+
+    // 5d. Cleaner converts plain URL into Markdown link -> rejected by verifyCleanedCallsAgainstRawOutput
+    const mdUrlCheck = verifyCleanedCallsAgainstRawOutput(
+        [{ function: { name: 'fetch_url', arguments: JSON.stringify({ url: '[https://a.com/x](https://a.com/x)' }) } }],
+        '<tool_call><name>fetch_url</name><param name="url">https://a.com/x</param>'
+    );
+    assert.equal(mdUrlCheck.valid, false);
+
+    // 5e. Legitimate syntax repair (broken naked JSON with single quotes & trailing comma, all values grounded) -> ACCEPTED!
+    const legitRes = await runToolCallingPipeline({
+        initialResult: {
+            text: `{"name": "write_file", "arguments": {'path': 'a.js', 'content': 'console.log("ok")', 'overwrite': true, 'meta': {author: 'Bob', rev: 2.5,}}}`
+        },
+        toolContext: { ...norm, prompt: 'BASE_PROMPT' },
+        toolConfig: {
+            fallback_cleaner: { enabled: true, base_url: 'https://api.test/v1', api_key: 'sk-1', model: 'mini', enable_thinking: false, timeout_ms: 3000 },
+            silent_retry: { enabled: true, max_retries: 1 }
+        },
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{
+                    message: {
+                        content: JSON.stringify({
+                            status: 'ok',
+                            tool_calls: [{
+                                name: 'write_file',
+                                arguments: { path: 'a.js', content: 'console.log("ok")', overwrite: true, meta: { author: 'Bob', rev: 2.5 } }
+                            }]
+                        })
+                    }
+                }]
+            })
+        })
+    });
+    assert.equal(legitRes.mode, 'tool_calls');
+    assert.equal(legitRes.path, 'fallback_cleaner_ok');
+});
+
+// =========================================================================
+// 6. Core protocol, multi-turn, XML raw code, thinking isolation, streaming,
+//    adapters, and end-to-end router + queue regression checks
+// =========================================================================
+test('6. Multi-turn serialization, raw code XML + jsonrepair, thinking isolation, and streaming anti-leak/truncation', async () => {
+    const norm = normalizeToolDefinitions({ tools: SAMPLE_TOOLS, tool_choice: 'auto', parallel_tool_calls: true });
+    const ts = formatToolsAsTypeScript(norm.tools);
+    assert.ok(ts.includes('declare function write_file(args: {'));
+
+    const prompt = await buildToolConversationPrompt([
+        { role: 'system', content: 'Assistant' },
+        { role: 'user', content: 'Check Beijing weather' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Beijing"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'call_1', content: '{"temp":22}' }
+    ], {
+        tools: norm.tools,
+        toolChoice: norm.toolChoice,
+        parallelToolCalls: true,
+        processContent: async (c) => (typeof c === 'string' ? c : '')
+    });
+    assert.ok(prompt.includes('<tool_call>\n<name>get_weather</name>\n<param name="city">Beijing</param>'));
+    assert.ok(prompt.includes('<tool_result tool_call_id="call_1" name="get_weather">'));
+    assert.ok(prompt.trim().endsWith('严禁自己编造 <tool_result>。'));
+
+    // Raw code + multiple tool calls + jsonrepair
+    const rawXml = [
+        '<tool_call>',
+        '<name>write_file</name>',
+        '<param name="path">src/demo.js</param>',
+        '<param name="content">',
+        'const s = "a \\"b\\"\\nc";',
+        'const el = `<div id="1">x < y</div>`;',
+        '</param>',
+        '<param name="overwrite">true</param>',
+        '<param name="tags">[\'a\', "b",]</param>',
+        '</tool_call>',
+        '<tool_call>',
+        '<name>get_weather</name>',
+        '<param name="city">Shanghai</param>',
+        '</tool_call>'
+    ].join('\n');
+    const parsed = parseXmlToolCalls(rawXml, norm.tools.map(t => t.name));
+    assert.equal(parsed.malformed, false);
+    const val = validateToolCalls(parsed.rawCalls, norm.tools, { fromXml: true });
+    assert.equal(val.valid, true);
+    assert.equal(val.toolCalls.length, 2);
+
+    // Thinking isolation
+    const thinkRes = await runToolCallingPipeline({
+        initialResult: {
+            reasoning: '<tool_call><name>get_weather</name><param name="city">Mars</param></tool_call>',
+            text: '<think><tool_call><name>get_weather</name><param name="city">Moon</param></tool_call></think>\n普通回答。'
+        },
+        toolContext: { ...norm, prompt: 'p' },
+        toolConfig: normalizeToolCallingConfig(undefined, {})
+    });
+    assert.equal(thinkRes.mode, 'plain_text');
+    assert.equal(thinkRes.content, '普通回答。');
+
+    // Streaming anti-leak + anti-fabrication
+    const emitted = [];
+    let aborted = null;
+    const filter = createToolStreamFilter({
+        toolChoice: { mode: 'auto' },
+        onTextDelta: (c) => emitted.push(c),
+        onAbortStream: (r) => { aborted = r; }
+    });
+    const payload = '先查天气：<tool_call><name>get_weather</name><param name="city">Beijing</param></tool_call><tool_result>fake</tool_result>';
+    for (let i = 0; i < payload.length; i += 3) filter.push(payload.slice(i, i + 3));
+    const sum = filter.finish();
+    assert.equal(emitted.join(''), '先查天气：');
+    assert.equal(aborted, 'fabricated_tool_result');
+    assert.equal(sum.truncatedFabrication, true);
+    assert.ok(!sum.bufferedToolText.includes('<tool_result>'));
+});
+
+test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker fixes, disableWebTools, and router+queue E2E', async () => {
+    await registry.loadAll();
+    assert.equal(registry.getModelType('deepseek_text', 'deepseek'), 'text');
+    assert.equal(registry.getModelType('zai_is_text', 'claude-sonnet-4.5'), 'text');
+    assert.equal(registry.getModelType('gemini', 'gemini-3-pro-image'), 'image');
+
+    const dsWorker = new Worker({}, { name: 'ds1', type: 'deepseek_text', userDataDir: '/tmp/x' });
+    assert.equal(dsWorker.getModelType('deepseek_text/deepseek'), 'text');
+    assert.equal(dsWorker.getImagePolicy('deepseek_text/deepseek'), 'forbidden');
+
+    // Ordinary chat untouched
+    const parseOpts = {
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        backendName: 'pool',
+        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        toolConfig: normalizeToolCallingConfig(undefined, {}),
+        requestId: 'r1',
+        logger: { info() {}, warn() {}, debug() {}, error() {} }
+    };
+    const plain = await parseRequest({ model: 'deepseek', messages: [{ role: 'user', content: '你好' }] }, parseOpts);
+    assert.equal(plain.success, true);
+    assert.equal(plain.data.toolContext, undefined);
+    assert.equal(plain.data.disableWebTools, undefined);
+
+    assert.equal(hasToolDefinitions({ functions: [SAMPLE_TOOLS[1].function] }), true);
+
+    // Mock disableWebToolToggles
+    const clicked = [];
+    const btns = [{ label: '联网搜索', active: true }, { label: 'Canvas', active: true }, { label: 'Send', active: false }];
+    const mkLoc = () => ({
+        locator: () => mkLoc(),
+        count: async () => btns.length,
+        nth: (i) => ({
+            getAttribute: async () => btns[i].label,
+            isVisible: async () => true,
+            evaluate: async () => ({ label: btns[i].label, isActive: btns[i].active }),
+            elementHandle: async () => ({
+                scrollIntoViewIfNeeded: async () => {},
+                click: async () => clicked.push(btns[i].label)
+            })
+        })
+    });
+    const disabledCount = await disableWebToolToggles({ _humanizeCursorMode: false, isClosed: () => false, locator: () => mkLoc() });
+    assert.equal(disabledCount, 2);
+    assert.deepEqual(clicked, ['联网搜索', 'Canvas']);
+
+    // Router + queue SSE streaming E2E
+    const capturedMetas = [];
+    const qm = createQueueManager(
+        { maxConcurrent: 1, queueBuffer: 2, keepaliveMode: 'comment' },
+        {
+            initBrowser: async () => ({ poolManager: {} }),
+            config: { server: { imageMarkdown: false }, tool_calling: normalizeToolCallingConfig(undefined, {}) },
+            generate: async (_ctx, _prompt, _paths, _modelId, meta) => {
+                capturedMetas.push(meta);
+                if (meta.disableWebTools) {
+                    const out = '准备调用：<tool_call><name>get_weather</name><param name="city">Chengdu</param></tool_call><tool_result>fake</tool_result>';
+                    if (meta.onDelta) {
+                        for (let i = 0; i < out.length; i += 5) meta.onDelta({ content: out.slice(i, i + 5) });
+                    }
+                    return { text: out };
+                }
+                return { text: '普通回答' };
+            }
+        }
+    );
+    const router = createOpenAIRouter({
+        backendName: 'pool',
+        getModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        queueManager: qm,
+        config: { tool_calling: normalizeToolCallingConfig(undefined, {}) }
+    });
+
+    const invoke = async (payload) => {
+        const req = new EventEmitter();
+        req.method = 'POST';
+        req[Symbol.asyncIterator] = async function* () { yield Buffer.from(JSON.stringify(payload)); };
+        const res = createMockRes();
+        await router(req, res, '/chat/completions', new URL('http://localhost/v1/chat/completions'));
+        const deadline = Date.now() + 2000;
+        while (!res.writableEnded && Date.now() < deadline) await new Promise(r => setTimeout(r, 15));
+        return res;
+    };
+
+    const sseRes = await invoke({
+        model: 'deepseek',
+        stream: true,
+        messages: [{ role: 'user', content: '成都天气' }],
+        tools: SAMPLE_TOOLS
+    });
+    const events = parseSseEvents(sseRes.body);
+    assert.equal(events[events.length - 1], '[DONE]');
+    assert.equal(events[events.length - 2].choices[0].finish_reason, 'tool_calls');
+    const leaked = events.filter(e => typeof e === 'object' && e.choices?.[0]?.delta?.content).map(e => e.choices[0].delta.content).join('');
+    assert.equal(leaked, '准备调用：');
+    assert.equal(capturedMetas[0].disableWebTools, true);
+
+    const plainRes = await invoke({
+        model: 'deepseek',
+        stream: false,
+        messages: [{ role: 'user', content: '你好' }]
+    });
+    const plainJson = JSON.parse(plainRes.body);
+    assert.equal(plainJson.choices[0].finish_reason, 'stop');
+    assert.equal(plainJson.choices[0].message.content, '普通回答');
+    assert.equal(capturedMetas[1].disableWebTools, undefined);
+
+    // SSE controller standalone non-streaming whole-text test
+    const mockRes2 = createMockRes();
+    const ctrl2 = createToolSseStreamController(mockRes2, { modelName: 'deepseek', toolChoice: { mode: 'auto' } });
+    ctrl2.completeWithToolCalls({
+        content: null,
+        toolCalls: [{ id: 'call_x', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Beijing"}' } }]
+    });
+    const events2 = parseSseEvents(mockRes2.body);
+    assert.equal(events2[events2.length - 2].choices[0].finish_reason, 'tool_calls');
+});
+
+// =========================================================================
+// 8. Real request-entry integration tests for Tool Definition Repair
+//    via parseRequest() & createOpenAIRouter():
+//    - Normal definitions & plain chat -> ZERO external fetch calls
+//    - Broken definitions with fallback_cleaner.enabled -> sends verbatim user prompt
+//    - Strict rejection when outer structure replaced, function deleted/renamed,
+//      description/business field altered, URL rewritten, or constraints invented
+// =========================================================================
+test('8. Request-entry integration: parseRequest & router trigger definition repair only when needed and reject fidelity violations', async () => {
+    const cleanerConfig = {
+        force_disable_web_tools: true,
+        fallback_cleaner: {
+            enabled: true,
+            base_url: 'https://cleaner.test/v1',
+            api_key: 'sk-cleaner',
+            model: 'cleaner-mini',
+            enable_thinking: false,
+            timeout_ms: 5000
+        },
+        silent_retry: { enabled: true, max_retries: 1 }
+    };
+
+    const makeParseOpts = (fetchImpl) => ({
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        backendName: 'pool',
+        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        toolConfig: cleanerConfig,
+        fetchImpl,
+        requestId: 'req-def-repair',
+        logger: { info() {}, warn() {}, debug() {}, error() {} }
+    });
+
+    // 8a. Normal valid tool definitions -> fast path, ZERO external fetch calls!
+    let normalFetchCount = 0;
+    const normalParsed = await parseRequest({
+        model: 'deepseek',
+        messages: [{ role: 'user', content: '查天气' }],
+        tools: SAMPLE_TOOLS
+    }, makeParseOpts(async () => { normalFetchCount++; throw new Error('must not call cleaner'); }));
+    assert.equal(normalParsed.success, true);
+    assert.equal(normalFetchCount, 0);
+
+    // 8b. Ordinary chat without tools -> ZERO external fetch calls!
+    let plainChatFetchCount = 0;
+    const plainChatParsed = await parseRequest({
+        model: 'deepseek',
+        messages: [{ role: 'user', content: '你好' }]
+    }, makeParseOpts(async () => { plainChatFetchCount++; throw new Error('must not call cleaner'); }));
+    assert.equal(plainChatParsed.success, true);
+    assert.equal(plainChatParsed.data.toolContext, undefined);
+    assert.equal(plainChatFetchCount, 0);
+
+    // 8c. Broken raw JSON tool definitions through real parseRequest() -> calls small model with exact user prompt!
+    const brokenRawTools = "[{'type':'function','function':{'name':'ping','description':'Check https://api.example.com/health','paramters':{'type':'dict','propeties':{'count':{'type':'int'},'verbose':{'type':'bool'}},'requried':'count',}}},{'type':'function','function':{'name':'echo','description':'Echo text','paramters':{'type':'dict','propeties':{'msg':{'type':'str'}},'requried':['msg']}}}]";
+    const validRepairedArray = [
+        {
+            type: 'function',
+            function: {
+                name: 'ping',
+                description: 'Check https://api.example.com/health',
+                parameters: {
+                    type: 'object',
+                    properties: { count: { type: 'integer' }, verbose: { type: 'boolean' } },
+                    required: ['count']
+                }
+            }
+        },
+        {
+            type: 'function',
+            function: {
+                name: 'echo',
+                description: 'Echo text',
+                parameters: {
+                    type: 'object',
+                    properties: { msg: { type: 'string' } },
+                    required: ['msg']
+                }
+            }
+        }
+    ];
+
+    const capturedDefRequests = [];
+    const repairedParsed = await parseRequest({
+        model: 'deepseek',
+        messages: [{ role: 'user', content: 'ping server' }],
+        tools: brokenRawTools
+    }, makeParseOpts(async (_url, init) => {
+        capturedDefRequests.push(JSON.parse(init.body));
+        return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{ message: { content: JSON.stringify(validRepairedArray) } }]
+            })
+        };
+    }));
+
+    assert.equal(capturedDefRequests.length, 1);
+    assert.equal(capturedDefRequests[0].messages[0].content, TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT);
+    assert.equal(capturedDefRequests[0].enable_thinking, false);
+    assert.equal(repairedParsed.success, true);
+    assert.equal(repairedParsed.data.toolContext.tools.length, 2);
+    assert.equal(repairedParsed.data.toolContext.tools[0].name, 'ping');
+    assert.equal(repairedParsed.data.toolContext.tools[0].parameters.properties.count.type, 'integer');
+    assert.deepEqual(repairedParsed.data.toolContext.tools[0].parameters.required, ['count']);
+
+    // 8d. Real createOpenAIRouter E2E with stringified broken parameters inside tools[0] -> succeeds & reaches backend!
+    let routerCleanerCalls = 0;
+    let routerBackendPrompt = '';
+    const qm = createQueueManager(
+        { maxConcurrent: 1, queueBuffer: 2, keepaliveMode: 'comment' },
+        {
+            initBrowser: async () => ({ poolManager: {} }),
+            config: { server: { imageMarkdown: false }, tool_calling: cleanerConfig },
+            generate: async (_ctx, prompt) => {
+                routerBackendPrompt = prompt;
+                return { text: '<tool_call><name>ping</name><param name="count">3</param></tool_call>' };
+            }
+        }
+    );
+    const router = createOpenAIRouter({
+        backendName: 'pool',
+        getModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        queueManager: qm,
+        config: { tool_calling: cleanerConfig },
+        fetchImpl: async () => {
+            routerCleanerCalls++;
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{ message: { content: JSON.stringify([validRepairedArray[0]]) } }]
+                })
+            };
+        }
+    });
+    const reqObj = new EventEmitter();
+    reqObj.method = 'POST';
+    reqObj[Symbol.asyncIterator] = async function* () {
+        yield Buffer.from(JSON.stringify({
+            model: 'deepseek',
+            stream: false,
+            messages: [{ role: 'user', content: 'ping 3 times' }],
+            tools: [{
+                type: 'function',
+                function: {
+                    name: 'ping',
+                    description: 'Check https://api.example.com/health',
+                    paramters: "{'type':'dict','propeties':{'count':{'type':'int'},'verbose':{'type':'bool'}},'requried':'count',}"
+                }
+            }]
+        }));
+    };
+    const routerRes = createMockRes();
+    await router(reqObj, routerRes, '/chat/completions', new URL('http://localhost/v1/chat/completions'));
+    const deadline = Date.now() + 2000;
+    while (!routerRes.writableEnded && Date.now() < deadline) await new Promise(r => setTimeout(r, 15));
+    assert.equal(routerCleanerCalls, 1);
+    assert.ok(routerBackendPrompt.includes('declare function ping'));
+    const routerJson = JSON.parse(routerRes.body);
+    assert.equal(routerJson.choices[0].finish_reason, 'tool_calls');
+    assert.equal(routerJson.choices[0].message.tool_calls[0].function.arguments, '{"count":3}');
+
+    // 8e. Rejection cases via real parseRequest() — NONE of these may be silently adopted!
+    const rejectionScenarios = [
+        {
+            label: 'outer array replaced with object wrapper',
+            badOutput: { tools: validRepairedArray }
+        },
+        {
+            label: 'function deleted (2 -> 1)',
+            badOutput: [validRepairedArray[0]]
+        },
+        {
+            label: 'function renamed (ping -> ping_v2)',
+            badOutput: [
+                { ...validRepairedArray[0], function: { ...validRepairedArray[0].function, name: 'ping_v2' } },
+                validRepairedArray[1]
+            ]
+        },
+        {
+            label: 'description modified',
+            badOutput: [
+                { ...validRepairedArray[0], function: { ...validRepairedArray[0].function, description: 'Modified desc' } },
+                validRepairedArray[1]
+            ]
+        },
+        {
+            label: 'URL rewritten to Markdown link',
+            badOutput: [
+                {
+                    ...validRepairedArray[0],
+                    function: {
+                        ...validRepairedArray[0].function,
+                        description: 'Check [https://api.example.com/health](https://api.example.com/health)'
+                    }
+                },
+                validRepairedArray[1]
+            ]
+        },
+        {
+            label: 'unrequested minimum/maximum constraints invented',
+            badOutput: [
+                {
+                    ...validRepairedArray[0],
+                    function: {
+                        ...validRepairedArray[0].function,
+                        parameters: {
+                            type: 'object',
+                            properties: {
+                                count: { type: 'integer', minimum: 1, maximum: 100 },
+                                verbose: { type: 'boolean' }
+                            },
+                            required: ['count']
+                        }
+                    }
+                },
+                validRepairedArray[1]
+            ]
+        },
+        {
+            label: 'outer type:function mutated',
+            badOutput: [
+                { ...validRepairedArray[0], type: 'object' },
+                validRepairedArray[1]
+            ]
+        }
+    ];
+
+    for (const scenario of rejectionScenarios) {
+        const res = await parseRequest({
+            model: 'deepseek',
+            messages: [{ role: 'user', content: 'ping' }],
+            tools: brokenRawTools
+        }, makeParseOpts(async () => ({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+                choices: [{ message: { content: JSON.stringify(scenario.badOutput) } }]
+            })
+        })));
+        assert.equal(res.success, false, `Expected rejection for: ${scenario.label}`);
+        assert.equal(res.error.code, 'INVALID_TOOLS', `Expected INVALID_TOOLS for: ${scenario.label}`);
+    }
+});
+
+// =========================================================================
+// 9. Unrecoverable baseline: repair results MUST be rejected (no heuristic adoption)
+// =========================================================================
+test('9. When the original baseline cannot be restored, any repaired tool definition is rejected with INVALID_TOOLS', async () => {
+    const cleanerConfig = {
+        force_disable_web_tools: true,
+        fallback_cleaner: {
+            enabled: true, base_url: 'https://cleaner.test/v1', api_key: 'sk-c',
+            model: 'm', enable_thinking: false, timeout_ms: 5000
+        },
+        silent_retry: { enabled: true, max_retries: 1 }
+    };
+    const opts = (fetchImpl) => ({
+        tempDir: process.cwd(), imageLimit: 5, backendName: 'pool',
+        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getImagePolicy: () => 'forbidden', getModelType: () => 'text',
+        toolConfig: cleanerConfig, fetchImpl, requestId: 'r9',
+        logger: { info() {}, warn() {}, debug() {}, error() {} }
+    });
+
+    // Not recoverable into an object/array even by jsonrepair
+    const unrecoverable = 'ping tool: https://api.example.com/health ((( count is int';
+    const good = [{ type: 'function', function: { name: 'ping', description: 'ping https://api.example.com/health', parameters: { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'] } } }];
+    const scenarios = {
+        'plausible output (still adopted before fix)': good,
+        'tool deleted -> empty array': [],
+        'description rewritten': [{ ...good[0], function: { ...good[0].function, description: 'rewritten' } }],
+        'extra param added': [{ ...good[0], function: { ...good[0].function, parameters: { type: 'object', properties: { count: { type: 'integer' }, extra: { type: 'string' } }, required: ['count'] } } }],
+        'enum constraint invented': [{ ...good[0], function: { ...good[0].function, parameters: { type: 'object', properties: { count: { type: 'integer', enum: [1, 2] } }, required: ['count'] } } }]
+    };
+
+    for (const [label, out] of Object.entries(scenarios)) {
+        const res = await parseRequest({
+            model: 'deepseek',
+            messages: [{ role: 'user', content: 'x' }],
+            tools: unrecoverable
+        }, opts(async () => ({
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] })
+        })));
+        assert.equal(res.success, false, `must reject: ${label}`);
+        assert.equal(res.error.code, 'INVALID_TOOLS', label);
+    }
+
+    // Direct validator check as well
+    const { validateRepairedToolDefinitions } = await import('../src/server/tools/index.js');
+    assert.equal(validateRepairedToolDefinitions(unrecoverable, good).valid, false);
+
+    // Recoverable baseline (jsonrepair) still succeeds — regression guard
+    const recoverable = "[{'type':'function','function':{'name':'ping','description':'ping','paramters':{'type':'dict','propeties':{'count':{'type':'int'}},'requried':'count',}}}]";
+    const ok = [{ type: 'function', function: { name: 'ping', description: 'ping', parameters: { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'] } } }];
+    assert.equal(validateRepairedToolDefinitions(recoverable, ok).valid, true);
+    // ...and still rejects an enum invented on a recoverable baseline
+    const withEnum = JSON.parse(JSON.stringify(ok));
+    withEnum[0].function.parameters.properties.count.enum = [1, 2];
+    assert.equal(validateRepairedToolDefinitions(recoverable, withEnum).valid, false);
+});

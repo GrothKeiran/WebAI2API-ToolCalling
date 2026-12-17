@@ -11,7 +11,9 @@ export {
     sendHeartbeat,
     sendApiError,
     buildChatCompletion,
-    buildChatCompletionChunk
+    buildChatCompletionChunk,
+    sendToolCallSse,
+    createToolSseStreamController
 } from './respond.js';
 export { createQueueManager } from './queue.js';
 export { parseRequest } from './api/openai/parse.js';

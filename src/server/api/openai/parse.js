@@ -8,6 +8,12 @@ import path from 'path';
 import sharp from 'sharp';
 import { IMAGE_POLICY } from '../../../backend/registry.js';
 import { ERROR_CODES, getErrorMessage } from '../../errors.js';
+import {
+    hasToolDefinitions,
+    normalizeToolDefinitions,
+    buildToolConversationPrompt,
+    repairToolDefinitionsWithSmallModel
+} from '../../tools/index.js';
 
 /**
  * 构造解析错误结果
@@ -69,6 +75,8 @@ export async function parseRequest(data, options) {
         getSupportedModels,
         getImagePolicy,
         getModelType,
+        toolConfig,
+        fetchImpl,
         requestId,
         logger
     } = options;
@@ -112,9 +120,22 @@ export async function parseRequest(data, options) {
     }
 
     // ============================================================
-    // 分支 A: 文本模型解析 (构建虚拟上下文)
+    // 分支 A: 文本模型解析 (普通对话 100% 走原逻辑；携带 tools/functions 启用工具调用流水线)
     // ============================================================
     if (isTextMode) {
+        if (hasToolDefinitions(data)) {
+            logger.info('服务器', '解析模式: 文本对话 + 工具调用协议 (XML Tool Calling)', { id: requestId });
+            return await parseToolTextRequest(data, {
+                tempDir,
+                imageLimit,
+                modelId: modelKey,
+                isStreaming,
+                toolConfig,
+                fetchImpl,
+                requestId,
+                logger
+            });
+        }
         return await parseTextRequest(messages, tempDir, imageLimit, modelKey, isStreaming);
     }
 
@@ -125,17 +146,14 @@ export async function parseRequest(data, options) {
 }
 
 /**
- * 解析文本请求 (构建虚拟上下文)
+ * 创建多模态内容文本/图片提取器（供文本对话与工具调用共享）
+ * @param {string} tempDir
+ * @param {number} imageLimit
  */
-async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming) {
-    let systemPrompt = '';
-    let historyPrompt = '';
-    let currentPrompt = '';
-
+function createContentProcessor(tempDir, imageLimit) {
     const imagePaths = [];
     let globalImageCount = 0;
 
-    // 辅助函数：处理单条消息内容
     async function processContent(content) {
         let textBuffer = '';
         if (typeof content === 'string') {
@@ -171,6 +189,116 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
         }
         return textBuffer;
     }
+
+    return { imagePaths, processContent };
+}
+
+/**
+ * 解析携带 tools[] / functions[] 的文本工具调用请求
+ * @param {object} data - 完整请求体
+ * @param {object} options
+ */
+async function parseToolTextRequest(data, options) {
+    const { tempDir, imageLimit, modelId, isStreaming, toolConfig, fetchImpl, requestId, logger } = options;
+    const messages = data.messages;
+
+    // 1. 快通道：本地归一化并校验 tools / functions / tool_choice / parallel_tool_calls
+    let normalized = normalizeToolDefinitions(data);
+
+    // 2. 慢通道（仅当本地定义校验失败且确实需要外部纠错、并且 fallback_cleaner 已启用时触发）
+    if (!normalized.valid && normalized.needsExternalRepair && toolConfig?.fallback_cleaner?.enabled === true) {
+        const targetKey = data.tools !== undefined ? 'tools' : 'functions';
+        const rawField = data[targetKey];
+
+        logger?.warn?.('工具调用', '[ToolCall] tool_definition_repair_start', {
+            id: requestId,
+            field: targetKey,
+            reason: normalized.error
+        });
+
+        const repairResult = await repairToolDefinitionsWithSmallModel({
+            rawInput: rawField,
+            config: toolConfig.fallback_cleaner,
+            meta: { id: requestId },
+            fetchImpl
+        });
+
+        if (repairResult.ok) {
+            const repairedData = { ...data, [targetKey]: repairResult.repaired };
+            const reNormalized = normalizeToolDefinitions(repairedData);
+            if (reNormalized.valid) {
+                logger?.info?.('工具调用', '[ToolCall] tool_definition_repair_ok', {
+                    id: requestId,
+                    field: targetKey,
+                    toolCount: reNormalized.tools.length
+                });
+                normalized = reNormalized;
+            } else {
+                logger?.warn?.('工具调用', '[ToolCall] tool_definition_repair_rejected', {
+                    id: requestId,
+                    reason: reNormalized.error
+                });
+                return parseError(ERROR_CODES.INVALID_TOOLS, reNormalized.error);
+            }
+        } else {
+            logger?.warn?.('工具调用', '[ToolCall] tool_definition_repair_rejected', {
+                id: requestId,
+                reason: repairResult.error || normalized.error
+            });
+            return parseError(ERROR_CODES.INVALID_TOOLS, repairResult.error || normalized.error);
+        }
+    }
+
+    if (!normalized.valid) {
+        return parseError(ERROR_CODES.INVALID_TOOLS, normalized.error);
+    }
+
+    // 校验至少存在一条非 system/developer 的对话消息（允许以 role: "tool" 结尾的多轮续跑）
+    const hasDialogueMsg = messages.some(m => m && m.role !== 'system' && m.role !== 'developer');
+    if (!hasDialogueMsg) {
+        return parseError(ERROR_CODES.NO_USER_MESSAGES);
+    }
+
+    // 2. 序列化完整多轮消息（保留 assistant.tool_calls 与 role: "tool"）并注入压缩 TS 签名与尾部锚定
+    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
+    const finalPrompt = await buildToolConversationPrompt(messages, {
+        tools: normalized.tools,
+        toolChoice: normalized.toolChoice,
+        parallelToolCalls: normalized.parallelToolCalls,
+        processContent
+    });
+
+    const forceDisableWebTools = toolConfig?.force_disable_web_tools !== false;
+
+    return {
+        success: true,
+        data: {
+            prompt: finalPrompt,
+            imagePaths,
+            modelId,
+            modelName: modelId,
+            isStreaming,
+            disableWebTools: forceDisableWebTools,
+            toolContext: {
+                tools: normalized.tools,
+                toolChoice: normalized.toolChoice,
+                parallelToolCalls: normalized.parallelToolCalls,
+                isLegacyFunctions: normalized.isLegacyFunctions,
+                prompt: finalPrompt
+            }
+        }
+    };
+}
+
+/**
+ * 解析文本请求 (构建虚拟上下文，普通聊天 100% 保持原逻辑)
+ */
+async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming) {
+    let systemPrompt = '';
+    let historyPrompt = '';
+    let currentPrompt = '';
+
+    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
 
     // 1. 提取 System Prompt
     const systemMsg = messages.find(m => m.role === 'system');

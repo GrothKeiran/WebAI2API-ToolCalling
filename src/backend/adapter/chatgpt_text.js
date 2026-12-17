@@ -11,7 +11,8 @@ import {
 import {
     normalizePageError,
     waitForInput,
-    gotoWithCheck
+    gotoWithCheck,
+    disableWebToolToggles
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
@@ -116,6 +117,11 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             } else {
                 logger.info('适配器', `未指定模型或未知模型 (${modelId})，跳过模型选择`, meta);
             }
+        }
+
+        // 2.5 工具调用模式：强制关闭 ChatGPT 网页端 Search / Deep research / Canvas 等内置工具
+        if (meta?.disableWebTools === true) {
+            await disableWebToolToggles(page, {}, meta);
         }
 
         // 3. 上传图片 (双击 Add files and more 按钮)

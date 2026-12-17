@@ -6,6 +6,7 @@ server:
   port: 3000
   # 鉴权 API Token 至少为 10 个字符 (可使用 npm run genkey 生成)
   # 该配置会对 API 接口和 WebUI 生效
+  # 也支持通过环境变量 WEBAI_SERVER_AUTH (或 WEBAI_AUTH_TOKEN) 覆盖，避免密钥落盘
   auth: sk-change-me-to-your-secure-key
   # 流式请求心跳设置 (自动对 stream: true 的请求发送心跳防止超时)
   keepalive:
@@ -215,3 +216,33 @@ browser:
     # 代理认证 (可选)
     # user: username
     # passwd: password
+
+# ========================================
+# 工具调用 (Tool Calling) 配置
+# ========================================
+# 仅当请求携带 tools[] (或旧版 functions[]) 且目标为文本对话适配器时生效
+# 普通文本对话、生图/生视频请求完全走原有逻辑，不受此段配置影响
+tool_calling:
+  # 当请求携带 tools[] 时，强制关闭上游网页端内置工具（如 Search / 联网搜索 / 深度研究 / 画布）
+  # 避免网页模型绕过 XML 协议去调用平台自带工具
+  force_disable_web_tools: true
+
+  # 慢通道：外部兼容 OpenAI 的小模型受限解码清洗（仅本地 XML 解析或 ajv Schema 校验失败时触发）
+  # 敏感密钥与端点支持通过环境变量覆盖（优先级高于配置文件）：
+  #   - WEBAI_TOOL_CLEANER_API_KEY          (或 TOOL_CALLING_FALLBACK_API_KEY)
+  #   - WEBAI_TOOL_CLEANER_BASE_URL         (或 TOOL_CALLING_FALLBACK_BASE_URL)
+  #   - WEBAI_TOOL_CLEANER_MODEL            (或 TOOL_CALLING_FALLBACK_MODEL)
+  #   - WEBAI_TOOL_CLEANER_ENABLED          (或 TOOL_CALLING_FALLBACK_ENABLED, "true"/"false")
+  #   - WEBAI_TOOL_CLEANER_ENABLE_THINKING  (或 TOOL_CALLING_FALLBACK_ENABLE_THINKING, "true"/"false"/"auto")
+  fallback_cleaner:
+    enabled: false          # 默认关闭，配好 base_url / api_key / model 后设为 true
+    base_url: ""            # OpenAI 兼容接口根地址，例如 https://api.openai.com/v1
+    api_key: ""             # 建议留空并改用环境变量 WEBAI_TOOL_CLEANER_API_KEY 注入
+    model: ""               # 清洗用小模型名称，例如 gpt-4o-mini / qwen-turbo
+    enable_thinking: false  # 控制清洗小模型是否开启思考模式（false=关闭以降低延迟，true=开启，null=不传参数由上游默认）
+    timeout_ms: 8000        # 单次小模型清洗请求超时（毫秒）
+
+  # 代理层静默纠错重试（仅快通道失败且慢通道未开启/返回 missing_params/校验仍不合法/必调工具却返回纯文本时触发）
+  silent_retry:
+    enabled: true           # 默认开启
+    max_retries: 1          # 最大静默重试次数（设为 0 可关闭）

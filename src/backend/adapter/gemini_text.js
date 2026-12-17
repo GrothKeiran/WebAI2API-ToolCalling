@@ -13,7 +13,8 @@ import {
     normalizeHttpError,
     waitForInput,
     gotoWithCheck,
-    waitApiResponse
+    waitApiResponse,
+    disableWebToolToggles
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
@@ -85,6 +86,11 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
         // 1. 等待输入框加载
         await waitForInput(page, inputLocator, { click: false });
+
+        // 1.5 工具调用模式：强制关闭网页端 Deep Research / Canvas / Search 等内置工具
+        if (meta?.disableWebTools === true) {
+            await disableWebToolToggles(page, {}, meta);
+        }
 
         // 2. 上传图片
         if (imgPaths && imgPaths.length > 0) {
