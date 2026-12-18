@@ -1066,16 +1066,36 @@ export async function clickQwenControl(page, locator, options = {}) {
 }
 
 /**
+ * 检测选项节点是否位于悬停二级菜单（.wms-popup--secondary）内部
+ * @param {import('playwright-core').Locator} opt
+ * @returns {Promise<boolean>}
+ */
+async function isOptionInsideSecondaryPopup(opt) {
+    if (!opt || typeof opt.evaluate !== 'function') return false;
+    try {
+        const res = await opt.evaluate((node) => ({
+            inSecondary: Boolean(node && typeof node.closest === 'function' && node.closest('.wms-popup--secondary'))
+        }));
+        return res?.inSecondary === true;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * 在指定选项列表中按完整模型名精确查找可见匹配项
  * @param {import('playwright-core').Locator} optionsLocator
  * @param {Set<string>} normalizedTargetSet
+ * @param {{ excludeSecondary?: boolean }} [options={}]
  * @returns {Promise<import('playwright-core').Locator|null>}
  */
-async function findExactVisibleModelOption(optionsLocator, normalizedTargetSet) {
+async function findExactVisibleModelOption(optionsLocator, normalizedTargetSet, options = {}) {
+    const excludeSecondary = options?.excludeSecondary === true;
     const count = await optionsLocator.count().catch(() => 0);
     for (let i = 0; i < count; i++) {
         const opt = optionsLocator.nth(i);
         if (!(await isLocatorVisibleSafe(opt))) continue;
+        if (excludeSecondary && await isOptionInsideSecondaryPopup(opt)) continue;
         const title = await readOptionModelTitle(opt);
         if (title && normalizedTargetSet.has(title)) {
             return opt;
@@ -1085,14 +1105,14 @@ async function findExactVisibleModelOption(optionsLocator, normalizedTargetSet) 
 }
 
 /**
- * 在桌面主菜单与移动底部菜单选项中按完整模型名查找可见匹配项
+ * 在桌面主菜单与移动底部菜单选项中按完整模型名查找可见匹配项（明确排除 .wms-popup--secondary 二级悬停菜单项）
  * @param {import('playwright-core').Page} page
  * @param {Set<string>} normalizedTargetSet
  * @returns {Promise<import('playwright-core').Locator|null>}
  */
 async function findPrimaryOrMobileModelOption(page, normalizedTargetSet) {
     const desktopOptions = page.locator('div.wms-list__item[role="option"]');
-    const desktopMatched = await findExactVisibleModelOption(desktopOptions, normalizedTargetSet);
+    const desktopMatched = await findExactVisibleModelOption(desktopOptions, normalizedTargetSet, { excludeSecondary: true });
     if (desktopMatched) return desktopMatched;
 
     const mobileOptions = page.locator('div.mms-list__item[role="option"]');

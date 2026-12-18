@@ -585,9 +585,21 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
         page.cursor = { getLocation: () => ({ x: 10, y: 10 }) };
         const capturedPayloads = [];
         let corridorNullInjected = 0;
+        let movesDuringNullCorridor = 0;
+        let awaitingCorridorReject = false;
 
         if (failNetCorridorTimes > 0) {
             let remainingCorridorFails = failNetCorridorTimes;
+            const origMouseMove = page.mouse.move.bind(page.mouse);
+            page.mouse.move = async (...args) => {
+                if (awaitingCorridorReject) movesDuringNullCorridor += 1;
+                return await origMouseMove(...args);
+            };
+            const origKeyPress = page.keyboard.press.bind(page.keyboard);
+            page.keyboard.press = async (key, ...rest) => {
+                if (key === 'Escape') awaitingCorridorReject = false;
+                return await origKeyPress(key, ...rest);
+            };
             const origLocator = page.locator.bind(page);
             const wrapCorridorLoc = (loc) => new Proxy(loc, {
                 get(target, prop) {
@@ -596,6 +608,7 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
                             if (opts?.timeout === 800 && remainingCorridorFails > 0) {
                                 remainingCorridorFails -= 1;
                                 corridorNullInjected += 1;
+                                awaitingCorridorReject = true;
                                 return null;
                             }
                             return await target.boundingBox(opts);
@@ -684,7 +697,7 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
                 openPopovers: document.querySelectorAll('.el-popper.open').length,
                 netBadgeVisible: document.querySelector('button.network-status-button')?.classList.contains('visible') || false
             }));
-            return { res, probe, capturedPayloads, corridorNullInjected };
+            return { res, probe, capturedPayloads, corridorNullInjected, movesDuringNullCorridor };
         } finally {
             await context.close();
         }
@@ -744,12 +757,12 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
             failNetCorridorTimes: 1
         });
         assert.equal(s4.corridorNullInjected, 1, '应精确注入 1 次走廊矩形读取失败');
+        assert.equal(s4.movesDuringNullCorridor, 0, '走廊测量返回 null 时必须直接拒绝且零鼠标移动，绝不得退回默认贝塞尔曲线');
         assert.equal(s4.res.error, undefined, `首次走廊矩形读取失败后重悬停应恢复成功: ${s4.res.error}`);
         assert.equal(s4.res.text, 'HOVER_RECOVER_OK');
         assert.equal(s4.probe.netBadgeVisible, true);
         assert.equal(s4.probe.openPopovers, 0);
         assert.equal(s4.probe.trapClicks, 0, '走廊测量失败恢复期间绝不得误点底层按钮');
-        assert.equal(s4.probe.submenuHoverClosedCount, 0, '绝不得退回默认贝塞尔曲线导致划出热区收起子菜单');
         assert.equal(s4.probe.sendCount, 1);
         assert.equal(s4.capturedPayloads[0].meta_data.is_networking, false);
     } finally {
