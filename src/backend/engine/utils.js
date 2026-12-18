@@ -653,10 +653,11 @@ function isTargetSufficientlyInView(box, visibleRect, viewport) {
  * @param {number} remainingMs
  * @returns {Promise<import('playwright-core').ElementHandle>}
  */
-async function resolveClickElement(page, target, remainingMs) {
-    const budget = Math.max(1, Math.min(remainingMs, 2500));
+async function resolveClickElement(page, target, remainingMs, options = {}) {
+    const maxBudgetMs = Number.isFinite(options?.maxBudgetMs) ? options.maxBudgetMs : 4500;
+    const budget = Math.max(1, Math.min(remainingMs, maxBudgetMs));
     if (typeof target === 'string') {
-        const el = await runWithTimeout(() => page.$(target), budget, 'CLICK_TIMEOUT');
+        const el = await runWithTimeout(() => page.$(target), budget, 'CLICK_TIMEOUT(resolve_element)');
         if (!el) throw new Error(`未找到: ${target}`);
         return el;
     }
@@ -664,7 +665,7 @@ async function resolveClickElement(page, target, remainingMs) {
         const el = await runWithTimeout(
             () => target.elementHandle({ timeout: budget }),
             budget,
-            'CLICK_TIMEOUT'
+            'CLICK_TIMEOUT(resolve_element)'
         );
         if (!el) throw new Error('Locator 未匹配到元素');
         return el;
@@ -677,13 +678,16 @@ async function resolveClickElement(page, target, remainingMs) {
 
 /**
  * 校验页面在指定坐标处的最上层元素是否为目标本身或其子元素
+ * - 仅在无 evaluate / 非 DOM 环境下返回 skipped=true；
+ * - 真实命中检测超时或执行抛错时返回明确未知态 `{ ok: false, skipped: false, unknown: true, reason }`，
+ *   严禁伪报 `ok: true` 掩盖遮挡状态。
  * @param {import('playwright-core').ElementHandle} el
  * @param {number} x
  * @param {number} y
- * @param {number} [timeoutMs=800]
- * @returns {Promise<{ ok: boolean, skipped?: boolean, reason?: string, hitTag?: string|null, hitClass?: string }>}
+ * @param {number} [timeoutMs=1500]
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, unknown?: boolean, reason?: string, hitTag?: string|null, hitClass?: string }>}
  */
-async function checkClickPointHit(el, x, y, timeoutMs = 800) {
+async function checkClickPointHit(el, x, y, timeoutMs = 1500) {
     if (!el || typeof el.evaluate !== 'function') {
         return { ok: true, skipped: true };
     }
@@ -705,12 +709,23 @@ async function checkClickPointHit(el, x, y, timeoutMs = 800) {
                     hitClass: typeof hit.className === 'string' ? hit.className.slice(0, 80) : ''
                 };
             }, { x, y }),
-            Math.max(100, Math.min(timeoutMs, 800)),
+            Math.max(100, Math.min(timeoutMs, 1500)),
             'HIT_TEST_TIMEOUT'
         );
-        return res || { ok: true, skipped: true };
-    } catch {
-        return { ok: true, skipped: true };
+        if (!res || typeof res !== 'object' || typeof res.ok !== 'boolean') {
+            return { ok: false, skipped: false, unknown: true, reason: 'hit_test_invalid_result' };
+        }
+        return res;
+    } catch (err) {
+        const msg = String(err?.message || 'hit_test_failed');
+        const isTimeout = /HIT_TEST_TIMEOUT|timeout/i.test(msg);
+        return {
+            ok: false,
+            skipped: false,
+            unknown: true,
+            reason: isTimeout ? 'hit_test_timeout' : 'hit_test_error',
+            error: msg.slice(0, 100)
+        };
     }
 }
 
@@ -733,8 +748,8 @@ async function ensureClickTargetInView(page, target, initialEl, viewport, deadli
         if (typeof handle?.boundingBox !== 'function') {
             return { box: null, visibleRect: null, noBoxApi: true };
         }
-        const box = await runWithTimeout(() => handle.boundingBox(), Math.min(rem, 1500), 'CLICK_TIMEOUT');
-        const visibleRect = box ? await getClippedVisibleClickRect(handle, box, viewport, Math.min(rem, 1000)) : null;
+        const box = await runWithTimeout(() => handle.boundingBox(), Math.min(rem, 3000), 'CLICK_TIMEOUT(measure_box)');
+        const visibleRect = box ? await getClippedVisibleClickRect(handle, box, viewport, Math.min(rem, 2000)) : null;
         return { box, visibleRect, noBoxApi: false };
     };
 
@@ -836,15 +851,22 @@ async function resolveClickPoint(el, visibleRect, viewport, options = {}) {
 
     let lastHit = null;
     for (const pt of candidates) {
-        const rem = options.deadline ? options.deadline - Date.now() : 800;
-        if (rem <= 0) throw new Error('CLICK_TIMEOUT');
-        const hit = await checkClickPointHit(el, pt.x, pt.y, Math.min(rem, 600));
+        const rem = options.deadline ? options.deadline - Date.now() : 1500;
+        if (rem <= 0) throw new Error('CLICK_TIMEOUT(hit_test)');
+        const hit = await checkClickPointHit(el, pt.x, pt.y, Math.min(rem, 1500));
         if (hit.ok) {
             return pt;
         }
         lastHit = hit;
+        // 真实命中检测超时或异常时不再反复重试多个候选点，立即 fail-closed
+        if (hit.unknown) {
+            break;
+        }
     }
 
+    if (lastHit?.unknown) {
+        throw new Error(`TARGET_OCCLUDED: 无法确认目标命中状态 (${lastHit.reason || 'hit_test_unknown'})`);
+    }
     const occluder = lastHit?.hitTag
         ? `${lastHit.hitTag}${lastHit.hitClass ? `.${lastHit.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
         : (lastHit?.reason || 'unknown');
@@ -1274,8 +1296,8 @@ async function moveCursorHumanized(page, state, destination, {
             }
             await runWithTimeout(
                 () => trackInFlightPageOperation(page, Promise.resolve(page.mouse.move(pt.x, pt.y))),
-                Math.min(stepRemaining, 2500),
-                'CLICK_TIMEOUT',
+                Math.min(stepRemaining, 4000),
+                'CLICK_TIMEOUT(mouse_move)',
                 signal
             );
             state.cursorPos = { x: pt.x, y: pt.y };
@@ -1432,22 +1454,25 @@ export async function safeClick(page, target, options = {}) {
                 if (verifyHit || pathStyle === 'submenu') {
                     throwIfAborted(signal);
                     const postRem = deadline - Date.now();
-                    if (postRem <= 0) throw new Error('CLICK_TIMEOUT');
+                    if (postRem <= 0) throw new Error('CLICK_TIMEOUT(post_verify)');
                     let postEl = el;
                     if (target && typeof target.elementHandle === 'function') {
                         try {
-                            postEl = await resolveClickElement(page, target, Math.min(postRem, 800));
-                        } catch {
+                            postEl = await resolveClickElement(page, target, Math.min(postRem, 2500), { maxBudgetMs: 2500 });
+                        } catch (postResolveErr) {
                             throwIfAborted(signal);
-                            throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标已消失');
+                            if (pathStyle === 'submenu' || !/CLICK_TIMEOUT/.test(String(postResolveErr?.message || ''))) {
+                                throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标已消失');
+                            }
+                            throw postResolveErr;
                         }
                     }
                     throwIfAborted(signal);
                     if (typeof postEl?.boundingBox === 'function') {
                         const postBox = await runWithTimeout(
                             () => postEl.boundingBox(),
-                            Math.min(Math.max(1, deadline - Date.now()), 800),
-                            'CLICK_TIMEOUT',
+                            Math.min(Math.max(1, deadline - Date.now()), 2500),
+                            'CLICK_TIMEOUT(post_box)',
                             signal
                         );
                         if (!postBox || !(postBox.width > 0 && postBox.height > 0)) {
@@ -1459,11 +1484,11 @@ export async function safeClick(page, target, options = {}) {
                         }
                     }
                     throwIfAborted(signal);
-                    const postHit = await checkClickPointHit(postEl, pt.x, pt.y, Math.min(Math.max(1, deadline - Date.now()), 600));
+                    const postHit = await checkClickPointHit(postEl, pt.x, pt.y, Math.min(Math.max(1, deadline - Date.now()), 1500));
                     throwIfAborted(signal);
                     if (!postHit.ok || (pathStyle === 'submenu' && postHit.skipped)) {
-                        if (pathStyle === 'submenu' && postHit.skipped) {
-                            throw new Error('TARGET_OCCLUDED: 无法确认子菜单目标命中');
+                        if (pathStyle === 'submenu' && (postHit.skipped || postHit.unknown)) {
+                            throw new Error(`TARGET_OCCLUDED: 无法确认子菜单目标命中 (${postHit.reason || 'skipped'})`);
                         }
                         const occluder = postHit.hitTag
                             ? `${postHit.hitTag}${postHit.hitClass ? `.${postHit.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
@@ -1489,8 +1514,8 @@ export async function safeClick(page, target, options = {}) {
                 }
                 await runWithTimeout(
                     () => trackInFlightPageOperation(page, Promise.resolve(page.mouse.click(pt.x, pt.y, { clickCount }))),
-                    Math.min(clickRem, 2500),
-                    'CLICK_TIMEOUT',
+                    Math.min(clickRem, 4000),
+                    'CLICK_TIMEOUT(mouse_click)',
                     signal
                 );
                 state.cursorPos = sanitizeCursorPos(pt, state.cursorPos);

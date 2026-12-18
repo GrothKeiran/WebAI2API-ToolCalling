@@ -205,6 +205,58 @@ export function buildChatCompletionChunk(content, modelName, finishReason = 'sto
 }
 
 /**
+ * 以标准 OpenAI / DeepSeek SSE 多分片协议输出纯文本与思维链响应：
+ * 1. 若含 reasoningContent，先独立发出 `delta: { role: "assistant", reasoning_content }`（`finish_reason: null`，不含 `content`）；
+ * 2. 再发出 `delta: { content }`（`finish_reason: null`）；
+ * 3. 最后发出空 delta 的 `finish_reason: "stop"` 终结块与 `data: [DONE]`；
+ * 彻底避免把 `reasoning_content`、`content` 与 `finish_reason: "stop"` 挤在同一帧导致 CLIProxyAPI / Cherry Studio 等客户端忽略思维链。
+ * @param {import('http').ServerResponse} res
+ * @param {object} params
+ * @param {string} [params.id]
+ * @param {number} [params.created]
+ * @param {string} [params.modelName]
+ * @param {string} [params.content='']
+ * @param {string|null} [params.reasoningContent=null]
+ */
+export function sendTextSse(res, {
+    id,
+    created,
+    modelName,
+    content = '',
+    reasoningContent = null
+}) {
+    if (!isResponseWritable(res)) return;
+    const chunkId = id || ('chatcmpl-' + Date.now());
+    const chunkCreated = created || Math.floor(Date.now() / 1000);
+    let roleSent = false;
+
+    if (reasoningContent) {
+        roleSent = true;
+        sendSse(res, buildChatCompletionChunk(undefined, modelName, null, reasoningContent, {
+            id: chunkId,
+            created: chunkCreated,
+            omitContent: true,
+            role: 'assistant'
+        }));
+    }
+
+    const contentOpts = {
+        id: chunkId,
+        created: chunkCreated,
+        ...(roleSent ? {} : { role: 'assistant' })
+    };
+    roleSent = true;
+    sendSse(res, buildChatCompletionChunk(content ?? '', modelName, null, null, contentOpts));
+
+    sendSse(res, buildChatCompletionChunk(undefined, modelName, 'stop', null, {
+        id: chunkId,
+        created: chunkCreated,
+        omitContent: true
+    }));
+    sendSseDone(res);
+}
+
+/**
  * 以标准 OpenAI SSE 格式输出 tool_calls 响应序列
  * @param {import('http').ServerResponse} res - HTTP 响应对象
  * @param {object} params

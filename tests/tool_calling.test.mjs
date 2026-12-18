@@ -2005,3 +2005,89 @@ test('16. fallbackCleaner and silentRetry normalize outer legacy XML tags while 
     const retryWithoutCode = retryPrompt.replace(innerUserCode, '__CODE_LITERAL__');
     assert.equal(/<\/?(?:tool_call|tool_result|param)\b/i.test(retryWithoutCode), false, 'silentRetry prompt 除用户代码外不得含旧协议标签');
 });
+
+// =========================================================================
+// 17. 普通流式聊天标准三段 SSE 分帧（reasoning_content 独立首帧，适配 CLIProxyAPI / Cherry Studio）
+//     以及 stream=true 前置参数校验失败直接返回真实 HTTP 4xx JSON（绝不先发 200 SSE 导致网关报 502）
+// =========================================================================
+test('17. Plain streaming chat emits standard multi-chunk SSE for reasoning_content and returns HTTP 4xx JSON on pre-queue validation errors', async () => {
+    const qm = createQueueManager(
+        { maxConcurrent: 1, queueBuffer: 2, keepaliveMode: 'comment' },
+        {
+            initBrowser: async () => ({ poolManager: {} }),
+            config: { server: { imageMarkdown: false }, tool_calling: normalizeToolCallingConfig(undefined, {}) },
+            generate: async () => ({
+                text: '最终答案：437',
+                reasoning: '先拆解 23 * 19 = 23 * 20 - 23 = 437'
+            })
+        }
+    );
+
+    const router = createOpenAIRouter({
+        backendName: 'pool',
+        getModels: () => ({ data: [{ id: 'glm-5.4-deep-thinking' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        queueManager: qm,
+        config: { tool_calling: normalizeToolCallingConfig(undefined, {}) }
+    });
+
+    const invoke = async (payload) => {
+        const req = new EventEmitter();
+        req.method = 'POST';
+        req[Symbol.asyncIterator] = async function* () {
+            yield Buffer.from(JSON.stringify(payload));
+        };
+        const res = createMockRes();
+        await router(req, res, '/chat/completions', new URL('http://localhost/v1/chat/completions'));
+        const deadline = Date.now() + 2000;
+        while (!res.writableEnded && Date.now() < deadline) await new Promise(r => setTimeout(r, 15));
+        return res;
+    };
+
+    // 17a. 普通流式聊天（无 tools）带 reasoning -> 严格三段标准分帧：
+    //      Chunk 1: role=assistant + reasoning_content（无 content, finish_reason=null）
+    //      Chunk 2: content（无 reasoning_content, finish_reason=null）
+    //      Chunk 3: 空 delta + finish_reason="stop"
+    //      Event 4: [DONE]
+    const sseRes = await invoke({
+        model: 'glm-5.4-deep-thinking',
+        stream: true,
+        messages: [{ role: 'user', content: '23 * 19 等于多少？' }]
+    });
+    assert.equal(sseRes.statusCode, 200);
+    const events = parseSseEvents(sseRes.body);
+    assert.equal(events.length, 4, `应严格输出 3 个业务 chunk + [DONE]，实际: ${JSON.stringify(events)}`);
+    assert.equal(events[3], '[DONE]');
+
+    const [c1, c2, c3] = events;
+    assert.equal(c1.id, c2.id);
+    assert.equal(c2.id, c3.id);
+    assert.equal(c1.created, c2.created);
+    assert.equal(c2.created, c3.created);
+
+    assert.equal(c1.choices[0].delta.role, 'assistant');
+    assert.equal(c1.choices[0].delta.reasoning_content, '先拆解 23 * 19 = 23 * 20 - 23 = 437');
+    assert.equal('content' in c1.choices[0].delta, false, '思维链分片不得混入 content');
+    assert.equal(c1.choices[0].finish_reason, null, '思维链分片 finish_reason 必须为 null');
+
+    assert.equal(c2.choices[0].delta.content, '最终答案：437');
+    assert.equal('reasoning_content' in c2.choices[0].delta, false, '正文分片不得重复混入 reasoning_content');
+    assert.equal(c2.choices[0].finish_reason, null, '正文分片 finish_reason 必须为 null');
+
+    assert.deepEqual(c3.choices[0].delta, {});
+    assert.equal(c3.choices[0].finish_reason, 'stop');
+
+    // 17b. stream=true 时若模型无效（前置校验失败）-> 必须返回真实 HTTP 4xx JSON，而非 HTTP 200 SSE 错误载荷
+    const badModelRes = await invoke({
+        model: 'non-existent-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }]
+    });
+    assert.equal(badModelRes.statusCode, 400, '前置参数校验失败必须返回真实 HTTP 400 而非 HTTP 200 SSE');
+    assert.equal(badModelRes.headers['Content-Type'], 'application/json');
+    const badJson = JSON.parse(badModelRes.body);
+    assert.equal(badJson.error.code, 'INVALID_MODEL');
+});

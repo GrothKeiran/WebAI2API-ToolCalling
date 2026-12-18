@@ -20,10 +20,13 @@ import {
     rewriteChatglmRequestPayload,
     verifyChatglmRequestSafeForSend,
     selectChatglmAnswerFromDomSnapshot,
+    ensureChatglmWebSearchDisabled,
+    closeChatglmPopups,
     syncModels
 } from '../src/backend/adapter/chatglm_text.js';
 import { registry } from '../src/backend/registry.js';
 import { Worker } from '../src/backend/pool/Worker.js';
+import { trackInFlightPageOperation } from '../src/backend/engine/utils.js';
 import { parseRequest } from '../src/server/api/openai/parse.js';
 import { runToolCallingPipeline } from '../src/server/tools/index.js';
 import { normalizeToolCallingConfig } from '../src/config/index.js';
@@ -792,4 +795,222 @@ test('6. ChatGLM SSE 原生工具误调信号：精确区分 tool_calls/tool_res
     assert.equal(shortRes.error, undefined);
     assert.equal(shortRes.text, '用命令行来查找这个文件：');
     assert.equal(shortRes.nativeToolAttempted, true);
+});
+
+test('7. ChatGLM 工具菜单非遮挡 CLICK_TIMEOUT 受控回退、TARGET_OCCLUDED 严格阻断与无 Escape 弹窗点击外部收起', async () => {
+    // 7a. `+` 按钮拟人点击触发 CLICK_TIMEOUT -> 受控原生点击降级成功打开菜单并完成关闭联网搜索（绝不直接 502）
+    {
+        let addMenuOpen = false;
+        let netMenuOpen = false;
+        let networkOff = false;
+        let nativeAddClickCount = 0;
+
+        const makeLoc = ({
+            visible = () => true,
+            text = () => '',
+            attrs = () => ({}),
+            box = () => ({ x: 227, y: 364, width: 32, height: 32 }),
+            onNativeClick = null,
+            onHandleClick = null,
+            onHover = null,
+            occluded = false,
+            subVisible = () => false
+        }) => {
+            const loc = {
+                async count() { return visible() ? 1 : 0; },
+                nth() { return loc; },
+                first() { return loc; },
+                async isVisible() { return visible(); },
+                async boundingBox() { return visible() ? box() : null; },
+                async innerText() { return text(); },
+                async getAttribute(k) { return attrs()[k] ?? null; },
+                async evaluate(fn) {
+                    if (occluded) return { inView: true, occluded: true, hitTag: 'DIV', hitClass: 'el-overlay' };
+                    return { inView: true, occluded: false };
+                },
+                async hover() { if (onHover) onHover(); },
+                async click(opts) {
+                    if (onNativeClick) return await onNativeClick(opts);
+                },
+                async elementHandle() {
+                    return {
+                        async scrollIntoViewIfNeeded() { },
+                        async boundingBox() { return visible() ? box() : null; },
+                        async evaluate(_fn, arg) {
+                            if (arg && typeof arg === 'object' && 'x' in arg) {
+                                return { ok: !occluded, reason: occluded ? 'occluded' : 'ok', hitTag: occluded ? 'DIV' : null, hitClass: occluded ? 'el-overlay' : '' };
+                            }
+                            return visible() ? box() : null;
+                        },
+                        async click() {
+                            if (onHandleClick) return await onHandleClick();
+                        },
+                        asElement() { return this; }
+                    };
+                },
+                locator() {
+                    return makeLoc({ visible: subVisible });
+                }
+            };
+            return loc;
+        };
+
+        const page = {
+            _humanizeCursorMode: false,
+            viewportSize: () => ({ width: 1280, height: 720 }),
+            keyboard: { async press() { } },
+            mouse: { async click() { addMenuOpen = false; netMenuOpen = false; } },
+            async evaluate() { return { width: 1280, height: 720, x: 640, y: 40 }; },
+            locator(sel) {
+                if (sel === 'button.network-status-button') {
+                    return makeLoc({
+                        visible: () => networkOff,
+                        attrs: () => ({ class: networkOff ? 'network-status-button' : 'network-status-button network-status-button--active' })
+                    });
+                }
+                if (sel.includes('tool-icon-button--add-menu') || sel === 'button[aria-label="添加"]') {
+                    return makeLoc({
+                        onHandleClick: async () => { throw new Error('CLICK_TIMEOUT(resolve_element)'); },
+                        onNativeClick: async (opts) => {
+                            assert.notEqual(opts?.force, true, '受控原生点击降级严禁使用 force:true 穿透遮挡');
+                            nativeAddClickCount += 1;
+                            addMenuOpen = true;
+                        }
+                    });
+                }
+                if (sel.includes('chat-sender-add-popover')) {
+                    return makeLoc({ visible: () => addMenuOpen, box: () => ({ x: 139, y: 404, width: 160, height: 94 }) });
+                }
+                if (sel.includes('chat-sender-network-popover')) {
+                    return makeLoc({ visible: () => netMenuOpen, box: () => ({ x: 305, y: 430, width: 180, height: 88 }) });
+                }
+                if (sel === 'button.sender-add-menu__row') {
+                    return makeLoc({
+                        visible: () => addMenuOpen,
+                        text: () => '联网搜索',
+                        box: () => ({ x: 145, y: 450, width: 148, height: 34 }),
+                        onHover: () => { netMenuOpen = true; },
+                        onHandleClick: () => { netMenuOpen = true; },
+                        onNativeClick: () => { netMenuOpen = true; }
+                    });
+                }
+                if (sel === 'button.sender-network-menu__row') {
+                    return makeLoc({
+                        visible: () => netMenuOpen,
+                        text: () => '关闭 不再联网获取信息',
+                        box: () => ({ x: 312, y: 472, width: 166, height: 34 }),
+                        onHandleClick: () => { networkOff = true; netMenuOpen = false; addMenuOpen = false; },
+                        subVisible: () => networkOff
+                    });
+                }
+                return makeLoc({ visible: () => false });
+            }
+        };
+
+        const res = await ensureChatglmWebSearchDisabled(page, { controlClickTimeoutMs: 600 });
+        assert.equal(res.ok, true, `非遮挡 CLICK_TIMEOUT 时 + 菜单应经受控降级成功关闭联网，实际: ${JSON.stringify(res)}`);
+        assert.equal(networkOff, true);
+        assert.equal(nativeAddClickCount, 1);
+    }
+
+    // 7b. `+` 按钮被遮挡（TARGET_OCCLUDED）时严禁任何原生/DOM 穿透回退，必须 fail-closed 阻断
+    {
+        let nativeClickCalled = 0;
+        const occludedLoc = {
+            async count() { return 1; },
+            nth() { return occludedLoc; },
+            first() { return occludedLoc; },
+            async isVisible() { return true; },
+            async boundingBox() { return { x: 227, y: 364, width: 32, height: 32 }; },
+            async getAttribute() { return ''; },
+            async evaluate() { return { inView: true, occluded: true, hitTag: 'DIV', hitClass: 'el-overlay-modal' }; },
+            async click() { nativeClickCalled += 1; }
+        };
+        const occludedPage = {
+            _humanizeCursorMode: false,
+            keyboard: { async press() { } },
+            locator(sel) {
+                if (sel.includes('tool-icon-button--add-menu')) return occludedLoc;
+                return { async count() { return 0; }, nth() { return null; }, first() { return { async count() { return 0; } }; } };
+            }
+        };
+        const resOccluded = await ensureChatglmWebSearchDisabled(occludedPage, { controlClickTimeoutMs: 400 });
+        assert.equal(resOccluded.ok, false, '目标被遮挡时必须严格 fail-closed 拒绝');
+        assert.match(resOccluded.error, /TARGET_OCCLUDED/);
+        assert.equal(nativeClickCalled, 0, 'TARGET_OCCLUDED 严禁触发任何原生点击穿透');
+    }
+
+    // 7b-2. 存在未排空在途操作时，受控降级必须拒绝执行原生点击，防止与滞留操作重叠误点
+    {
+        let nativeClickCalled = 0;
+        const page = {
+            _humanizeCursorMode: false,
+            viewportSize: () => ({ width: 1280, height: 720 }),
+            keyboard: { async press() { } },
+            locator(sel) {
+                if (sel.includes('tool-icon-button--add-menu') || sel === 'button[aria-label="添加"]') {
+                    const loc = {
+                        async count() { return 1; },
+                        nth() { return loc; },
+                        first() { return loc; },
+                        async isVisible() { return true; },
+                        async boundingBox() { return { x: 227, y: 364, width: 32, height: 32 }; },
+                        async getAttribute() { return ''; },
+                        async evaluate() { return { inView: true, occluded: false }; },
+                        async click() { nativeClickCalled += 1; },
+                        async elementHandle() {
+                            return {
+                                async boundingBox() { return { x: 227, y: 364, width: 32, height: 32 }; },
+                                async evaluate(_fn, arg) {
+                                    if (arg && typeof arg === 'object' && 'x' in arg) return { ok: true, reason: 'ok' };
+                                    return { x: 227, y: 364, width: 32, height: 32 };
+                                },
+                                async click() { throw new Error('CLICK_TIMEOUT(mouse_click)'); },
+                                asElement() { return this; }
+                            };
+                        }
+                    };
+                    return loc;
+                }
+                return { async count() { return 0; }, nth() { return null; }, first() { return { async count() { return 0; } }; } };
+            }
+        };
+        // 登记一个挂起超过预算的在途操作
+        trackInFlightPageOperation(page, new Promise(() => { }));
+        const resBusy = await ensureChatglmWebSearchDisabled(page, { controlClickTimeoutMs: 250 });
+        assert.equal(resBusy.ok, false, '在途操作未排空时绝不得执行原生点击降级');
+        assert.equal(nativeClickCalled, 0, '在途操作未排空时原生点击调用次数必须为 0');
+    }
+
+    // 7c. 实测 `.chat-sender-add-popover` 不响应 Escape：closeChatglmPopups 必须通过安全空白区域点击将其关闭
+    {
+        let popoverOpen = true;
+        const outsideClicks = [];
+        const page = {
+            keyboard: { async press() { /* Escape 故意不关闭浮层，复刻实测行为 */ } },
+            async evaluate() { return { x: 704, y: 24 }; },
+            mouse: {
+                async click(x, y) {
+                    outsideClicks.push({ x, y });
+                    popoverOpen = false;
+                }
+            },
+            locator(sel) {
+                if (sel.includes('chat-sender-add-popover')) {
+                    const loc = {
+                        async count() { return popoverOpen ? 1 : 0; },
+                        nth() { return loc; },
+                        async isVisible() { return popoverOpen; },
+                        async boundingBox() { return popoverOpen ? { x: 139, y: 404, width: 160, height: 94 } : null; }
+                    };
+                    return loc;
+                }
+                return { async count() { return 0; }, nth() { return null; } };
+            }
+        };
+        const closeRes = await closeChatglmPopups(page, { popupSelectors: ['.chat-sender-add-popover'] });
+        assert.equal(closeRes.closed, true, 'Escape 无效时应通过安全空白区点击收起浮层');
+        assert.equal(outsideClicks.length, 1);
+        assert.deepEqual(outsideClicks[0], { x: 704, y: 24 });
+    }
 });

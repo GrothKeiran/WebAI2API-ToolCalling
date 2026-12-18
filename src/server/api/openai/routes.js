@@ -99,6 +99,7 @@ export function createOpenAIRouter(context) {
         const controller = new AbortController();
         const { signal } = controller;
         let isStreaming = false;
+        let sseHeadersSent = false;
         let handedOffToQueue = false;
         let listenersCleaned = false;
 
@@ -164,16 +165,8 @@ export function createOpenAIRouter(context) {
                 return;
             }
 
-            // 设置 SSE 响应头
-            if (isStreaming) {
-                res.writeHead(200, {
-                    'Content-Type': 'text/event-stream',
-                    'Cache-Control': 'no-cache',
-                    'Connection': 'keep-alive'
-                });
-            }
-
-            // 解析请求（支持在解析与工具定义外部纠错阶段响应客户端取消）
+            // 先完成请求解析与参数校验，确保无效模型/非法工具定义等前置错误返回真实 HTTP 4xx JSON，
+            // 避免提前写出 HTTP 200 SSE 导致上游代理层把真实 4xx 报错吞并成不透明的 HTTP 502
             const parseResult = await parseRequest(data, {
                 tempDir,
                 imageLimit,
@@ -203,9 +196,19 @@ export function createOpenAIRouter(context) {
                 sendApiError(res, {
                     code: parseResult.error.code,
                     message: parseResult.error.error,
-                    isStreaming
+                    isStreaming: sseHeadersSent
                 });
                 return;
+            }
+
+            // 设置 SSE 响应头（仅在参数校验通过、即将进入队列执行时开启流）
+            if (isStreaming) {
+                res.writeHead(200, {
+                    'Content-Type': 'text/event-stream',
+                    'Cache-Control': 'no-cache',
+                    'Connection': 'keep-alive'
+                });
+                sseHeadersSent = true;
             }
 
             const {
@@ -258,7 +261,7 @@ export function createOpenAIRouter(context) {
             sendApiError(res, {
                 code: ERROR_CODES.INTERNAL_ERROR,
                 message: err.message,
-                isStreaming
+                isStreaming: sseHeadersSent
             });
         } finally {
             if (!handedOffToQueue) {

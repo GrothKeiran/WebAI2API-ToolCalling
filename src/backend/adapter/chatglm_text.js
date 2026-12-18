@@ -421,13 +421,52 @@ async function hasVisibleChatglmPopup(page, selectors = CHATGLM_ALL_POPUP_SELECT
 }
 
 /**
- * 关闭 ChatGLM 页面浮层并验证确实收起（先 Escape，仍未收起再按需点触发器，绝不盲发 Escape 后不核验）
+ * 查找页面顶部非交互空白坐标点（供 Escape 无效的 Element Plus 浮层安全点击外部收起，绝不误点按钮/侧栏/浮层）
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<{ x: number, y: number }|null>}
+ */
+async function findSafeChatglmOutsideClickPoint(page) {
+    if (!page || typeof page.evaluate !== 'function') return null;
+    try {
+        return await page.evaluate(() => {
+            if (typeof window === 'undefined' || typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
+                return null;
+            }
+            const vw = Math.max(320, window.innerWidth || 1280);
+            const vh = Math.max(320, window.innerHeight || 720);
+            const candidates = [
+                { x: Math.round(vw * 0.55), y: 24 },
+                { x: Math.round(vw * 0.65), y: 48 },
+                { x: Math.round(vw * 0.5), y: Math.min(96, Math.round(vh * 0.12)) },
+                { x: Math.round(vw * 0.78), y: 28 }
+            ];
+            const BLOCKED_SELECTOR = 'button, a, input, textarea, select, [role="button"], [role="menuitem"], [role="option"], [role="dialog"], aside, nav, .sidebar, .el-popper, .chat-sender';
+            for (const pt of candidates) {
+                const hit = document.elementFromPoint(pt.x, pt.y);
+                if (!hit) continue;
+                if (typeof hit.closest === 'function' && hit.closest(BLOCKED_SELECTOR)) {
+                    continue;
+                }
+                return pt;
+            }
+            return null;
+        });
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 关闭 ChatGLM 页面浮层并验证确实收起：
+ * - 先尝试 Escape；因实测 ChatGLM `.chat-sender-add-popover` 不响应 Escape，
+ *   仍打开时依次尝试点击触发器或非交互空白处安全收起并校验确实关闭。
  */
 export async function closeChatglmPopups(page, options = {}) {
     const {
         popupSelectors = CHATGLM_ALL_POPUP_SELECTORS,
         toggleTrigger = null,
         alwaysEscape = false,
+        signal = options.meta?.signal || null,
         meta = {}
     } = options;
 
@@ -438,27 +477,56 @@ export async function closeChatglmPopups(page, options = {}) {
     }
 
     await page.keyboard?.press?.('Escape').catch(() => { });
-    const closedAfterEsc = await waitForChatglmControlState(async () => !(await isStillOpen()), 800, 90);
+    const closedAfterEsc = await waitForChatglmControlState(async () => !(await isStillOpen()), 400, 80, signal);
     if (closedAfterEsc) {
         return { closed: true };
     }
 
     if (toggleTrigger && await isLocatorClickableVisible(toggleTrigger)) {
         logger.debug('适配器', 'ChatGLM 浮层 Escape 后未收起，点击触发器关闭浮层', meta);
-        await safeClick(page, toggleTrigger, {
-            bias: 'button',
-            waitStable: false,
-            timeout: 4500,
-            cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED
-        }).catch(() => { });
-        const closedAfterToggle = await waitForChatglmControlState(async () => !(await isStillOpen()), 800, 90);
+        let toggleSucceeded = false;
+        try {
+            await safeClick(page, toggleTrigger, {
+                bias: 'button',
+                waitStable: false,
+                timeout: 4500,
+                cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED,
+                signal
+            });
+            toggleSucceeded = true;
+        } catch (err) {
+            if (isClientAbortError(err, signal) || signal?.aborted) throw createClientAbortError();
+        }
+        if (!toggleSucceeded && typeof toggleTrigger.click === 'function') {
+            const toggleDrain = await waitForInFlightPageOperations(page, 600);
+            const toggleView = toggleDrain.drained && await isLocatorClickableVisible(toggleTrigger)
+                ? await ensureChatglmControlInView(page, toggleTrigger, { timeout: 1200 })
+                : null;
+            if (toggleView && toggleView.inView && !toggleView.occluded) {
+                await trackInFlightPageOperation(page, Promise.resolve(toggleTrigger.click({ timeout: 2500 }))).catch(() => { });
+            }
+        }
+        const closedAfterToggle = await waitForChatglmControlState(async () => !(await isStillOpen()), 700, 90, signal);
         if (closedAfterToggle) {
             return { closed: true };
         }
     }
 
+    // 实测 ChatGLM `.chat-sender-add-popover` 等 Element Plus 浮层需点击外部空白处关闭
+    if (typeof page?.mouse?.click === 'function') {
+        const safePt = await findSafeChatglmOutsideClickPoint(page);
+        if (safePt) {
+            logger.debug('适配器', `ChatGLM 浮层仍可见，点击安全空白区域 (${safePt.x}, ${safePt.y}) 收起浮层`, meta);
+            await trackInFlightPageOperation(page, Promise.resolve(page.mouse.click(safePt.x, safePt.y))).catch(() => { });
+            const closedAfterOutside = await waitForChatglmControlState(async () => !(await isStillOpen()), 700, 90, signal);
+            if (closedAfterOutside) {
+                return { closed: true };
+            }
+        }
+    }
+
     await page.keyboard?.press?.('Escape').catch(() => { });
-    const closedFinal = await waitForChatglmControlState(async () => !(await isStillOpen()), 600, 90);
+    const closedFinal = await waitForChatglmControlState(async () => !(await isStillOpen()), 500, 90, signal);
     return { closed: closedFinal };
 }
 
@@ -676,19 +744,45 @@ export async function clickChatglmControl(page, locator, options = {}) {
 
     if (allowNativeFallback && typeof locator.click === 'function') {
         throwIfAborted(signal);
-        logger.warn('适配器', `[${stage}] 拟人点击未达成预期状态，执行受控原生点击降级`, { ...meta, stage });
-        try {
-            await locator.click({ force: true, timeout: Math.min(timeout, 4000) });
-            if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90, signal)) {
-                return { method: 'locatorClick' };
+        // 严格门禁：仅当无遮挡、在途底层操作已排空、目标仍可见/未遮挡且预期状态尚未达成时，
+        // 允许执行非 force 的原生 locator.click（保留 Playwright 命中与可交互校验，严禁 force 穿透）
+        const fallbackDrain = await waitForInFlightPageOperations(page, Math.min(timeout, 1200));
+        throwIfAborted(signal);
+        if (!fallbackDrain.drained) {
+            errors.push(`locatorClick(inflight_not_drained:${fallbackDrain.remaining})`);
+        } else if (typeof verify === 'function' && await verify().catch(() => false)) {
+            return { method: 'safeClick' };
+        } else if (!(await isLocatorClickableVisible(locator))) {
+            errors.push('locatorClick(not_visible)');
+        } else {
+            const recheckView = await ensureChatglmControlInView(page, locator, { timeout: Math.min(timeout, 1500) });
+            throwIfAborted(signal);
+            if (!recheckView.inView || recheckView.occluded) {
+                const occluder = recheckView.hitTag
+                    ? `${recheckView.hitTag}${recheckView.hitClass ? `.${recheckView.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
+                    : (recheckView.reason || 'occluded');
+                throw new Error(`[${stage}] TARGET_OCCLUDED: 受控降级前复核未通过 (${occluder})`);
             }
-            errors.push('locatorClick(state_unchanged)');
-        } catch (e) {
-            if (isClientAbortError(e, signal) || signal?.aborted) {
-                throw createClientAbortError();
+            logger.warn('适配器', `[${stage}] 拟人点击未达成预期状态，执行受控非 force 原生点击降级`, { ...meta, stage });
+            try {
+                await trackInFlightPageOperation(
+                    page,
+                    Promise.resolve(locator.click({ timeout: Math.min(timeout, 4000) }))
+                );
+                if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90, signal)) {
+                    return { method: 'locatorClick' };
+                }
+                errors.push('locatorClick(state_unchanged)');
+            } catch (e) {
+                if (isClientAbortError(e, signal) || signal?.aborted) {
+                    throw createClientAbortError();
+                }
+                const msg = String(e?.message || 'locator_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
+                if (typeof verify === 'function' && await verify().catch(() => false)) {
+                    return { method: 'locatorClick' };
+                }
+                errors.push(`locatorClick(${msg})`);
             }
-            const msg = String(e?.message || 'locator_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
-            errors.push(`locatorClick(${msg})`);
         }
     }
 
@@ -784,7 +878,7 @@ export async function ensureChatglmChatMode(page, meta = {}) {
             stage: '切换至对话模式',
             bias: 'button',
             timeout: clickTimeoutMs,
-            allowNativeFallback: false,
+            allowNativeFallback: true,
             allowDomFallback: false,
             allowRetryOnUnchanged: true,
             verifyHit: true,
@@ -915,12 +1009,13 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                 stage: '打开 ChatGLM 模型菜单',
                 bias: 'button',
                 timeout: clickTimeoutMs,
-                allowNativeFallback: false,
+                allowNativeFallback: true,
                 allowDomFallback: false,
                 allowRetryOnUnchanged: true,
                 verifyHit: true,
                 verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-think-popover', '.chat-sender-think-popover']),
                 verifyTimeoutMs: 1600,
+                signal,
                 meta
             });
             return freshTrigger;
@@ -1208,19 +1303,26 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
         return { ok: false, addBtn: null, error: '[禁用联网搜索] 未找到可见的 ChatGLM `+` 工具菜单按钮' };
     }
 
-    await clickChatglmControl(page, addBtn, {
-        stage: '打开 ChatGLM 工具菜单',
-        bias: 'button',
-        timeout: clickTimeoutMs,
-        allowNativeFallback: false,
-        allowDomFallback: false,
-        allowRetryOnUnchanged: true,
-        verifyHit: true,
-        verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-add-popover', '.chat-sender-add-popover']),
-        verifyTimeoutMs: 1400,
-        signal,
-        meta
-    });
+    try {
+        await clickChatglmControl(page, addBtn, {
+            stage: '打开 ChatGLM 工具菜单',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            allowNativeFallback: true,
+            allowDomFallback: false,
+            allowRetryOnUnchanged: true,
+            verifyHit: true,
+            verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-add-popover', '.chat-sender-add-popover']),
+            verifyTimeoutMs: 1600,
+            signal,
+            meta
+        });
+    } catch (openErr) {
+        if (isClientAbortError(openErr, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
+        return { ok: false, addBtn, error: openErr?.message || '[打开 ChatGLM 工具菜单] 点击失败' };
+    }
 
     const addRows = page.locator('button.sender-add-menu__row');
     const addCandidates = await enumerateLocatorCandidates(addRows, 10);
@@ -1252,18 +1354,25 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
         await sleep(180, 280, signal);
     }
     if (!(await isNetworkMenuOpen())) {
-        await clickChatglmControl(page, networkRow, {
-            stage: '展开 ChatGLM 联网搜索子菜单',
-            bias: 'button',
-            timeout: clickTimeoutMs,
-            allowNativeFallback: false,
-            allowDomFallback: false,
-            verifyHit: true,
-            verify: isNetworkMenuOpen,
-            verifyTimeoutMs: 1400,
-            signal,
-            meta
-        });
+        try {
+            await clickChatglmControl(page, networkRow, {
+                stage: '展开 ChatGLM 联网搜索子菜单',
+                bias: 'button',
+                timeout: clickTimeoutMs,
+                allowNativeFallback: true,
+                allowDomFallback: false,
+                verifyHit: true,
+                verify: isNetworkMenuOpen,
+                verifyTimeoutMs: 1400,
+                signal,
+                meta
+            });
+        } catch (expandErr) {
+            if (isClientAbortError(expandErr, signal) || signal?.aborted) {
+                throw createClientAbortError();
+            }
+            return { ok: false, addBtn, error: expandErr?.message || '[展开 ChatGLM 联网搜索子菜单] 点击失败' };
+        }
     }
 
     const netRows = page.locator('button.sender-network-menu__row');

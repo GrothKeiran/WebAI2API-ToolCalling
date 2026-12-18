@@ -800,3 +800,52 @@ test('10. 客户端 signal 在 safeClick 鼠标移动途中与 humanType 输入�
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(typedChars.length, countAtAbort, '取消后不得继续追加按键');
 });
+
+test('11. verifyHit 命中检测超时或异常时必须 fail-closed（严禁伪报 ok:true 绕过遮挡校验）', async () => {
+    // 11a. 移动前命中检测 evaluate 抛错 -> 必须以 TARGET_OCCLUDED 阻断点击且零 mouse.click
+    {
+        const page = createMockClickPage({ humanizeCursorMode: true });
+        const el = {
+            asElement() { return this; },
+            async boundingBox() { return { x: 200, y: 200, width: 100, height: 36 }; },
+            async evaluate(_fn, arg) {
+                if (arg && typeof arg === 'object' && 'x' in arg) {
+                    throw new Error('Execution context was destroyed during hit test');
+                }
+                return { x: 200, y: 200, width: 100, height: 36 };
+            }
+        };
+        await assert.rejects(
+            () => safeClick(page, el, { bias: 'button', waitStable: false, verifyHit: true, timeout: 1500 }),
+            /TARGET_OCCLUDED.*hit_test_error/
+        );
+        assert.equal(page.getMetrics().mouseClicks.length, 0, '命中检测抛错时严禁执行 mouse.click');
+    }
+
+    // 11b. 移动后命中复验 evaluate 超时 -> 必须以 TARGET_OCCLUDED 阻断点击且零 mouse.click
+    {
+        const page = createMockClickPage({ humanizeCursorMode: true });
+        let hitCallCount = 0;
+        const el = {
+            asElement() { return this; },
+            async boundingBox() { return { x: 200, y: 200, width: 100, height: 36 }; },
+            async evaluate(_fn, arg) {
+                if (arg && typeof arg === 'object' && 'x' in arg) {
+                    hitCallCount += 1;
+                    if (hitCallCount === 1) {
+                        return { ok: true, reason: 'ok', hitTag: 'BUTTON', hitClass: 'ok-btn' };
+                    }
+                    // 第二次（移动完成后复验）模拟挂死超时
+                    await new Promise((r) => setTimeout(r, 2500));
+                    return { ok: true, reason: 'ok' };
+                }
+                return { x: 200, y: 200, width: 100, height: 36 };
+            }
+        };
+        await assert.rejects(
+            () => safeClick(page, el, { bias: 'button', waitStable: false, verifyHit: true, timeout: 3000 }),
+            /TARGET_OCCLUDED.*hit_test_timeout/
+        );
+        assert.equal(page.getMetrics().mouseClicks.length, 0, '移动后命中复验超时严禁继续执行 mouse.click');
+    }
+});
