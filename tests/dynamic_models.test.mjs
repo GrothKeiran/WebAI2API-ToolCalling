@@ -554,10 +554,11 @@ test('8. fetchQwenModels 回退链与真实适配器注册表无未核验占位�
     assert.equal(calledUrls.length, 2);
     assert.deepEqual(res.models.map(m => m.id), ['qwen3.7-plus']);
 
-    // 8b. 真实注册表应自动发现 qwen_text 与既有 19 个适配器（共 20 个）
+    // 8b. 精简后真实注册表应仅自动发现 qwen_text 与 chatglm_text 两个网页适配器
     await registry.loadAll();
     assert.equal(registry.hasAdapter('qwen_text'), true);
-    assert.equal(registry.getAdapterIds().length, 20);
+    assert.equal(registry.hasAdapter('chatglm_text'), true);
+    assert.deepEqual([...registry.getAdapterIds()].sort(), ['chatglm_text', 'qwen_text']);
 });
 
 /**

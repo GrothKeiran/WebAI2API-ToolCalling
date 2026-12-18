@@ -443,14 +443,6 @@ export function loadConfig() {
         config.backend.adapter = {};
     }
 
-    // 校验 gemini_biz 配置（如果有 Worker 使用）
-    const hasGeminiBizWorker = config.backend.pool.workers.some(
-        w => w.type === 'gemini_biz' || (w.type === 'merge' && w.mergeTypes?.includes('gemini_biz'))
-    );
-    if (hasGeminiBizWorker && !config.backend.adapter.gemini_biz?.entryUrl) {
-        throw new Error('存在 gemini_biz 类型的 Worker，但 backend.adapter.gemini_biz.entryUrl 未配置');
-    }
-
     // 归一化工具调用配置（兼容旧版 config.yaml，未配置时采用安全默认值）
     config.tool_calling = normalizeToolCallingConfig(config.tool_calling, process.env);
 

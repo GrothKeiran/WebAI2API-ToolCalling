@@ -66,36 +66,23 @@ backend:
         # 该浏览器实例具备的能力 (适配器列表)
         # 相当于在这个浏览器里打开了不同的标签页
         workers:
-          - name: "default"            # 唯一标识 (用于登录模式和日志显示)
-            # 适配器类型列表:
-            #   lmarena                (LMArena 图片生成)
-            #   lmarena_text           (LMArena 文本生成)
-            #   gemini_biz             (Gemini Business 图片、视频生成)
-            #   gemini_biz_text        (Gemini Business 文本生成)
-            #   gemini                 (Google Gemini 图片、视频生成)
-            #   gemini_text            (Google Gemini 文本生成)
-            #   zai_is                 (zAI 图片生成)
-            #   zai_is_text            (zAI 文本生成)
-            #   nanobananafree_ai      (NanoBananaFree 图片生成)
-            #   zenmux_ai_text         (ZenMux 文本生成)
-            #   chatgpt                (ChatGPT 图片生成)
-            #   chatgpt_text           (ChatGPT 文本生成)
-            #   claude_text            (Claude.ai 文本生成)
-            #   sora                   (Sora 视频生成)
-            #   deepseek_text          (DeepSeek 文本生成)
-            #   qwen_text              (Qwen 官方网页文本生成)
-            #   doubao                 (豆包 图片生成)
-            #   doubao_text            (豆包 文本生成)
-            #   test                   (浏览器检测，仅供调试使用)
-            type: lmarena              # 适配器类型
+          - name: "qwen_default"       # 唯一标识 (用于登录模式和日志显示)
+            # 可用适配器类型列表:
+            #   qwen_text              (Qwen 官方网页文本生成 - https://chat.qwen.ai/)
+            #   chatglm_text           (智谱清言官方网页文本生成 - https://chatglm.cn/)
+            #   merge                  (聚合模式，单标签页按需切换多个适配器)
+            type: qwen_text            # 适配器类型
+
+          - name: "chatglm_default"
+            type: chatglm_text
 
       # ------------------------------------------------
       # 以下为多实例配置示例 (默认注释)
       # ------------------------------------------------
       
       # [实例 2] 独立数据目录 + 专属代理
-      # - name: "browser_us_01"
-      #   userDataMark: "us_01"        # 数据目录: data/camoufoxUserData_us_01
+      # - name: "browser_extra_01"
+      #   userDataMark: "extra_01"     # 数据目录: data/camoufoxUserData_extra_01
       #   
       #   # 实例级代理 (该实例下所有 Worker 共享此代理)
       #   proxy:
@@ -107,17 +94,17 @@ backend:
       #     passwd: mypassword
       #
       #   workers:
-      #     - name: "us_lmarena"
-      #       type: lmarena
+      #     - name: "extra_qwen"
+      #       type: qwen_text
       #     
-      #     - name: "us_zai"
-      #       type: zai_is
+      #     - name: "extra_chatglm"
+      #       type: chatglm_text
       #     
       #     # 聚合类型 Worker (单标签多后端)
-      #     - name: "us_merged"
+      #     - name: "extra_merged"
       #       type: merge
-      #       mergeTypes: [gemini_biz, nanobananafree_ai]
-      #       mergeMonitor: gemini_biz  # 空闲时挂机监控的后端 (可选，留空则不启用)
+      #       mergeTypes: [qwen_text, chatglm_text]
+      #       mergeMonitor: qwen_text  # 空闲时挂机监控的后端 (可选，留空则不启用)
 
       # [实例 3] 强制直连 (不使用代理)
       # - name: "browser_direct"
@@ -126,29 +113,22 @@ backend:
       #     enable: false              # 即使有全局代理也不使用
       #
       #   workers:
-      #     - name: "direct_gemini"
-      #       type: gemini_biz
+      #     - name: "direct_chatglm"
+      #       type: chatglm_text
 
   # ========================================
   # 适配器专属配置 (按需填写)
   # ========================================
-  adapter:
-    # Gemini Business 设置
-    gemini_biz:
-      # 入口URL
-      # 示例: "https://business.gemini.google/home/cid/8888a888-b6e0-88be-86e1-888cf3ee8cf4"
-      entryUrl: ""
-    # Lmarena 配置
-    lmarena:
-      # 开启后直接返回图片 URL (但其他不支持该选项的适配器仍然会返回 Base64)
-      returnUrl: false
-      # 该适配器的模型黑白名单 (每个适配器都可以使用该功能，配置上级为适配器ID，推荐使用 WebUI 修改)
-      # modelFilter:
-      #  mode: whitelist                        # 白名单whitelist 黑名单blacklist
-      #  list:                                  # 仅启用和仅禁用的模型列表
-      #    - gemini-3-pro-image-preview
-      #    - gemini-3-pro-image-preview-2k
-      #    - gemini-2.5-flash-image-preview
+  adapter: {}
+    # 模型黑白名单示例 (每个适配器都可以使用该功能，配置上级为适配器 ID，推荐使用 WebUI 修改)
+    # qwen_text:
+    #   modelFilter:
+    #     mode: blacklist              # whitelist=白名单 / blacklist=黑名单
+    #     list: []
+    # chatglm_text:
+    #   modelFilter:
+    #     mode: blacklist
+    #     list: []
       
 
 queue:

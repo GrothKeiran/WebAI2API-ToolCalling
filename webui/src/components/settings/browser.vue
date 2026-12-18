@@ -9,7 +9,7 @@ const formData = reactive({
     path: '',
     headless: false,
     fission: true,
-    humanizeCursor: false, // false | true | 'camou'
+    humanizeCursor: true, // false | true | 'camou'
     // CSS 性能优化
     cssAnimation: false,
     cssFilter: false,
@@ -31,7 +31,7 @@ onMounted(async () => {
     formData.headless = cfg.headless || false;
     formData.fission = cfg.fission !== false; // 默认 true
     // humanizeCursor: false=禁用, true=ghost-cursor, 'camou'=Camoufox内置
-    formData.humanizeCursor = cfg.humanizeCursor ?? false;
+    formData.humanizeCursor = cfg.humanizeCursor ?? true;
 
     // CSS 性能优化
     if (cfg.cssInject) {

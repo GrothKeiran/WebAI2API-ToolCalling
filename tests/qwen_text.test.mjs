@@ -1944,3 +1944,89 @@ test('21. 输入框排除隐藏/侧边栏搜索框、弹窗遮挡禁止发送、
     assert.ok(sendBtn && sendBtn._enabled === true);
     assert.ok(polls >= 3);
 });
+
+test('22. Qwen 连续切模后自动重置 cursor 状态并保持第二轮完整拟人鼠标轨迹与无 NaN', async () => {
+    const { getPageInteractionSnapshot } = await import('../src/backend/engine/utils.js');
+    let currentModel = 'Qwen3.7-Plus';
+    let menuOpen = false;
+    const moves = [];
+    const clicks = [];
+
+    const makeBox = (x, y, width = 140, height = 34) => ({ x, y, width, height });
+    const makeLoc = ({ visible = () => true, text = () => '', box = () => makeBox(200, 100), onClick = () => {} }) => {
+        const loc = {
+            count: async () => (visible() ? 1 : 0),
+            nth: () => loc,
+            first: () => loc,
+            isVisible: async () => Boolean(visible()),
+            boundingBox: async () => (visible() ? box() : null),
+            innerText: async () => text(),
+            getAttribute: async () => null,
+            elementHandle: async () => {
+                const b = box();
+                return {
+                    boundingBox: async () => (visible() ? b : null),
+                    evaluate: async () => ({ x: b.x, y: b.y, width: b.width, height: b.height, ok: true })
+                };
+            },
+            locator: () => ({ count: async () => 0, first: () => ({ count: async () => 0 }), nth: () => ({ count: async () => 0 }) }),
+            evaluate: async () => ({ inView: true, occluded: false }),
+            click: async () => onClick()
+        };
+        return loc;
+    };
+
+    const page = {
+        _humanizeCursorMode: true,
+        isClosed: () => false,
+        viewportSize: () => ({ width: 1280, height: 720 }),
+        cursor: { getLocation: () => ({ x: NaN, y: Infinity }) },
+        mouse: {
+            async move(x, y) { moves.push({ x, y }); },
+            async click(x, y) {
+                clicks.push({ x, y });
+                if (y < 140) {
+                    menuOpen = !menuOpen;
+                } else if (menuOpen && y < 230) {
+                    currentModel = 'Qwen4-Max';
+                    menuOpen = false;
+                } else if (menuOpen) {
+                    currentModel = 'Qwen3.8-Max';
+                    menuOpen = false;
+                }
+            }
+        },
+        keyboard: { press: async (k) => { if (k === 'Escape') menuOpen = false; } },
+        evaluate: async () => ({ width: 1280, height: 720, safeWidth: 1260, safeHeight: 720 }),
+        locator: (sel) => {
+            if (sel.includes('wms-trigger')) {
+                return makeLoc({ text: () => currentModel, box: () => makeBox(120, 80) });
+            }
+            if (sel === '.wms-popup') {
+                return makeLoc({ visible: () => menuOpen, box: () => makeBox(120, 130, 240, 200) });
+            }
+            if (sel === 'div.wms-list__item[role="option"]') {
+                const items = menuOpen ? [
+                    makeLoc({ text: () => 'Qwen4-Max', box: () => makeBox(130, 160, 200, 40) }),
+                    makeLoc({ text: () => 'Qwen3.8-Max', box: () => makeBox(130, 250, 200, 40) })
+                ] : [];
+                return { count: async () => items.length, nth: (i) => items[i], first: () => items[0] };
+            }
+            return { count: async () => 0, nth: () => makeLoc({ visible: () => false }), first: () => makeLoc({ visible: () => false }) };
+        }
+    };
+
+    const r1 = await selectQwenModel(page, { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max' }, { controlClickTimeoutMs: 4000 });
+    assert.equal(r1.ok, true, `第一轮切模应成功: ${r1.error}`);
+    const snap1 = getPageInteractionSnapshot(page);
+    assert.ok(snap1 && snap1.generation >= 1, '切模后必须递增 generation 重置 cursor 状态');
+    const movesAfterR1 = moves.length;
+
+    const r2 = await selectQwenModel(page, { id: 'qwen3.8-max', codeName: 'qwen3.8-max', displayName: 'Qwen3.8-Max' }, { controlClickTimeoutMs: 4000 });
+    assert.equal(r2.ok, true, `第二轮切模应成功: ${r2.error}`);
+    const snap2 = getPageInteractionSnapshot(page);
+    assert.ok(snap2 && snap2.generation > snap1.generation, '第二轮切模后 generation 必须再次递增');
+    assert.ok(moves.length - movesAfterR1 >= 10, `第二轮切模必须继续产生完整拟人轨迹，实际 ${moves.length - movesAfterR1}`);
+    assert.ok(moves.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '两轮切模全过程不得出现 NaN 鼠标坐标');
+    assert.ok(clicks.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '两轮点击坐标必须全部有限');
+});

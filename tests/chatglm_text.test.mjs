@@ -1,0 +1,696 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+
+import {
+    CHATGLM_ORIGIN,
+    isChatglmAvailableModelsUrl,
+    isChatglmUserInfoUrl,
+    parseChatglmModelsPayload,
+    expandChatglmAdapterModels,
+    attachChatglmPageListener,
+    isChatglmPageAuthenticated,
+    fetchChatglmModels
+} from '../src/backend/catalog/chatglm.js';
+import { parseChatglmSseBody } from '../src/backend/catalog/chatglmSseParser.js';
+import {
+    manifest,
+    isChatglmChatStreamUrl,
+    isChatglmBlockedTaskStreamUrl,
+    rewriteChatglmRequestPayload,
+    verifyChatglmRequestSafeForSend,
+    selectChatglmAnswerFromDomSnapshot,
+    syncModels
+} from '../src/backend/adapter/chatglm_text.js';
+import { registry } from '../src/backend/registry.js';
+import { Worker } from '../src/backend/pool/Worker.js';
+import { parseRequest } from '../src/server/api/openai/parse.js';
+import { runToolCallingPipeline } from '../src/server/tools/index.js';
+import { normalizeToolCallingConfig } from '../src/config/index.js';
+
+function makeAvailableModelsPayload(models, defaultModel = 'glm-5.3-flash') {
+    return {
+        status: 0,
+        message: 'success',
+        result: {
+            agent_model: {
+                default: {
+                    guest: defaultModel,
+                    non_vip: defaultModel,
+                    vip: defaultModel,
+                    svip: defaultModel
+                },
+                models
+            }
+        }
+    };
+}
+
+function makeMockSseResponse(frames, status = 200, url = `${CHATGLM_ORIGIN}/chatglm/agent-api/chat/stream`) {
+    const body = frames.map(f => (typeof f === 'string' ? f : `data: ${JSON.stringify(f)}`)).join('\n\n') + '\n\n';
+    return {
+        url: () => url,
+        status: () => status,
+        request: () => ({ method: () => 'POST' }),
+        text: async () => body
+    };
+}
+
+function createFakeChatglmPage({
+    initialMode = 'chat',
+    initialModel = 'GLM-5.3-Flash',
+    initialEffort = '快速',
+    initialNetworkOff = true,
+    streamUrl = `${CHATGLM_ORIGIN}/chatglm/agent-api/chat/stream`,
+    rawPostPayload = null,
+    sseFrames = null,
+    domTurns = [],
+    blockingDialog = null,
+    sendButtonDisabled = false
+} = {}) {
+    const emitter = new EventEmitter();
+    const routes = [];
+    let currentMode = initialMode;
+    let currentModel = initialModel;
+    let currentEffort = initialEffort;
+    let networkOff = initialNetworkOff;
+    let thinkMenuOpen = false;
+    let thinkSubOpen = false;
+    let addMenuOpen = false;
+    let netMenuOpen = false;
+    let inputVal = '';
+    let inputFocused = false;
+    let ctrlDown = false;
+    let selectAllActive = false;
+    let sendCount = 0;
+    const forwardedRequests = [];
+    const abortedRequests = [];
+    const waitResolvers = [];
+
+    const makeBox = (x, y, w = 120, h = 36) => ({ x, y, width: w, height: h });
+
+    const makeLoc = ({
+        visible = () => true,
+        text = () => '',
+        attrs = () => ({}),
+        box = () => makeBox(200, 300),
+        onClick = () => {},
+        onHover = () => {},
+        subLocators = () => null
+    }) => {
+        const loc = {
+            count: async () => (visible() ? 1 : 0),
+            nth: () => loc,
+            first: () => loc,
+            isVisible: async () => Boolean(visible()),
+            isDisabled: async () => attrs().disabled !== undefined,
+            getAttribute: async (k) => (k in attrs() ? attrs()[k] : null),
+            innerText: async () => text(),
+            boundingBox: async () => (visible() ? box() : null),
+            focus: async () => { inputFocused = true; },
+            hover: async () => { onHover(); },
+            click: async () => { onClick(); },
+            elementHandle: async () => {
+                const b = box();
+                return {
+                    boundingBox: async () => (visible() ? b : null),
+                    click: async () => { onClick(); },
+                    hover: async () => { onHover(); },
+                    focus: async () => { inputFocused = true; },
+                    evaluate: async () => ({ x: b.x, y: b.y, width: b.width, height: b.height, valid: true, inView: true, occluded: false, ok: true })
+                };
+            },
+            locator: (sub) => {
+                const custom = subLocators(sub);
+                if (custom) return custom;
+                return { count: async () => 0, first: () => ({ count: async () => 0 }), nth: () => ({ count: async () => 0 }) };
+            },
+            evaluate: async (fn) => {
+                // 处理 input value / focus / inView 检查
+                const src = String(fn);
+                if (src.includes('document.activeElement')) return inputFocused;
+                if (src.includes('el.value')) return inputVal;
+                if (src.includes('send-button--disabled')) return !sendButtonDisabled && inputVal.length > 0;
+                if (src.includes('inView')) return { inView: true, occluded: false };
+                return { valid: true };
+            }
+        };
+        return loc;
+    };
+
+    const makeListLoc = (itemsFn) => ({
+        count: async () => itemsFn().length,
+        nth: (idx) => itemsFn()[idx] || makeLoc({ visible: () => false }),
+        first: () => itemsFn()[0] || makeLoc({ visible: () => false })
+    });
+
+    const triggerSend = async () => {
+        sendCount += 1;
+        const payload = rawPostPayload || {
+            conversation_id: '',
+            meta_data: {
+                chat_mode: currentMode === 'task' ? 'chat_agent' : 'main_chat',
+                selected_model: currentModel.toLowerCase(),
+                reasoning_effort: currentEffort === '深度' ? 'high' : (currentEffort === '极致' ? 'max' : 'low'),
+                is_networking: !networkOff,
+                mcp_list: ['forbidden_mcp']
+            },
+            messages: [{ role: 'user', content: [{ type: 'text', text: inputVal }] }]
+        };
+        let aborted = false;
+        let forwardedBody = JSON.stringify(payload);
+
+        for (const r of routes) {
+            if (r.matcher(streamUrl)) {
+                await r.handler({
+                    request: () => ({
+                        url: () => streamUrl,
+                        method: () => 'POST',
+                        postDataJSON: () => (typeof rawPostPayload === 'string' ? JSON.parse(rawPostPayload) : payload)
+                    }),
+                    abort: async (reason) => {
+                        aborted = true;
+                        abortedRequests.push({ url: streamUrl, reason });
+                    },
+                    continue: async (overrides = {}) => {
+                        if (overrides.postData) forwardedBody = overrides.postData;
+                        forwardedRequests.push({ url: streamUrl, body: JSON.parse(forwardedBody) });
+                    }
+                });
+            }
+        }
+
+        if (!aborted && sseFrames) {
+            const resp = makeMockSseResponse(sseFrames, 200, streamUrl);
+            for (const w of waitResolvers) {
+                if (await w.predicate(resp)) w.resolve(resp);
+            }
+        }
+    };
+
+    const page = {
+        _humanizeCursorMode: false,
+        url: () => `${CHATGLM_ORIGIN}/`,
+        isClosed: () => false,
+        on: (ev, fn) => emitter.on(ev, fn),
+        off: (ev, fn) => emitter.off(ev, fn),
+        emit: (ev, arg) => emitter.emit(ev, arg),
+        goto: async () => ({ status: () => 200 }),
+        route: async (matcher, handler) => { routes.push({ matcher, handler }); },
+        unroute: async (matcher, handler) => {
+            const idx = routes.findIndex(r => r.matcher === matcher && r.handler === handler);
+            if (idx >= 0) routes.splice(idx, 1);
+        },
+        waitForResponse: (predicate, { timeout = 3000 } = {}) => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`Timeout ${timeout}ms exceeded`)), timeout);
+            if (typeof timer.unref === 'function') timer.unref();
+            waitResolvers.push({
+                predicate,
+                resolve: (resp) => { clearTimeout(timer); resolve(resp); }
+            });
+        }),
+        keyboard: {
+            down: async (key) => {
+                if (key === 'Control' || key === 'Meta') ctrlDown = true;
+            },
+            up: async (key) => {
+                if (key === 'Control' || key === 'Meta') ctrlDown = false;
+            },
+            press: async (key) => {
+                if (key === 'Escape') {
+                    thinkMenuOpen = false;
+                    thinkSubOpen = false;
+                    addMenuOpen = false;
+                    netMenuOpen = false;
+                } else if (ctrlDown && (key === 'A' || key === 'a')) {
+                    selectAllActive = true;
+                } else if (key === 'Backspace') {
+                    if (selectAllActive) {
+                        inputVal = '';
+                        selectAllActive = false;
+                    } else {
+                        inputVal = inputVal.slice(0, -1);
+                    }
+                } else if (key === 'Enter') {
+                    await triggerSend();
+                }
+            },
+            type: async (ch) => {
+                if (selectAllActive) {
+                    inputVal = '';
+                    selectAllActive = false;
+                }
+                inputVal += ch;
+            }
+        },
+        evaluate: async (fn, arg) => {
+            const src = String(fn);
+            if (src.includes('insertText')) {
+                inputVal = String(arg || '');
+                return true;
+            }
+            if (src.includes('CAPTCHA_REQUIRED') || src.includes('LOGIN_REQUIRED')) {
+                return blockingDialog;
+            }
+            if (src.includes('chat-list__message-row')) {
+                return { assistantTurns: domTurns };
+            }
+            if (src.includes('window.innerWidth')) {
+                return { width: 1280, height: 720, safeWidth: 1260, safeHeight: 720 };
+            }
+            return null;
+        },
+        locator: (sel) => {
+            if (sel.includes('mode-switch__item')) {
+                return makeListLoc(() => [
+                    makeLoc({
+                        text: () => '对话',
+                        attrs: () => ({ class: currentMode === 'chat' ? 'mode-switch__item mode-switch__item--active' : 'mode-switch__item' }),
+                        onClick: () => { currentMode = 'chat'; }
+                    }),
+                    makeLoc({
+                        text: () => '任务',
+                        attrs: () => ({ class: currentMode === 'task' ? 'mode-switch__item mode-switch__item--active' : 'mode-switch__item' }),
+                        onClick: () => { currentMode = 'task'; }
+                    })
+                ]);
+            }
+            if (sel.includes('mode-switch')) {
+                return makeLoc({
+                    visible: () => true,
+                    subLocators: (sub) => page.locator(sub)
+                });
+            }
+            if (sel === 'button.think-mode-button') {
+                return makeLoc({
+                    text: () => `${currentModel} ${currentEffort}`,
+                    onClick: () => { thinkMenuOpen = !thinkMenuOpen; if (!thinkMenuOpen) thinkSubOpen = false; },
+                    subLocators: (sub) => sub === '.think-text'
+                        ? makeLoc({ text: () => currentEffort })
+                        : null
+                });
+            }
+            if (sel.includes('chat-sender-think-popover')) {
+                return makeLoc({ visible: () => thinkMenuOpen });
+            }
+            if (sel.includes('sender-think-sub-popover')) {
+                return makeLoc({ visible: () => thinkSubOpen });
+            }
+            if (sel === 'button.sender-think-menu__row--model') {
+                return makeListLoc(() => thinkMenuOpen ? [
+                    makeLoc({ text: () => 'GLM-5.4 NEW', onClick: () => { currentModel = 'GLM-5.4'; thinkMenuOpen = false; } }),
+                    makeLoc({ text: () => 'GLM-5.3', onClick: () => { currentModel = 'GLM-5.3'; thinkMenuOpen = false; } }),
+                    makeLoc({ text: () => 'GLM-5.3-Flash', onClick: () => { currentModel = 'GLM-5.3-Flash'; thinkMenuOpen = false; } })
+                ] : []);
+            }
+            if (sel.includes('sender-think-menu__row--has-submenu') || sel.includes('思考强度')) {
+                return makeLoc({
+                    visible: () => thinkMenuOpen,
+                    text: () => `思考强度 · ${currentEffort}`,
+                    onHover: () => { thinkSubOpen = true; },
+                    onClick: () => { thinkSubOpen = true; }
+                });
+            }
+            if (sel === 'button.sender-think-sub-menu__row') {
+                return makeListLoc(() => thinkSubOpen ? [
+                    makeLoc({ text: () => '快速', onClick: () => { currentEffort = '快速'; thinkMenuOpen = false; thinkSubOpen = false; } }),
+                    makeLoc({ text: () => '深度', onClick: () => { currentEffort = '深度'; thinkMenuOpen = false; thinkSubOpen = false; } }),
+                    makeLoc({ text: () => '极致', onClick: () => { currentEffort = '极致'; thinkMenuOpen = false; thinkSubOpen = false; } })
+                ] : []);
+            }
+            if (sel === 'button.network-status-button') {
+                return makeLoc({
+                    visible: () => networkOff,
+                    attrs: () => ({ class: networkOff ? 'network-status-button' : 'network-status-button network-status-button--active' })
+                });
+            }
+            if (sel.includes('tool-icon-button--add-menu') || sel === 'button[aria-label="添加"]') {
+                return makeLoc({
+                    visible: () => true,
+                    onClick: () => { addMenuOpen = !addMenuOpen; if (!addMenuOpen) netMenuOpen = false; }
+                });
+            }
+            if (sel.includes('chat-sender-add-popover')) {
+                return makeLoc({ visible: () => addMenuOpen });
+            }
+            if (sel.includes('chat-sender-network-popover')) {
+                return makeLoc({ visible: () => netMenuOpen });
+            }
+            if (sel === 'button.sender-add-menu__row') {
+                return makeListLoc(() => addMenuOpen ? [
+                    makeLoc({ text: () => '上传文件或图片' }),
+                    makeLoc({ text: () => '联网搜索', onHover: () => { netMenuOpen = true; }, onClick: () => { netMenuOpen = true; } })
+                ] : []);
+            }
+            if (sel === 'button.sender-network-menu__row') {
+                return makeListLoc(() => netMenuOpen ? [
+                    makeLoc({ text: () => '自动' }),
+                    makeLoc({
+                        text: () => '关闭 不再联网获取信息',
+                        onClick: () => { networkOff = true; netMenuOpen = false; addMenuOpen = false; },
+                        subLocators: () => makeLoc({ visible: () => networkOff })
+                    })
+                ] : []);
+            }
+            if (sel.includes('textarea')) {
+                return makeLoc({
+                    visible: () => true,
+                    onClick: () => { inputFocused = true; }
+                });
+            }
+            if (sel.includes('send-button') || sel === 'button[aria-label="发送"]') {
+                return makeLoc({
+                    visible: () => true,
+                    attrs: () => ({
+                        class: (sendButtonDisabled || inputVal.length === 0) ? 'send-button send-button--disabled' : 'send-button'
+                    }),
+                    onClick: async () => { await triggerSend(); }
+                });
+            }
+            return makeLoc({ visible: () => false });
+        },
+        getStats: () => ({
+            currentMode,
+            currentModel,
+            currentEffort,
+            networkOff,
+            sendCount,
+            forwardedRequests,
+            abortedRequests,
+            remainingRoutes: routes.length
+        })
+    };
+
+    return page;
+}
+
+test('1. parseChatglmModelsPayload 与 expandChatglmAdapterModels：严格按 reasoning_efforts 派生，不虚构思考模型', () => {
+    const payload = makeAvailableModelsPayload([
+        {
+            selected_model: 'glm-5.4',
+            display_name: 'GLM-5.4',
+            reasoning_efforts: [
+                { effort: 'low', display_name: '快速' },
+                { effort: 'high', display_name: '深度' },
+                { effort: 'max', display_name: '极致' }
+            ]
+        },
+        {
+            selected_model: 'glm-5.4', // 重复项应去重
+            display_name: 'GLM-5.4 Dup',
+            reasoning_efforts: [{ effort: 'low', display_name: '快速' }]
+        },
+        {
+            selected_model: 'glm-lite',
+            display_name: 'GLM-Lite',
+            reasoning_efforts: [{ effort: 'low', display_name: '快速' }] // 无 high/max，严禁虚构思考变体
+        },
+        {
+            selected_model: 'glm-retired',
+            display_name: 'GLM-Retired',
+            disabled: true,
+            reasoning_efforts: [{ effort: 'low' }, { effort: 'high' }]
+        },
+        { selected_model: '' }
+    ]);
+
+    const parsed = parseChatglmModelsPayload(payload);
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.models.map(m => m.id), ['glm-5.4', 'glm-lite']);
+    assert.equal(parsed.stats.deduplicated, 1);
+    assert.equal(parsed.stats.filteredDisabled, 1);
+    assert.equal(parsed.stats.filteredInvalid, 1);
+
+    const expanded = expandChatglmAdapterModels(parsed.models);
+    assert.deepEqual(
+        expanded.map(m => ({ id: m.id, effort: m.reasoningEffort, thinking: m.thinking })),
+        [
+            { id: 'glm-5.4', effort: 'low', thinking: false },
+            { id: 'glm-5.4-thinking', effort: 'high', thinking: true },
+            { id: 'glm-5.4-deep-thinking', effort: 'max', thinking: true },
+            { id: 'glm-lite', effort: 'low', thinking: false }
+        ]
+    );
+    assert.equal(expanded.some(m => m.id === 'glm-lite-thinking'), false, '未声明 high 绝不可派生 -thinking');
+    assert.equal(expanded.some(m => m.id === 'glm-lite-deep-thinking'), false, '未声明 max 绝不可派生 -deep-thinking');
+
+    // 错误响应与空列表拒绝覆盖
+    assert.equal(parseChatglmModelsPayload({ status: 40001, message: 'bad request', result: null }).ok, false);
+    assert.equal(parseChatglmModelsPayload(makeAvailableModelsPayload([])).ok, false);
+    assert.equal(parseChatglmModelsPayload(null).ok, false);
+});
+
+test('2. 被动 response 捕获、监听器去重、防访客静默降级覆盖与 Worker 生命周期一致性', async () => {
+    await registry.loadAll();
+    const fakePage = createFakeChatglmPage();
+    assert.equal(attachChatglmPageListener(fakePage), true);
+    assert.equal(attachChatglmPageListener(fakePage), false, '重复绑定必须幂等去重');
+
+    // 模拟已登录 user/info 与 available_models_v2 响应（严禁保留手机号等 PII）
+    fakePage.emit('response', {
+        url: () => `${CHATGLM_ORIGIN}/chatglm/user-api/user/info`,
+        status: () => 200,
+        json: async () => ({ status: 0, result: { is_guest: false, phone: '13800138000', username: 'u1' } })
+    });
+    fakePage.emit('response', {
+        url: () => `${CHATGLM_ORIGIN}/chatglm/agent-api/operation/detail?tag=available_models_v2`,
+        status: () => 200,
+        json: async () => makeAvailableModelsPayload([
+            {
+                selected_model: 'glm-5.4',
+                display_name: 'GLM-5.4',
+                reasoning_efforts: [{ effort: 'low', display_name: '快速' }, { effort: 'high', display_name: '深度' }]
+            },
+            {
+                selected_model: 'glm-6-preview',
+                display_name: 'GLM-6-Preview',
+                reasoning_efforts: [{ effort: 'low', display_name: '快速' }]
+            }
+        ])
+    });
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(await isChatglmPageAuthenticated(fakePage), true);
+    const synced = await syncModels({ page: fakePage });
+    assert.equal(synced.ok, true);
+    assert.equal(synced.source, 'page-auth:available_models_v2');
+    assert.deepEqual(synced.models.map(m => m.id), ['glm-5.4', 'glm-5.4-thinking', 'glm-6-preview']);
+    assert.equal(JSON.stringify(synced).includes('13800138000'), false, '目录结果严禁包含任何手机号/PII');
+
+    // 模拟登录态退化为访客态 -> 拒绝覆盖之前的已登录目录
+    fakePage.emit('response', {
+        url: () => `${CHATGLM_ORIGIN}/chatglm/user-api/user/info`,
+        status: () => 200,
+        json: async () => ({ status: 0, result: { is_guest: true } })
+    });
+    await new Promise(r => setTimeout(r, 20));
+    const downgraded = await fetchChatglmModels({
+        page: fakePage,
+        previousSource: 'page-auth:available_models_v2'
+    });
+    assert.equal(downgraded.ok, false);
+    assert.equal(downgraded.reason, 'visitor_downgrade_detected');
+
+    // 验证 Worker._setupPageRuntime 统一绑定 _humanizeCursorMode / _browserMutex / 监听器
+    const worker = new Worker(
+        { browser: { humanizeCursor: true } },
+        { name: 'glm_w1', type: 'chatglm_text', userDataDir: '/tmp/glm_w1' }
+    );
+    worker._browserMutex = { tag: 'mutex' };
+    const p2 = createFakeChatglmPage();
+    worker._setupPageRuntime(p2);
+    assert.equal(p2._humanizeCursorMode, true);
+    assert.equal(p2._browserMutex.tag, 'mutex');
+    assert.ok(p2.cursor);
+    assert.equal(attachChatglmPageListener(p2), false, 'Worker._setupPageRuntime 应已自动绑定去重监听器');
+});
+
+test('3. rewriteChatglmRequestPayload 与 verifyChatglmRequestSafeForSend：强制对话模式/禁搜/清MCP且不改 messages', () => {
+    const raw = {
+        conversation_id: '',
+        meta_data: {
+            chat_mode: 'chat_agent',
+            is_networking: true,
+            mcp_list: ['lark', 'web_search'],
+            selected_model: 'glm-5.3-flash',
+            reasoning_effort: 'low',
+            platform: 'pc'
+        },
+        tools: [{ name: 'native_search' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: '<tool_call>原始正文绝对不可改动</tool_call>' }] }]
+    };
+
+    const rawCopy = structuredClone(raw);
+    const res = rewriteChatglmRequestPayload(raw, { codeName: 'glm-5.4', reasoningEffort: 'high' });
+    assert.equal(res.modified, true);
+    assert.deepEqual(raw, rawCopy, '不得原地修改入参');
+    assert.equal(res.payload.meta_data.chat_mode, 'main_chat');
+    assert.equal(res.payload.meta_data.is_networking, false);
+    assert.deepEqual(res.payload.meta_data.mcp_list, []);
+    assert.deepEqual(res.payload.tools, []);
+    assert.equal(res.payload.meta_data.selected_model, 'glm-5.4');
+    assert.equal(res.payload.meta_data.reasoning_effort, 'high');
+    assert.deepEqual(res.payload.messages, rawCopy.messages, 'messages 正文必须原样保留');
+
+    assert.equal(verifyChatglmRequestSafeForSend(res.payload, { codeName: 'glm-5.4', reasoningEffort: 'high' }).ok, true);
+    assert.equal(verifyChatglmRequestSafeForSend({ ...res.payload, meta_data: { ...res.payload.meta_data, chat_mode: 'chat_agent' } }).ok, false);
+    assert.equal(verifyChatglmRequestSafeForSend({ ...res.payload, meta_data: { ...res.payload.meta_data, is_networking: true } }).ok, false);
+    assert.equal(verifyChatglmRequestSafeForSend({ ...res.payload, meta_data: { ...res.payload.meta_data, mcp_list: ['x'] } }).ok, false);
+
+    // URL 匹配器精度验证
+    assert.equal(isChatglmChatStreamUrl('https://chatglm.cn/chatglm/agent-api/chat/stream'), true);
+    assert.equal(isChatglmChatStreamUrl('https://evil.example/chatglm/agent-api/chat/stream'), false);
+    assert.equal(isChatglmBlockedTaskStreamUrl('https://chatglm.cn/chatglm/mainchat-api/engine/stream'), true);
+    assert.equal(isChatglmBlockedTaskStreamUrl('https://chatglm.cn/chatglm/agent-api/stream'), true);
+    assert.equal(isChatglmBlockedTaskStreamUrl('https://chatglm.cn/chatglm/backend-api/assistant/stream'), true);
+    assert.equal(isChatglmAvailableModelsUrl('https://chatglm.cn/chatglm/agent-api/operation/detail?tag=available_models_v2'), true);
+    assert.equal(isChatglmUserInfoUrl('https://chatglm.cn/chatglm/user-api/user/info'), true);
+});
+
+test('4. parseChatglmSseBody：精准合并增量帧与 meta_data.full 快照帧、严格隔离 think/text、过滤工具块与识别错误', () => {
+    // 4a. 实测格式：init -> think 增量 -> think full finish -> text 增量 -> text full finish（无重复！）
+    const sse = [
+        'data: {"id":"m1","conversation_id":"c1","parts":[],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_think","role":"assistant","content":[{"type":"think","think":"23×"}],"status":"init"}],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_think","role":"assistant","content":[{"type":"think","think":"19 = 437"}],"status":"init"}],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_think","role":"assistant","content":[{"type":"think","think":"23×19 = 437"}],"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_tool","role":"assistant","content":[{"type":"tool_calls","name":"web_search"},{"type":"tool_result","text":"不应泄漏"}],"meta_data":{"show_type":"mc_tool_result2"},"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_text","role":"assistant","content":[{"type":"text","text":"答案是 "}],"status":"init"}],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_text","role":"assistant","content":[{"type":"text","text":"437"}],"status":"init"}],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m1","conversation_id":"c1","parts":[{"id":"m1","logic_id":"L_text","role":"assistant","content":[{"type":"text","text":"答案是 437"}],"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}'
+    ].join('\n\n');
+
+    const parsed = parseChatglmSseBody(sse);
+    assert.equal(parsed.isComplete, true);
+    assert.equal(parsed.isTerminalError, false);
+    assert.equal(parsed.reasoning, '23×19 = 437');
+    assert.equal(parsed.text, '答案是 437');
+    assert.equal(parsed.diagnostics.filteredToolChunks >= 1, true);
+
+    // 4b. 仅思考完成、正文未开始就断流 -> 严禁判为完成
+    const thinkOnly = [
+        'data: {"id":"m2","parts":[{"logic_id":"L1","role":"assistant","content":[{"type":"think","think":"草稿"}],"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}'
+    ].join('\n\n');
+    const parsedThinkOnly = parseChatglmSseBody(thinkOnly);
+    assert.equal(parsedThinkOnly.isComplete, false);
+    assert.equal(parsedThinkOnly.text, '');
+
+    // 4c. last_error / intervene / status=fail -> 严格判为终态错误
+    const errSse = 'data: {"id":"m3","parts":[],"status":"init","last_error":{"intervene_text":"内容触发风控"},"meta_data":{}}';
+    const parsedErr = parseChatglmSseBody(errSse);
+    assert.equal(parsedErr.isTerminalError, true);
+    assert.equal(parsedErr.isComplete, false);
+    assert.equal(parsedErr.errorMessage, '内容触发风控');
+
+    const partErrSse = 'data: {"id":"m4","parts":[{"logic_id":"L1","role":"assistant","status":"error","error":{"err_msg":"upstream_failed"}}],"status":"init","last_error":{},"meta_data":{}}';
+    const parsedPartErr = parseChatglmSseBody(partErrSse);
+    assert.equal(parsedPartErr.isTerminalError, true);
+    assert.equal(parsedPartErr.isComplete, false);
+});
+
+test('5. DOM 兜底隔离与适配器完整流程：强制从任务模式切回对话模式、关闭联网、拦截任务流并输出结构化工具调用', async () => {
+    // 5a. DOM 兜底严格隔离思考块与历史消息
+    const domText = selectChatglmAnswerFromDomSnapshot({
+        assistantTurns: [
+            { messageId: 'old', status: 'finish', answerBlocks: [{ text: '历史回复', excluded: false }] },
+            {
+                messageId: 'new',
+                status: 'finish',
+                answerBlocks: [
+                    { text: '思考过程不应泄露', excluded: true },
+                    { text: '最终答案 437', excluded: false }
+                ]
+            }
+        ]
+    }, { baseline: { assistantTurnCount: 1 }, knownThinking: '思考过程不应泄露' });
+    assert.equal(domText, '最终答案 437');
+
+    // 所有候选均被排除时返回空
+    assert.equal(selectChatglmAnswerFromDomSnapshot({
+        assistantTurns: [{ messageId: 'm1', answerBlocks: [{ text: '思考过程', excluded: true }] }]
+    }, { baseline: { assistantTurnCount: 0 } }), '');
+
+    // 5b. 端到端 generate：初始为任务模式 + 联网开启 -> 自动切至对话模式 + 切 GLM-5.4 深度 + 关联网 + route 改写 + XML 工具调用
+    const xmlToolReply = '<tool_call>\n<name>get_weather</name>\n<param name="city">Chengdu</param>\n</tool_call>';
+    const page = createFakeChatglmPage({
+        initialMode: 'task',
+        initialModel: 'GLM-5.3-Flash',
+        initialEffort: '快速',
+        initialNetworkOff: false,
+        sseFrames: [
+            { id: 'm1', conversation_id: 'c1', parts: [{ logic_id: 't1', role: 'assistant', content: [{ type: 'think', think: '<tool_call><name>fake</name></tool_call>' }], status: 'finish' }], status: 'init', last_error: {}, meta_data: { full: true } },
+            { id: 'm1', conversation_id: 'c1', parts: [{ logic_id: 'a1', role: 'assistant', content: [{ type: 'text', text: xmlToolReply }], status: 'finish' }], status: 'finish', last_error: {}, meta_data: { full: true } }
+        ]
+    });
+
+    const genRes = await manifest.generate({ page, config: {} }, '请查成都天气', [], 'glm-5.4-thinking', { skipDomFallbackDelay: true });
+    assert.equal(genRes.error, undefined);
+    assert.equal(genRes.text, xmlToolReply);
+    assert.equal(genRes.reasoning, '<tool_call><name>fake</name></tool_call>');
+
+    const stats = page.getStats();
+    assert.equal(stats.currentMode, 'chat', '必须已切回对话模式');
+    assert.equal(stats.currentModel, 'GLM-5.4');
+    assert.equal(stats.currentEffort, '深度');
+    assert.equal(stats.networkOff, true, '必须已关闭联网搜索');
+    assert.equal(stats.sendCount, 1);
+    assert.equal(stats.remainingRoutes, 0, 'finally 必须精准解绑路由');
+    assert.equal(stats.forwardedRequests.length, 1);
+    assert.equal(stats.forwardedRequests[0].body.meta_data.chat_mode, 'main_chat');
+    assert.equal(stats.forwardedRequests[0].body.meta_data.is_networking, false);
+    assert.deepEqual(stats.forwardedRequests[0].body.meta_data.mcp_list, []);
+    assert.equal(stats.forwardedRequests[0].body.meta_data.selected_model, 'glm-5.4');
+    assert.equal(stats.forwardedRequests[0].body.meta_data.reasoning_effort, 'high');
+
+    // 与现有 Tool Calling 流水线联调：思考块中的假标签被忽略，正文 XML 转为标准 OpenAI tool_calls
+    const tools = [{
+        type: 'function',
+        function: {
+            name: 'get_weather',
+            description: 'Query weather',
+            parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
+        }
+    }];
+    const parsedReq = await parseRequest(
+        { model: 'glm-5.4-thinking', messages: [{ role: 'user', content: '查成都天气' }], tools },
+        {
+            tempDir: process.cwd(),
+            imageLimit: 5,
+            backendName: 'pool',
+            getSupportedModels: () => ({ data: [{ id: 'glm-5.4-thinking' }] }),
+            getImagePolicy: () => 'forbidden',
+            getModelType: () => 'text',
+            toolConfig: normalizeToolCallingConfig(undefined, {}),
+            requestId: 'glm-tc-1',
+            logger: { info() {}, warn() {}, debug() {}, error() {} }
+        }
+    );
+    assert.equal(parsedReq.success, true);
+    const tcOut = await runToolCallingPipeline({
+        initialResult: genRes,
+        toolContext: parsedReq.data.toolContext,
+        toolConfig: normalizeToolCallingConfig(undefined, {}),
+        retryGenerate: async () => ({ error: 'should_not_retry' }),
+        meta: { requestId: 'glm-tc-1' }
+    });
+    assert.equal(tcOut.mode, 'tool_calls');
+    assert.equal(tcOut.toolCalls.length, 1);
+    assert.equal(tcOut.toolCalls[0].function.name, 'get_weather');
+    assert.equal(tcOut.toolCalls[0].function.arguments, '{"city":"Chengdu"}');
+
+    // 5c. 任务流端点 /chatglm/mainchat-api/engine/stream 必须 fail-closed 中止
+    const taskPage = createFakeChatglmPage({
+        initialMode: 'chat',
+        initialNetworkOff: true,
+        streamUrl: `${CHATGLM_ORIGIN}/chatglm/mainchat-api/engine/stream`,
+        sseFrames: []
+    });
+    const blockedRes = await manifest.generate({ page: taskPage, config: {} }, '你好', [], 'glm-5.3-flash', { skipDomFallbackDelay: true });
+    assert.ok(blockedRes.error && blockedRes.error.includes('task_mode_stream_blocked'));
+    assert.equal(taskPage.getStats().abortedRequests.length, 1);
+    assert.equal(taskPage.getStats().forwardedRequests.length, 0);
+
+    // 5d. 图片输入显式拒绝
+    const imgRes = await manifest.generate({ page, config: {} }, '看图', ['/tmp/a.png'], 'glm-5.4', {});
+    assert.ok(imgRes.error && imgRes.retryable === false);
+});

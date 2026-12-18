@@ -745,3 +745,142 @@ test('高风险视口连续 10 轮稳定性回归（1100x640 与 900x600 各 10 
         await browser.close();
     }
 });
+
+test('同一 Qwen 页面连续切模 3 轮回归（1100x640：校验切模后第二/三轮仍有真实鼠标移动、无 NaN 且成功单次发送）', async () => {
+    assert.ok(fs.existsSync(CHROMIUM_PATH), `本地缺少 ${CHROMIUM_PATH}，不得静默跳过同一页面连续切模回归`);
+
+    const browser = await chromium.launch({
+        executablePath: CHROMIUM_PATH,
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage']
+    });
+
+    try {
+        const context = await browser.newContext({ viewport: { width: 1100, height: 640 } });
+        const capturedPayloads = [];
+        let toolsCheckedState = true;
+
+        await context.route('https://chat.qwen.ai/**', async (route) => {
+            const req = route.request();
+            const url = new URL(req.url());
+            if (url.pathname === '/' || url.pathname === '') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: buildQwenLayoutFixtureHtml({
+                        locale: 'en',
+                        initialToolsChecked: toolsCheckedState,
+                        keepPopupOpenUntilEscape: true
+                    })
+                });
+                return;
+            }
+            if (url.pathname === '/api/v2/configs/setting-config') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'application/json',
+                    body: JSON.stringify({
+                        success: true,
+                        data: {
+                            tools_enabled: Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map((k) => [k, true]))
+                        }
+                    })
+                });
+                return;
+            }
+            if (url.pathname === '/api/v2/users/user/settings/update' && req.method() === 'POST') {
+                toolsCheckedState = false;
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'application/json',
+                    body: JSON.stringify({ success: true })
+                });
+                return;
+            }
+            await route.fulfill({ status: 404, body: '' });
+        });
+
+        const page = await context.newPage();
+        page.authState = { isHandlingAuth: false };
+        page._humanizeCursorMode = true;
+        page.cursor = createCursor(page);
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async (overrides = {}) => {
+                                const req = target.request();
+                                const rawBody = overrides?.postData ?? req.postData();
+                                capturedPayloads.push(typeof rawBody === 'string' ? JSON.parse(rawBody) : req.postDataJSON());
+                                const sse = [
+                                    'data: {"response.created":{"chat_id":"c-samepage","response_id":"resp-sp-1"}}',
+                                    'data: {"choices":[{"delta":{"role":"assistant","content":"SAME_PAGE_OK","phase":"answer","status":"typing"}}],"response_id":"resp-sp-1"}',
+                                    'data: {"choices":[{"delta":{"role":"assistant","content":"","phase":"answer","status":"finished"}}],"response_id":"resp-sp-1"}'
+                                ].join('\n') + '\n';
+                                await target.fulfill({ status: 200, contentType: 'text/event-stream; charset=utf-8', body: sse });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        const scopeKey = 'qwen-same-page-switch';
+        await registry.loadAll();
+        registry.setAdapterModels('qwen_text', [
+            { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max', type: 'text', imagePolicy: 'forbidden', thinking: false },
+            { id: 'qwen4-max-thinking', codeName: 'qwen4-max', displayName: 'Qwen4-Max', type: 'text', imagePolicy: 'forbidden', thinking: true },
+            { id: 'qwen3.8-omni-flash', codeName: 'qwen3.8-omni-flash', displayName: 'Qwen3.8-Omni-Flash', type: 'text', imagePolicy: 'forbidden', thinking: false }
+        ], { scopeKey, source: 'page-auth:fixture' });
+
+        const sequence = ['qwen4-max-thinking', 'qwen3.8-omni-flash', 'qwen4-max'];
+        for (let i = 0; i < sequence.length; i++) {
+            const modelId = sequence[i];
+            const prompt = `Same page switch round ${i + 1} -> ${modelId}: ensure humanized animation never breaks across switches.`;
+            const res = await manifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } }, modelScopeKey: scopeKey },
+                prompt,
+                [],
+                modelId,
+                { disableWebTools: true, skipDomFallbackDelay: true }
+            );
+            assert.equal(res.error, undefined, `Round ${i + 1} (${modelId}) 不应报错: ${res.error}`);
+            assert.equal(res.text, 'SAME_PAGE_OK');
+
+            const domCheck = await page.evaluate(() => ({
+                metrics: window.__metrics,
+                visiblePopups: Array.from(document.querySelectorAll('.wms-popup, .wms-popup--secondary, .qwen-chat-v2-dropdown-menu-popup'))
+                    .filter((el) => getComputedStyle(el).display !== 'none').length
+            }));
+            assert.equal(domCheck.visiblePopups, 0, `Round ${i + 1}: 不得残留浮层`);
+            assert.equal(domCheck.metrics.sidebarClicks, 0, `Round ${i + 1}: 不得误点侧边栏`);
+            assert.equal(domCheck.metrics.domForceClicks, 0, `Round ${i + 1}: 不得退化为 DOM 强点`);
+            assert.equal(domCheck.metrics.sendCount, 1, `Round ${i + 1}: 必须精确发送 1 次`);
+            assert.ok(domCheck.metrics.mousemove >= 15, `Round ${i + 1}: 必须持续产生真实鼠标移动轨迹，实际 ${domCheck.metrics.mousemove}`);
+        }
+
+        assert.equal(capturedPayloads.length, 3);
+        assert.deepEqual(capturedPayloads.map(p => p.model), ['qwen4-max', 'qwen3.8-omni-flash', 'qwen4-max']);
+        assert.ok(capturedPayloads.every(p => p.messages[0].feature_config.auto_search === false));
+
+        registry.resetDynamicModels('qwen_text', scopeKey);
+        await context.close();
+    } finally {
+        await browser.close();
+    }
+});

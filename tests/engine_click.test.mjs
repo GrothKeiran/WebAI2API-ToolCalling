@@ -4,7 +4,10 @@ import {
     safeClick,
     safeScroll,
     safeHover,
-    getVisibleClickRect
+    getVisibleClickRect,
+    buildSafeHumanPath,
+    resetPageInteractionState,
+    getPageInteractionSnapshot
 } from '../src/backend/engine/utils.js';
 
 function createMockClickPage({
@@ -367,4 +370,116 @@ test('6. 超时后立即中止移动、绝不发出迟到点击且无残留后�
     } finally {
         process.off('unhandledRejection', onUnhandled);
     }
+});
+
+test('7. 防御 ghost-cursor 同点 NaN 污染、超短距离、非有限坐标与步数上限裁剪', async () => {
+    // 7a. 同点与超短距离（0px / 1px / 1.5px）绝不产出 NaN
+    for (const [start, dest] of [
+        [{ x: 100, y: 100 }, { x: 100, y: 100 }],
+        [{ x: 100, y: 100 }, { x: 100.5, y: 100 }],
+        [{ x: 100, y: 100 }, { x: 101, y: 101 }]
+    ]) {
+        const pts = buildSafeHumanPath(start, dest, { cursorSpeed: 55, viewport: { width: 1280, height: 720 } });
+        assert.ok(pts.length >= 2);
+        assert.ok(pts.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '轨迹不得包含 NaN/Infinity');
+        assert.deepEqual(pts[pts.length - 1], dest);
+    }
+
+    // 7b. 底层路径生成器返回 NaN / Infinity 或抛错 -> 自动回退有限二次贝塞尔弧线，绝不出现 NaN
+    const nanFallback = buildSafeHumanPath(
+        { x: 10, y: 20 },
+        { x: 600, y: 400 },
+        {
+            viewport: { width: 1280, height: 720 },
+            maxPoints: 24,
+            pathGenerator: () => [{ x: 10, y: 20 }, { x: NaN, y: Infinity }, { x: 600, y: 400 }]
+        }
+    );
+    assert.ok(nanFallback.length >= 8 && nanFallback.length <= 24);
+    assert.ok(nanFallback.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)));
+    assert.deepEqual(nanFallback[nanFallback.length - 1], { x: 600, y: 400 });
+
+    const throwFallback = buildSafeHumanPath(
+        { x: NaN, y: Infinity },
+        { x: 500, y: 300 },
+        {
+            viewport: { width: 1280, height: 720 },
+            maxPoints: 20,
+            pathGenerator: () => { throw new Error('broken generator'); }
+        }
+    );
+    assert.ok(throwFallback.length >= 8 && throwFallback.length <= 20);
+    assert.ok(throwFallback.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)));
+
+    // 7c. 轨迹长度上限裁剪（如 200 点 -> 裁剪至 <= 36 点且终点精确对齐）
+    const dense = buildSafeHumanPath(
+        { x: 0, y: 0 },
+        { x: 1000, y: 600 },
+        {
+            viewport: { width: 1280, height: 720 },
+            maxPoints: 30,
+            pathGenerator: () => Array.from({ length: 200 }, (_, i) => ({ x: i * 5, y: i * 3 }))
+        }
+    );
+    assert.equal(dense.length, 30);
+    assert.deepEqual(dense[dense.length - 1], { x: 1000, y: 600 });
+
+    // 7d. 目标坐标本身为 NaN 时拒绝执行
+    assert.throws(
+        () => buildSafeHumanPath({ x: 10, y: 10 }, { x: NaN, y: 50 }),
+        /TARGET_INVALID_POINT/
+    );
+
+    // 7e. 连续点击完全相同 4x4 极小目标（复现反复回点同一按钮）+ 初始损坏 cursor.getLocation() 均无 NaN 且正常触发点击
+    const page = createMockClickPage({ humanizeCursorMode: true });
+    page.cursor.getLocation = () => ({ x: NaN, y: Infinity });
+    const tinyBtn = createMockElement({ box: { x: 100, y: 100, width: 4, height: 4 } });
+    await safeClick(page, tinyBtn, { bias: 'center', waitStable: false, timeout: 2000, cursorSpeed: 55 });
+    await safeClick(page, tinyBtn, { bias: 'center', waitStable: false, timeout: 2000, cursorSpeed: 55 });
+    await safeClick(page, tinyBtn, { bias: 'center', waitStable: false, timeout: 2000, cursorSpeed: 55 });
+
+    const m = page.getMetrics();
+    assert.equal(m.mouseClicks.length, 3, '连续三次点击同一微小按钮均应成功');
+    assert.ok(m.moves.length >= 6, '每次点击前应产生真实有限鼠标移动');
+    assert.ok(m.moves.every(mv => Number.isFinite(mv.x) && Number.isFinite(mv.y)), '所有 mousemove 必须为有限坐标');
+    assert.ok(m.mouseClicks.every(ck => Number.isFinite(ck.x) && Number.isFinite(ck.y)), '所有 mouse.click 必须为有限坐标');
+});
+
+test('8. resetPageInteractionState 取消滞留轨迹并支持 Qwen -> ChatGLM -> Qwen 连续切换后恢复完整拟人轨迹', async () => {
+    // 8a. 慢速移动途中调用 resetPageInteractionState() -> generation 变更立即中止旧轨迹且不发出迟到点击
+    const slowPage = createMockClickPage({ humanizeCursorMode: true, moveDelayMs: 25 });
+    const target = createMockElement({ box: { x: 700, y: 400, width: 100, height: 32 } });
+    const clickPromise = safeClick(slowPage, target, { waitStable: false, cursorSpeed: 55, timeout: 3000 });
+    await new Promise((r) => setTimeout(r, 60));
+    const resetInfo = resetPageInteractionState(slowPage);
+    assert.ok(resetInfo.generation >= 1);
+    await assert.rejects(() => clickPromise, /CLICK_TIMEOUT/);
+    assert.equal(slowPage.getMetrics().mouseClicks.length, 0, 'generation 取消后不得发出迟到点击');
+    const snapAfterCancel = getPageInteractionSnapshot(slowPage);
+    assert.equal(snapAfterCancel.hasActiveOperation, false, '结束后 activeOperation 必须清空');
+
+    // 8b. 模拟 Qwen -> ChatGLM -> Qwen 连续切换模型/导航：每次 reset 后下一次点击仍产出多步有限拟人移动 + 精准点击
+    const multiPage = createMockClickPage({ humanizeCursorMode: true });
+    const rounds = [
+        { name: 'qwen_1', box: { x: 180, y: 90, width: 140, height: 32 } },
+        { name: 'chatglm_1', box: { x: 340, y: 540, width: 160, height: 36 } },
+        { name: 'qwen_2', box: { x: 220, y: 580, width: 260, height: 40 } }
+    ];
+    for (let i = 0; i < rounds.length; i++) {
+        resetPageInteractionState(multiPage);
+        const movesBefore = multiPage.getMetrics().moves.length;
+        const clicksBefore = multiPage.getMetrics().mouseClicks.length;
+        const el = createMockElement({ box: rounds[i].box });
+        await safeClick(multiPage, el, { bias: 'button', waitStable: false, cursorSpeed: 55, timeout: 2500 });
+        const movesAfter = multiPage.getMetrics().moves.length;
+        const clicksAfter = multiPage.getMetrics().mouseClicks.length;
+        assert.ok(movesAfter - movesBefore >= 6, `${rounds[i].name} 必须产生完整多步鼠标移动，实际 ${movesAfter - movesBefore}`);
+        assert.equal(clicksAfter - clicksBefore, 1, `${rounds[i].name} 必须精确点击 1 次`);
+        assert.ok(
+            multiPage.getMetrics().moves.slice(movesBefore).every(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+            `${rounds[i].name} 移动坐标必须全部有限`
+        );
+    }
+    assert.equal(multiPage.getMetrics().cdpCalled, false);
+    assert.equal(multiPage.getMetrics().cursorClickCalled, false);
 });

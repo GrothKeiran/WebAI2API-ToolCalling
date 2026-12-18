@@ -286,17 +286,27 @@ export function validatePoolConfig(data) {
 export function validateAdaptersConfig(data) {
     const errors = [];
 
-    if (typeof data !== 'object' || data === null) {
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
         return { valid: false, errors: ['adapters 配置必须是对象'] };
     }
 
-    // gemini_biz 配置校验
-    if (data.gemini_biz) {
-        if (data.gemini_biz.entryUrl !== undefined) {
-            if (typeof data.gemini_biz.entryUrl !== 'string') {
-                errors.push('gemini_biz.entryUrl 必须是字符串');
-            } else if (data.gemini_biz.entryUrl && !data.gemini_biz.entryUrl.startsWith('https://')) {
-                errors.push('gemini_biz.entryUrl 必须以 https:// 开头');
+    for (const [adapterId, adapterCfg] of Object.entries(data)) {
+        if (adapterCfg === undefined || adapterCfg === null) continue;
+        if (typeof adapterCfg !== 'object' || Array.isArray(adapterCfg)) {
+            errors.push(`adapter.${adapterId} 配置必须是对象`);
+            continue;
+        }
+        if (adapterCfg.modelFilter !== undefined) {
+            const mf = adapterCfg.modelFilter;
+            if (typeof mf !== 'object' || mf === null || Array.isArray(mf)) {
+                errors.push(`adapter.${adapterId}.modelFilter 必须是对象`);
+            } else {
+                if (mf.mode !== undefined && !['whitelist', 'blacklist'].includes(mf.mode)) {
+                    errors.push(`adapter.${adapterId}.modelFilter.mode 必须是 whitelist 或 blacklist`);
+                }
+                if (mf.list !== undefined && !Array.isArray(mf.list)) {
+                    errors.push(`adapter.${adapterId}.modelFilter.list 必须是数组`);
+                }
             }
         }
     }

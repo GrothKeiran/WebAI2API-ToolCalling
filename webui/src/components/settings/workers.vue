@@ -271,12 +271,15 @@ const handleSaveEdit = async () => {
     }
 };
 
+// 获取默认适配器类型（动态取注册表返回的首个可用适配器，避免硬编码已移除的第三方适配器）
+const getDefaultAdapterType = () => mergeableAdapterOptions.value[0]?.value || 'qwen_text';
+
 // 编辑中的Worker索引
 const editingWorkerIndex = ref(-1);
 const workerFormVisible = ref(false);
 const workerForm = ref({
     name: '',
-    type: 'lmarena',
+    type: 'qwen_text',
     mergeTypes: [],
     mergeMonitor: ''
 });
@@ -287,7 +290,7 @@ const handleAddWorker = () => {
     const randomSuffix = Math.random().toString(36).substring(2, 7);
     workerForm.value = {
         name: `worker-${editForm.value.workers.length + 1}-${randomSuffix}`,
-        type: 'lmarena',
+        type: getDefaultAdapterType(),
         mergeTypes: [],
         mergeMonitor: ''
     };
@@ -489,7 +492,7 @@ const handleRemoveWorker = (index) => {
                     <div style="font-size: 12px; color: #8c8c8c; margin-bottom: 8px;">
                         用于区分实例数据存储的文件夹名称 (userDataMark)
                     </div>
-                    <a-input v-model:value="editForm.userDataMark" placeholder="请输入数据标记，如: main-gemini" />
+                    <a-input v-model:value="editForm.userDataMark" placeholder="请输入数据标记，如: main-chat" />
                 </div>
 
                 <!-- 代理设置（折叠面板） -->

@@ -3,7 +3,7 @@
  * @description 页面认证锁、输入框等待、表单提交等页面级操作
  */
 
-import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random } from '../engine/utils.js';
+import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random, resetPageInteractionState } from '../engine/utils.js';
 import { TIMEOUTS } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
 
@@ -119,6 +119,8 @@ export async function gotoWithCheck(page, url, options = {}) {
         if (status >= 400) {
             throw new Error(`网站无法访问 (HTTP ${status})`);
         }
+        // 页面导航完成后重置 cursor 状态与 generation，避免跨会话/切模型后坐标状态污染
+        resetPageInteractionState(page);
     } catch (e) {
         if (e.message.includes('Timeout')) {
             throw new Error('页面加载超时');

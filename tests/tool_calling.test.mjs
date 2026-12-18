@@ -748,27 +748,32 @@ test('6. Multi-turn serialization, raw code XML + jsonrepair, thinking isolation
 
 test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker fixes, disableWebTools, and router+queue E2E', async () => {
     await registry.loadAll();
-    assert.equal(registry.getModelType('deepseek_text', 'deepseek'), 'text');
-    assert.equal(registry.getModelType('zai_is_text', 'claude-sonnet-4.5'), 'text');
-    assert.equal(registry.getModelType('gemini', 'gemini-3-pro-image'), 'image');
+    assert.deepEqual([...registry.getAdapterIds()].sort(), ['chatglm_text', 'qwen_text']);
+    assert.equal(registry.getModelType('qwen_text', 'qwen3.7-plus'), 'text');
+    assert.equal(registry.getModelType('chatglm_text', 'glm-5.4'), 'text');
+    assert.equal(registry.getModelType('chatglm_text', 'glm-5.4-thinking'), 'text');
 
-    const dsWorker = new Worker({}, { name: 'ds1', type: 'deepseek_text', userDataDir: '/tmp/x' });
-    assert.equal(dsWorker.getModelType('deepseek_text/deepseek'), 'text');
-    assert.equal(dsWorker.getImagePolicy('deepseek_text/deepseek'), 'forbidden');
+    const qwenWorker = new Worker({}, { name: 'qw1', type: 'qwen_text', userDataDir: '/tmp/x' });
+    assert.equal(qwenWorker.getModelType('qwen_text/qwen3.7-plus'), 'text');
+    assert.equal(qwenWorker.getImagePolicy('qwen_text/qwen3.7-plus'), 'forbidden');
+
+    const glmWorker = new Worker({}, { name: 'glm1', type: 'chatglm_text', userDataDir: '/tmp/y' });
+    assert.equal(glmWorker.getModelType('chatglm_text/glm-5.4'), 'text');
+    assert.equal(glmWorker.getImagePolicy('chatglm_text/glm-5.4'), 'forbidden');
 
     // Ordinary chat untouched
     const parseOpts = {
         tempDir: process.cwd(),
         imageLimit: 5,
         backendName: 'pool',
-        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getSupportedModels: () => ({ data: [{ id: 'glm-5.4' }] }),
         getImagePolicy: () => 'forbidden',
         getModelType: () => 'text',
         toolConfig: normalizeToolCallingConfig(undefined, {}),
         requestId: 'r1',
         logger: { info() {}, warn() {}, debug() {}, error() {} }
     };
-    const plain = await parseRequest({ model: 'deepseek', messages: [{ role: 'user', content: '你好' }] }, parseOpts);
+    const plain = await parseRequest({ model: 'glm-5.4', messages: [{ role: 'user', content: '你好' }] }, parseOpts);
     assert.equal(plain.success, true);
     assert.equal(plain.data.toolContext, undefined);
     assert.equal(plain.data.disableWebTools, undefined);
@@ -817,7 +822,7 @@ test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker f
     );
     const router = createOpenAIRouter({
         backendName: 'pool',
-        getModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getModels: () => ({ data: [{ id: 'glm-5.4' }] }),
         getImagePolicy: () => 'forbidden',
         getModelType: () => 'text',
         tempDir: process.cwd(),
@@ -838,7 +843,7 @@ test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker f
     };
 
     const sseRes = await invoke({
-        model: 'deepseek',
+        model: 'glm-5.4',
         stream: true,
         messages: [{ role: 'user', content: '成都天气' }],
         tools: SAMPLE_TOOLS
@@ -851,7 +856,7 @@ test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker f
     assert.equal(capturedMetas[0].disableWebTools, true);
 
     const plainRes = await invoke({
-        model: 'deepseek',
+        model: 'glm-5.4',
         stream: false,
         messages: [{ role: 'user', content: '你好' }]
     });
@@ -862,7 +867,7 @@ test('7. Ordinary chat zero impact, legacy functions[] compat, registry/Worker f
 
     // SSE controller standalone non-streaming whole-text test
     const mockRes2 = createMockRes();
-    const ctrl2 = createToolSseStreamController(mockRes2, { modelName: 'deepseek', toolChoice: { mode: 'auto' } });
+    const ctrl2 = createToolSseStreamController(mockRes2, { modelName: 'glm-5.4', toolChoice: { mode: 'auto' } });
     ctrl2.completeWithToolCalls({
         content: null,
         toolCalls: [{ id: 'call_x', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Beijing"}' } }]
@@ -897,7 +902,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
         tempDir: process.cwd(),
         imageLimit: 5,
         backendName: 'pool',
-        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getSupportedModels: () => ({ data: [{ id: 'qwen3.7-plus' }] }),
         getImagePolicy: () => 'forbidden',
         getModelType: () => 'text',
         toolConfig: cleanerConfig,
@@ -909,7 +914,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
     // 8a. Normal valid tool definitions -> fast path, ZERO external fetch calls!
     let normalFetchCount = 0;
     const normalParsed = await parseRequest({
-        model: 'deepseek',
+        model: 'qwen3.7-plus',
         messages: [{ role: 'user', content: '查天气' }],
         tools: SAMPLE_TOOLS
     }, makeParseOpts(async () => { normalFetchCount++; throw new Error('must not call cleaner'); }));
@@ -919,7 +924,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
     // 8b. Ordinary chat without tools -> ZERO external fetch calls!
     let plainChatFetchCount = 0;
     const plainChatParsed = await parseRequest({
-        model: 'deepseek',
+        model: 'qwen3.7-plus',
         messages: [{ role: 'user', content: '你好' }]
     }, makeParseOpts(async () => { plainChatFetchCount++; throw new Error('must not call cleaner'); }));
     assert.equal(plainChatParsed.success, true);
@@ -957,7 +962,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
 
     const capturedDefRequests = [];
     const repairedParsed = await parseRequest({
-        model: 'deepseek',
+        model: 'qwen3.7-plus',
         messages: [{ role: 'user', content: 'ping server' }],
         tools: brokenRawTools
     }, makeParseOpts(async (_url, init) => {
@@ -996,7 +1001,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
     );
     const router = createOpenAIRouter({
         backendName: 'pool',
-        getModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getModels: () => ({ data: [{ id: 'qwen3.7-plus' }] }),
         getImagePolicy: () => 'forbidden',
         getModelType: () => 'text',
         tempDir: process.cwd(),
@@ -1018,7 +1023,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
     reqObj.method = 'POST';
     reqObj[Symbol.asyncIterator] = async function* () {
         yield Buffer.from(JSON.stringify({
-            model: 'deepseek',
+            model: 'qwen3.7-plus',
             stream: false,
             messages: [{ role: 'user', content: 'ping 3 times' }],
             tools: [{
@@ -1109,7 +1114,7 @@ test('8. Request-entry integration: parseRequest & router trigger definition rep
 
     for (const scenario of rejectionScenarios) {
         const res = await parseRequest({
-            model: 'deepseek',
+            model: 'qwen3.7-plus',
             messages: [{ role: 'user', content: 'ping' }],
             tools: brokenRawTools
         }, makeParseOpts(async () => ({
@@ -1138,7 +1143,7 @@ test('9. When the original baseline cannot be restored, any repaired tool defini
     };
     const opts = (fetchImpl) => ({
         tempDir: process.cwd(), imageLimit: 5, backendName: 'pool',
-        getSupportedModels: () => ({ data: [{ id: 'deepseek' }] }),
+        getSupportedModels: () => ({ data: [{ id: 'qwen3.7-plus' }] }),
         getImagePolicy: () => 'forbidden', getModelType: () => 'text',
         toolConfig: cleanerConfig, fetchImpl, requestId: 'r9',
         logger: { info() {}, warn() {}, debug() {}, error() {} }
@@ -1157,7 +1162,7 @@ test('9. When the original baseline cannot be restored, any repaired tool defini
 
     for (const [label, out] of Object.entries(scenarios)) {
         const res = await parseRequest({
-            model: 'deepseek',
+            model: 'qwen3.7-plus',
             messages: [{ role: 'user', content: 'x' }],
             tools: unrecoverable
         }, opts(async () => ({

@@ -28,14 +28,29 @@ import { TIMEOUTS } from '../../utils/constants.js';
 /**
  * 页面级鼠标交互状态（WeakMap 防止跨页面串扰与内存泄漏）
  * - queue: 串行化同一页面上的鼠标移动/点击，杜绝并发轨迹碰撞
- * - cursorPos: 记录最近一次真实移动的鼠标坐标，使连续点击轨迹自然衔接
+ * - activeOperation: 当前活跃交互 Promise（结束后置空）
+ * - cursorPos: 记录最近一次真实移动的有限鼠标坐标，使连续点击轨迹自然衔接
+ * - generation: 状态代际计数（导航、模型切换、弹窗关闭重置时递增，立即中止滞留轨迹）
  */
 const pageInteractionState = new WeakMap();
 
 /**
+ * 校验并归一化鼠标坐标（发现 NaN / Infinity 立即复位为有限默认值）
+ * @param {any} pos
+ * @param {{ x: number, y: number }} [fallback={ x: 0, y: 0 }]
+ * @returns {{ x: number, y: number }}
+ */
+function sanitizeCursorPos(pos, fallback = { x: 0, y: 0 }) {
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        return { x: pos.x, y: pos.y };
+    }
+    return { x: fallback.x, y: fallback.y };
+}
+
+/**
  * 获取页面交互状态
  * @param {object} page
- * @returns {{ queue: Promise<void>, cursorPos: { x: number, y: number } }}
+ * @returns {{ queue: Promise<void>, activeOperation: Promise<void>|null, cursorPos: { x: number, y: number }, generation: number }}
  */
 function getPageInteractionState(page) {
     let state = pageInteractionState.get(page);
@@ -45,13 +60,56 @@ function getPageInteractionState(page) {
             : null;
         state = {
             queue: Promise.resolve(),
-            cursorPos: initLoc && Number.isFinite(initLoc.x) && Number.isFinite(initLoc.y)
-                ? { x: initLoc.x, y: initLoc.y }
-                : { x: 0, y: 0 }
+            activeOperation: null,
+            cursorPos: sanitizeCursorPos(initLoc, { x: 0, y: 0 }),
+            generation: 0
         };
         pageInteractionState.set(page, state);
+    } else {
+        state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
     }
     return state;
+}
+
+/**
+ * 重置页面级鼠标交互状态（用于页面导航、模型切换、弹窗关闭后的状态清理）
+ * - 递增 generation 立即取消任何滞留中的旧鼠标轨迹；
+ * - 清除潜在的 NaN/Infinity 坐标污染，并将 cursorPos 复位至安全有限坐标，确保下一轮拟人移动完整可见。
+ * @param {object} page
+ * @param {{ cursorPos?: { x: number, y: number }, keepCursorPos?: boolean }} [options={}]
+ * @returns {{ generation: number, cursorPos: { x: number, y: number } }|null}
+ */
+export function resetPageInteractionState(page, options = {}) {
+    if (!page || typeof page !== 'object') return null;
+    const state = getPageInteractionState(page);
+    state.generation += 1;
+    if (options.cursorPos) {
+        state.cursorPos = sanitizeCursorPos(options.cursorPos, { x: 0, y: 0 });
+    } else if (options.keepCursorPos === true) {
+        state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
+    } else {
+        state.cursorPos = { x: 0, y: 0 };
+    }
+    return {
+        generation: state.generation,
+        cursorPos: { ...state.cursorPos }
+    };
+}
+
+/**
+ * 读取页面当前交互状态快照（只读，供测试与诊断使用）
+ * @param {object} page
+ * @returns {{ cursorPos: { x: number, y: number }, generation: number, hasActiveOperation: boolean }|null}
+ */
+export function getPageInteractionSnapshot(page) {
+    if (!page || typeof page !== 'object') return null;
+    const state = pageInteractionState.get(page);
+    if (!state) return null;
+    return {
+        cursorPos: { ...sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 }) },
+        generation: state.generation,
+        hasActiveOperation: state.activeOperation !== null
+    };
 }
 
 /**
@@ -86,12 +144,15 @@ async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOU
  * @template T
  * @param {object} page
  * @param {number} deadline
- * @param {(state: { queue: Promise<void>, cursorPos: { x: number, y: number } }) => Promise<T>} taskFn
+ * @param {(state: { queue: Promise<void>, activeOperation: Promise<void>|null, cursorPos: { x: number, y: number }, generation: number }, isStale: () => boolean) => Promise<T>} taskFn
  * @returns {Promise<T>}
  */
 async function runSerializedPageInteraction(page, deadline, taskFn) {
     if (!page || typeof page !== 'object') {
-        return await taskFn({ queue: Promise.resolve(), cursorPos: { x: 0, y: 0 } });
+        return await taskFn(
+            { queue: Promise.resolve(), activeOperation: null, cursorPos: { x: 0, y: 0 }, generation: 0 },
+            () => false
+        );
     }
     const state = getPageInteractionState(page);
     const prev = state.queue;
@@ -110,8 +171,15 @@ async function runSerializedPageInteraction(page, deadline, taskFn) {
         if (Date.now() >= deadline) {
             throw new Error('CLICK_TIMEOUT');
         }
-        return await taskFn(state);
+        state.activeOperation = current;
+        state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
+        const myGeneration = state.generation;
+        return await taskFn(state, () => state.generation !== myGeneration);
     } finally {
+        if (state.activeOperation === current) {
+            state.activeOperation = null;
+        }
+        state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
         release();
     }
 }
@@ -681,53 +749,148 @@ async function resolveClickPoint(el, visibleRect, viewport, options = {}) {
 }
 
 /**
- * 可取消的拟人化鼠标贝塞尔移动执行器（使用 ghost-cursor 导出的 path() 生成轨迹）
- * - 每一步均检查 deadline / aborted / page.isClosed()，超时立即停止，绝不残留后台移动循环；
- * - 绝不调用 Chromium 专属 CDP 接口，完美兼容 Firefox/Camoufox 与 Chromium。
+ * 生成安全的有限拟人化鼠标移动轨迹（防御 ghost-cursor 同点 NaN 污染、超短距离与过多步数超时）
+ * - 起点或终点含 NaN/Infinity 时自动拒绝/复位，绝不输出非有限坐标；
+ * - 起点与终点距离 < 2px 时绕过 ghost-cursor（其在同点输入会产出 99 个 NaN），生成 2 步安全有限微移；
+ * - 若 ghost-cursor 抛错或任一轨迹点为非有限数，自动改用有限二次贝塞尔弧线兜底，保留真实弧线轨迹；
+ * - 限制最大点数（默认 36 点），避免高延迟 Xvfb/VNC 环境下单次点击因过多 IPC 往返超时退化为无动画点击。
+ * @param {{ x: number, y: number }} start
+ * @param {{ x: number, y: number }} destination
+ * @param {object} [options={}]
+ * @param {number} [options.cursorSpeed=40]
+ * @param {{ width: number, height: number }} [options.viewport]
+ * @param {number} [options.maxPoints=36]
+ * @param {Function} [options.pathGenerator=generateGhostPath]
+ * @returns {Array<{ x: number, y: number }>}
+ */
+export function buildSafeHumanPath(start, destination, options = {}) {
+    const vw = Number.isFinite(options.viewport?.width) && options.viewport.width > 0 ? options.viewport.width : 1280;
+    const vh = Number.isFinite(options.viewport?.height) && options.viewport.height > 0 ? options.viewport.height : 720;
+    const maxX = Math.max(1, vw - 1);
+    const maxY = Math.max(1, vh - 1);
+    const cursorSpeed = Number.isFinite(options.cursorSpeed) && options.cursorSpeed > 0 ? options.cursorSpeed : 40;
+    const maxPoints = Number.isInteger(options.maxPoints) && options.maxPoints >= 4 ? options.maxPoints : 36;
+    const pathGenerator = typeof options.pathGenerator === 'function' ? options.pathGenerator : generateGhostPath;
+
+    if (!destination || !Number.isFinite(destination.x) || !Number.isFinite(destination.y)) {
+        throw new Error('TARGET_INVALID_POINT: 目标点击坐标非有限数');
+    }
+
+    const rawStart = sanitizeCursorPos(start, { x: 0, y: 0 });
+    const safeStart = {
+        x: clamp(rawStart.x, 0, maxX),
+        y: clamp(rawStart.y, 0, maxY)
+    };
+    const dest = {
+        x: clamp(destination.x, 1, maxX),
+        y: clamp(destination.y, 1, maxY)
+    };
+
+    const dx = dest.x - safeStart.x;
+    const dy = dest.y - safeStart.y;
+    const dist = Math.hypot(dx, dy);
+
+    // 同点或极短距离（< 2px）：严禁调用 ghost-cursor path()（同点会返回 99 个 NaN）
+    if (dist < 2) {
+        const microX = dest.x >= 2 ? dest.x - 1 : Math.min(maxX, dest.x + 1);
+        const microY = dest.y >= 2 ? dest.y - 1 : Math.min(maxY, dest.y + 1);
+        return [
+            { x: clamp(microX, 0, maxX), y: clamp(microY, 0, maxY) },
+            dest
+        ];
+    }
+
+    let rawPoints = null;
+    try {
+        rawPoints = pathGenerator(safeStart, dest, { moveSpeed: cursorSpeed });
+    } catch {
+        rawPoints = null;
+    }
+
+    const isAllFinite = Array.isArray(rawPoints)
+        && rawPoints.length >= 2
+        && rawPoints.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+
+    let points;
+    if (isAllFinite) {
+        points = rawPoints.map(p => ({
+            x: clamp(p.x, 0, maxX),
+            y: clamp(p.y, 0, maxY)
+        }));
+    } else {
+        // 有限二次贝塞尔曲线兜底：既有自然弧度又绝对不含 NaN/Infinity
+        const steps = Math.max(8, Math.min(maxPoints, Math.round(dist / 22)));
+        const midX = (safeStart.x + dest.x) / 2;
+        const midY = (safeStart.y + dest.y) / 2;
+        const nx = -dy / dist;
+        const ny = dx / dist;
+        const bend = Math.max(6, Math.min(48, dist * 0.12));
+        const ctrlX = clamp(midX + nx * bend, 0, maxX);
+        const ctrlY = clamp(midY + ny * bend, 0, maxY);
+
+        points = [];
+        for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            const omt = 1 - t;
+            const x = omt * omt * safeStart.x + 2 * omt * t * ctrlX + t * t * dest.x;
+            const y = omt * omt * safeStart.y + 2 * omt * t * ctrlY + t * t * dest.y;
+            points.push({
+                x: clamp(x, 0, maxX),
+                y: clamp(y, 0, maxY)
+            });
+        }
+    }
+
+    // 步数上限均匀重采样，兼顾丝滑动画与 Xvfb/VNC 下确定性耗时
+    if (points.length > maxPoints) {
+        const sampled = [];
+        const lastIdx = points.length - 1;
+        for (let i = 0; i < maxPoints - 1; i++) {
+            const idx = Math.round((i / (maxPoints - 1)) * lastIdx);
+            sampled.push(points[idx]);
+        }
+        sampled.push(dest);
+        points = sampled;
+    } else {
+        points[points.length - 1] = dest;
+    }
+
+    return points;
+}
+
+/**
+ * 可取消的拟人化鼠标贝塞尔移动执行器（使用 buildSafeHumanPath 生成安全有限轨迹）
+ * - 每一步均检查 deadline / aborted / isStale(generation) / page.isClosed()，超时或状态重置立即停止；
+ * - 绝不传入 NaN/Infinity 坐标，绝不调用 Chromium 专属 CDP 接口，完美兼容 Firefox/Camoufox 与 Chromium。
  * @param {import('playwright-core').Page} page
  * @param {{ cursorPos: { x: number, y: number } }} state
  * @param {{ x: number, y: number }} destination
- * @param {{ cursorSpeed?: number, deadline: number, isAborted: () => boolean, viewport?: { width: number, height: number } }} options
+ * @param {{ cursorSpeed?: number, deadline: number, isAborted: () => boolean, isStale?: () => boolean, viewport?: { width: number, height: number }, maxPoints?: number }} options
  */
-async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40, deadline, isAborted, viewport }) {
-    const start = state.cursorPos || { x: 0, y: 0 };
+async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40, deadline, isAborted, isStale = () => false, viewport, maxPoints = 36 }) {
     const vw = Number.isFinite(viewport?.width) && viewport.width > 0 ? viewport.width : 1280;
     const vh = Number.isFinite(viewport?.height) && viewport.height > 0 ? viewport.height : 720;
-    const dest = {
-        x: clamp(destination.x, 1, Math.max(1, vw - 1)),
-        y: clamp(destination.y, 1, Math.max(1, vh - 1))
-    };
+    const safeStart = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
+    state.cursorPos = safeStart;
+
+    const points = buildSafeHumanPath(safeStart, destination, {
+        cursorSpeed,
+        viewport: { width: vw, height: vh },
+        maxPoints
+    });
+    const dest = points[points.length - 1];
 
     if (typeof page?.mouse?.move === 'function') {
-        let points = [];
-        try {
-            points = generateGhostPath(start, dest, { moveSpeed: cursorSpeed }) || [];
-        } catch {
-            points = [];
-        }
-        if (!Array.isArray(points) || points.length < 2) {
-            points = [];
-            const steps = 8;
-            for (let i = 1; i <= steps; i++) {
-                const t = i / steps;
-                points.push({
-                    x: start.x + (dest.x - start.x) * t,
-                    y: start.y + (dest.y - start.y) * t
-                });
-            }
-        }
-
-        for (const rawPt of points) {
-            if (isAborted() || Date.now() >= deadline) {
+        for (const pt of points) {
+            if (isAborted() || isStale() || Date.now() >= deadline) {
                 throw new Error('CLICK_TIMEOUT');
             }
             if (typeof page.isClosed === 'function' && page.isClosed()) {
                 throw new Error('PAGE_CLOSED');
             }
-            const pt = {
-                x: clamp(rawPt.x, 0, Math.max(1, vw - 1)),
-                y: clamp(rawPt.y, 0, Math.max(1, vh - 1))
-            };
+            if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+                throw new Error('TARGET_INVALID_POINT');
+            }
             const stepRemaining = deadline - Date.now();
             if (stepRemaining <= 0) {
                 throw new Error('CLICK_TIMEOUT');
@@ -737,32 +900,15 @@ async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40,
                 Math.min(stepRemaining, 2500),
                 'CLICK_TIMEOUT'
             );
-            state.cursorPos = pt;
+            state.cursorPos = { x: pt.x, y: pt.y };
         }
-
-        if (isAborted() || Date.now() >= deadline) {
-            throw new Error('CLICK_TIMEOUT');
-        }
-        if (typeof page.isClosed === 'function' && page.isClosed()) {
-            throw new Error('PAGE_CLOSED');
-        }
-        const finalRemaining = deadline - Date.now();
-        if (finalRemaining <= 0) {
-            throw new Error('CLICK_TIMEOUT');
-        }
-        await runWithTimeout(
-            () => page.mouse.move(dest.x, dest.y),
-            Math.min(finalRemaining, 2500),
-            'CLICK_TIMEOUT'
-        );
-        state.cursorPos = dest;
         return;
     }
 
     // 兼容未提供 page.mouse.move 的轻量 mock
     if (typeof page?.cursor?.moveTo === 'function') {
         const remaining = deadline - Date.now();
-        if (isAborted() || remaining <= 0) {
+        if (isAborted() || isStale() || remaining <= 0) {
             throw new Error('CLICK_TIMEOUT');
         }
         await runWithTimeout(
@@ -770,7 +916,7 @@ async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40,
             remaining,
             'CLICK_TIMEOUT'
         );
-        state.cursorPos = dest;
+        state.cursorPos = { x: dest.x, y: dest.y };
     }
 }
 
@@ -795,7 +941,8 @@ export async function safeClick(page, target, options = {}) {
     const selector = typeof target === 'string' ? target : '元素';
     // humanizeCursorMode: false=禁用, true=ghost-cursor, "camou"=Camoufox内置
     // 只有 true 时才使用 ghost-cursor 贝塞尔轨迹，其他情况保留原有原生路径
-    const useGhostCursor = page?._humanizeCursorMode === true && Boolean(page?.cursor);
+    const useGhostCursor = page?._humanizeCursorMode === true
+        && (Boolean(page?.cursor) || typeof page?.mouse?.move === 'function');
     const cursorSpeed = options.cursorSpeed ?? 40;
 
     // 动态计算超时时间：使用 ghost-cursor 时，速度越慢超时越长
@@ -809,8 +956,8 @@ export async function safeClick(page, target, options = {}) {
     const isAborted = () => aborted || Date.now() >= deadline;
 
     try {
-        await runSerializedPageInteraction(page, deadline, async (state) => {
-            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+        await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
+            if (isAborted() || isStale()) throw new Error('CLICK_TIMEOUT');
             if (typeof page?.isClosed === 'function' && page.isClosed()) {
                 throw new Error('PAGE_CLOSED');
             }
@@ -876,9 +1023,10 @@ export async function safeClick(page, target, options = {}) {
                     cursorSpeed,
                     deadline,
                     isAborted,
+                    isStale,
                     viewport
                 });
-                if (isAborted()) throw new Error('CLICK_TIMEOUT');
+                if (isAborted() || isStale()) throw new Error('CLICK_TIMEOUT');
                 if (typeof page?.isClosed === 'function' && page.isClosed()) {
                     throw new Error('PAGE_CLOSED');
                 }
@@ -890,7 +1038,7 @@ export async function safeClick(page, target, options = {}) {
                     Math.min(clickRem, 2500),
                     'CLICK_TIMEOUT'
                 );
-                state.cursorPos = pt;
+                state.cursorPos = sanitizeCursorPos(pt, state.cursorPos);
                 return;
             }
 
@@ -931,7 +1079,8 @@ export async function safeClick(page, target, options = {}) {
  * @returns {Promise<void>}
  */
 export async function safeHover(page, target, options = {}) {
-    const useGhostCursor = page?._humanizeCursorMode === true && Boolean(page?.cursor);
+    const useGhostCursor = page?._humanizeCursorMode === true
+        && (Boolean(page?.cursor) || typeof page?.mouse?.move === 'function');
     const cursorSpeed = options.cursorSpeed ?? 45;
     const baseTimeout = options.timeout || 5000;
     const timeout = useGhostCursor ? baseTimeout + Math.ceil(50000 / cursorSpeed) : baseTimeout;
@@ -940,7 +1089,7 @@ export async function safeHover(page, target, options = {}) {
     const isAborted = () => aborted || Date.now() >= deadline;
 
     try {
-        await runSerializedPageInteraction(page, deadline, async (state) => {
+        await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
             const el = await resolveClickElement(page, target, deadline - Date.now());
             const viewport = await getRealViewport(page);
             const viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
@@ -954,6 +1103,7 @@ export async function safeHover(page, target, options = {}) {
                     cursorSpeed,
                     deadline,
                     isAborted,
+                    isStale,
                     viewport
                 });
                 return;
@@ -992,7 +1142,7 @@ export async function safeScroll(page, target, options = {}) {
     const isAborted = () => aborted || Date.now() >= deadline;
 
     try {
-        await runSerializedPageInteraction(page, deadline, async (state) => {
+        await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
             const el = await resolveClickElement(page, target, deadline - Date.now());
             const viewport = await getRealViewport(page);
             const box = typeof el.boundingBox === 'function'
@@ -1001,7 +1151,7 @@ export async function safeScroll(page, target, options = {}) {
             const visibleRect = getVisibleClickRect(box, viewport);
 
             // 使用可取消拟人鼠标移动后滚轮滚动（严禁调用 CDP 依赖的 page.cursor.move(el)）
-            if (page?._humanizeCursorMode === true && page?.cursor && visibleRect) {
+            if (page?._humanizeCursorMode === true && (page?.cursor || typeof page?.mouse?.move === 'function') && visibleRect) {
                 const pt = await resolveClickPoint(el, visibleRect, viewport, {
                     bias: options.bias || 'random',
                     verifyHit: false,
@@ -1011,6 +1161,7 @@ export async function safeScroll(page, target, options = {}) {
                     cursorSpeed: options.cursorSpeed ?? 40,
                     deadline,
                     isAborted,
+                    isStale,
                     viewport
                 });
                 await runWithTimeout(
@@ -1226,7 +1377,7 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
 
         logger.info('浏览器', `找到 ${fileInputs.length} 个文件输入框,尝试上传...`, meta);
 
-        // LMArena 通常只有一个用于聊天的上传控件，或者我们尝试第一个可用的
+        // 优先尝试首个有效文件上传控件
         // 如果有多个，通常最后一个是当前对话框的，或者我们可以尝试全部 (比较暴力但有效)
         let uploaded = false;
 

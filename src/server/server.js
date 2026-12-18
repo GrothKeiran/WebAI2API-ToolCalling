@@ -1,6 +1,6 @@
 /**
- * @fileoverview LMArena Image Automator 服务器入口
- * @description HTTP API 服务器，提供 OpenAI 兼容的图像生成接口
+ * @fileoverview WebAI2API 服务器入口
+ * @description HTTP API 服务器，提供 OpenAI 兼容的文本对话与工具调用接口
  *
  * 支持的端点：
  * - GET  /v1/models          - 获取可用模型列表

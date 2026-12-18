@@ -1,3 +1,11 @@
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS webui-builder
+
+WORKDIR /webui
+COPY webui/package.json webui/pnpm-lock.yaml webui/.npmrc webui/pnpm-workspace.yaml ./
+RUN npm install -g pnpm@10 && pnpm install --frozen-lockfile
+COPY webui/ ./
+RUN pnpm run build
+
 FROM node:22-bookworm
 
 WORKDIR /app
@@ -28,8 +36,9 @@ COPY scripts/ ./scripts/
 COPY patches/ ./patches/
 RUN npm install -g pnpm@10 && pnpm install --frozen-lockfile
 
-# 3. 复制源码并初始化
+# 3. 复制源码、覆盖最新构建的 WebUI 静态产物并初始化
 COPY . .
+COPY --from=webui-builder /webui/dist ./webui/dist
 RUN npm run init
 
 EXPOSE 3000 5900

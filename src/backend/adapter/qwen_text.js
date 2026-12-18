@@ -18,7 +18,8 @@ import {
     safeClick,
     safeHover,
     getRealViewport,
-    getVisibleClickRect
+    getVisibleClickRect,
+    resetPageInteractionState
 } from '../engine/utils.js';
 import {
     normalizePageError,
@@ -127,7 +128,9 @@ export const QWEN_MODEL_TRIGGER_SELECTORS = Object.freeze([
 const QWEN_MODEL_POPUP_SELECTORS = Object.freeze([
     '.wms-popup',
     '.wms-popup--secondary',
-    '.mms-popup'
+    '.mms-popup',
+    '.mms-drawer',
+    '.mms-sheet'
 ]);
 
 const QWEN_DROPDOWN_POPUP_SELECTORS = Object.freeze([
@@ -1148,8 +1151,10 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
         if (await isQwenModelTriggerMatched(trigger, normalizedTargetSet)) {
             const closeRes = await closeQwenModelMenus(page, { toggleTrigger: trigger, meta });
             if (!closeRes.closed) {
+                resetPageInteractionState(page);
                 return { ok: false, error: '[关闭模型下拉菜单] 当前模型已匹配但残留模型弹窗未能收起，已阻止继续操作' };
             }
+            resetPageInteractionState(page, { keepCursorPos: true });
             logger.debug('适配器', `Qwen 当前已选中目标模型: ${targetName}`, meta);
             return { ok: true };
         }
@@ -1178,7 +1183,7 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
 
                 // 已展开则不重复点击；未展开时先拟人悬停，仍未展开再点击
                 if (!secondaryVisible) {
-                    if (page?._humanizeCursorMode === true && page?.cursor) {
+                    if (page?._humanizeCursorMode === true && (page?.cursor || typeof page?.mouse?.move === 'function')) {
                         await safeHover(page, moreEntry, {
                             bias: 'center',
                             timeout: Math.min(clickTimeoutMs, 3500),
@@ -1235,26 +1240,40 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
             timeout: clickTimeoutMs,
             meta
         });
-        await sleep(160, 260);
+        // 等待 React/DOM 完成切模后的重渲染与浮层收起过渡，再重定位最新 trigger（绝不复用旧句柄）
+        await sleep(220, 340);
 
-        // 6. 重新读取当前可见 trigger 确认切换确实生效（绝不静默退回默认模型）
-        const selectedOk = await waitForQwenControlState(checkSelected, 600, 120);
+        // 6. 强制校验模型弹窗已彻底关闭，防止 1100x640 等视口下遮挡 `+` 按钮与输入框左半区
+        const freshTriggerForClose = (await findVisibleQwenControl(page, QWEN_MODEL_TRIGGER_SELECTORS)) || trigger;
+        const closeRes = await closeQwenModelMenus(page, { toggleTrigger: freshTriggerForClose, meta });
+        if (!closeRes.closed) {
+            resetPageInteractionState(page);
+            return { ok: false, error: '[关闭模型下拉菜单] 切换模型后下拉弹窗未能正常收起，已阻止继续操作' };
+        }
+
+        // 7. 切模与收起弹窗后重置页面 cursor 状态与 generation，确保后续思考模式/+菜单/输入框/发送保留完整拟人轨迹
+        resetPageInteractionState(page);
+
+        // 8. 重新解析当前可见 trigger 确认切换确实生效（绝不静默退回默认模型）
+        const selectedOk = await waitForQwenControlState(async () => {
+            const refreshed = await findVisibleQwenControl(page, QWEN_MODEL_TRIGGER_SELECTORS);
+            if (refreshed && await isQwenModelTriggerMatched(refreshed, normalizedTargetSet)) {
+                return true;
+            }
+            return await checkSelected();
+        }, 800, 120);
         if (!selectedOk) {
             const refreshedForDiag = (await findVisibleQwenControl(page, QWEN_MODEL_TRIGGER_SELECTORS)) || trigger;
             const actualAfter = normalizeModelLabel(await refreshedForDiag.innerText?.().catch(() => '')) || 'unknown';
-            await closeQwenModelMenus(page, { toggleTrigger: trigger, meta });
+            await closeQwenModelMenus(page, { toggleTrigger: refreshedForDiag, meta });
+            resetPageInteractionState(page);
             return { ok: false, error: `[确认模型切换结果] 切换 Qwen 模型后校验不匹配: 期望 ${targetName}，实际为 ${actualAfter}` };
-        }
-
-        // 7. 强制校验模型弹窗已彻底关闭，防止 1100x640 等视口下遮挡 `+` 按钮与输入框左半区
-        const closeRes = await closeQwenModelMenus(page, { toggleTrigger: trigger, meta });
-        if (!closeRes.closed) {
-            return { ok: false, error: '[关闭模型下拉菜单] 切换模型后下拉弹窗未能正常收起，已阻止继续操作' };
         }
 
         return { ok: true };
     } catch (e) {
         await closeQwenModelMenus(page, { toggleTrigger: trigger, meta }).catch(() => { });
+        resetPageInteractionState(page);
         return { ok: false, error: `切换 Qwen 模型失败: ${e.message}` };
     }
 }

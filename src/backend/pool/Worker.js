@@ -6,6 +6,7 @@
 import fs from 'fs';
 import { logger } from '../../utils/logger.js';
 import { initBrowserBase, createCursor } from '../engine/launcher.js';
+import { resetPageInteractionState } from '../engine/utils.js';
 import { registry } from '../registry.js';
 import { tryGotoWithCheck } from '../utils/page.js';
 
@@ -115,6 +116,38 @@ export class Worker {
     }
 
     /**
+     * 统一初始化页面运行时状态（认证锁、并发互斥锁、拟人鼠标配置/cursor、交互状态复位与适配器被动监听器）
+     * 确保新建、共享、重建及崩溃恢复等全部生命周期路径完全一致，且绝不重复注册监听器。
+     * @private
+     * @param {import('playwright-core').Page} page
+     */
+    _setupPageRuntime(page) {
+        if (!page) return;
+        page.authState = { isHandlingAuth: false };
+        if (this._browserMutex !== undefined) {
+            page._browserMutex = this._browserMutex;
+        }
+        const humanizeCursorMode = this.globalConfig?.browser?.humanizeCursor;
+        page._humanizeCursorMode = humanizeCursorMode;
+        if (humanizeCursorMode === true) {
+            page.cursor = createCursor(page);
+        }
+        resetPageInteractionState(page);
+
+        const typesToAttach = this.type === 'merge' ? this.mergeTypes : [this.type];
+        for (const adapterType of typesToAttach) {
+            const attachListener = registry.getPageListener(adapterType);
+            if (typeof attachListener === 'function') {
+                try {
+                    attachListener(page);
+                } catch (e) {
+                    logger.debug('工作池', `[${this.name}] 绑定 ${adapterType} 页面监听器失败: ${e.message}`);
+                }
+            }
+        }
+    }
+
+    /**
      * 使用共享浏览器初始化
      * @private
      */
@@ -122,26 +155,19 @@ export class Worker {
         logger.info('工作池', `[${this.name}] 复用已有浏览器，创建新标签页...`);
         this.browser = sharedBrowser;
         this.page = await sharedBrowser.newPage();
-        this.page.authState = { isHandlingAuth: false };
-        this.page._browserMutex = this._browserMutex;
-        const humanizeCursorMode = this.globalConfig?.browser?.humanizeCursor;
-        this.page._humanizeCursorMode = humanizeCursorMode;
-        // true 表示使用项目维护的 ghost-cursor
-        if (humanizeCursorMode === true) {
-            this.page.cursor = createCursor(this.page);
-        }
+        this._setupPageRuntime(this.page);
 
         // 保存参数用于重新初始化
         this._targetUrl = targetUrl;
         this._navigationHandler = navigationHandler;
-
-        await this._navigateToTarget(targetUrl);
 
         if (navigationHandler) {
             this.page.on('framenavigated', async () => {
                 try { await navigationHandler(this.page); } catch (e) { /* ignore */ }
             });
         }
+
+        await this._navigateToTarget(targetUrl);
 
         // 监听标签页关闭事件，自动重新创建（仅针对共享者）
         this._registerPageCloseHandler();
@@ -177,19 +203,15 @@ export class Worker {
      */
     async _recreatePage() {
         this.page = await this.browser.newPage();
-        this.page.authState = { isHandlingAuth: false };
-        const humanizeCursorMode = this.globalConfig?.browser?.humanizeCursor;
-        this.page._humanizeCursorMode = humanizeCursorMode;
-        if (humanizeCursorMode === true) {
-            this.page.cursor = createCursor(this.page);
-        }
-        await this._navigateToTarget(this._targetUrl || 'about:blank');
+        this._setupPageRuntime(this.page);
 
         if (this._navigationHandler) {
             this.page.on('framenavigated', async () => {
                 try { await this._navigationHandler(this.page); } catch (e) { /* ignore */ }
             });
         }
+
+        await this._navigateToTarget(this._targetUrl || 'about:blank');
 
         // 重新注册标签页关闭处理器
         this._registerPageCloseHandler();
@@ -211,12 +233,7 @@ export class Worker {
 
         this.browser = base.context;
         this.page = base.page;
-        this.page.authState = { isHandlingAuth: false };
-        const humanizeCursorMode = this.globalConfig?.browser?.humanizeCursor;
-        this.page._humanizeCursorMode = humanizeCursorMode;
-        if (humanizeCursorMode === true) {
-            this.page.cursor = createCursor(this.page);
-        }
+        this._setupPageRuntime(this.page);
 
         if (navigationHandler) {
             this.page.on('framenavigated', async () => {
@@ -264,11 +281,11 @@ export class Worker {
                             logger.info('工作池', `[${sharedWorker.name}] 正在恢复共享浏览器连接...`);
                             sharedWorker.browser = this.browser;
                             sharedWorker.page = await this.browser.newPage();
-                            sharedWorker.page.authState = { isHandlingAuth: false };
-                            const sharedCursorMode = this.globalConfig?.browser?.humanizeCursor;
-                            sharedWorker.page._humanizeCursorMode = sharedCursorMode;
-                            if (sharedCursorMode === true) {
-                                sharedWorker.page.cursor = createCursor(sharedWorker.page);
+                            sharedWorker._setupPageRuntime(sharedWorker.page);
+                            if (sharedWorker._navigationHandler) {
+                                sharedWorker.page.on('framenavigated', async () => {
+                                    try { await sharedWorker._navigationHandler(sharedWorker.page); } catch (e) { /* ignore */ }
+                                });
                             }
                             await sharedWorker._navigateToTarget(sharedWorker._targetUrl || 'about:blank');
                             sharedWorker._registerPageCloseHandler();  // 重新注册标签页关闭处理器
@@ -372,6 +389,7 @@ export class Worker {
                     workerConfig: this.workerConfig,
                     previousSource: prevSource,
                     previousModels: prevModels,
+                    allowReload: options.allowReload === true,
                     fetchImpl: options.fetchImpl,
                     timeoutMs: options.timeoutMs
                 },

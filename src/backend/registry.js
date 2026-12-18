@@ -486,6 +486,17 @@ class AdapterRegistry {
     }
 
     /**
+     * 获取适配器的页面初始化监听钩子（在首次导航与页面重建前绑定一次，供被动捕获等使用）
+     * @param {string} id - 适配器 ID
+     * @returns {Function|null}
+     */
+    getPageListener(id) {
+        const adapter = this.getAdapter(id);
+        if (!adapter) return null;
+        return typeof adapter.attachPageListeners === 'function' ? adapter.attachPageListeners : null;
+    }
+
+    /**
      * 获取适配器的输入框就绪校验函数
      * @param {string} id - 适配器 ID
      * @returns {Function|null}
