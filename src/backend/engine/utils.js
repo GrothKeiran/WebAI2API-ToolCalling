@@ -21,8 +21,100 @@
  */
 
 import path from 'path';
+import { path as generateGhostPath } from 'ghost-cursor-playwright-port';
 import { logger } from '../../utils/logger.js';
 import { TIMEOUTS } from '../../utils/constants.js';
+
+/**
+ * 页面级鼠标交互状态（WeakMap 防止跨页面串扰与内存泄漏）
+ * - queue: 串行化同一页面上的鼠标移动/点击，杜绝并发轨迹碰撞
+ * - cursorPos: 记录最近一次真实移动的鼠标坐标，使连续点击轨迹自然衔接
+ */
+const pageInteractionState = new WeakMap();
+
+/**
+ * 获取页面交互状态
+ * @param {object} page
+ * @returns {{ queue: Promise<void>, cursorPos: { x: number, y: number } }}
+ */
+function getPageInteractionState(page) {
+    let state = pageInteractionState.get(page);
+    if (!state) {
+        const initLoc = typeof page?.cursor?.getLocation === 'function'
+            ? page.cursor.getLocation()
+            : null;
+        state = {
+            queue: Promise.resolve(),
+            cursorPos: initLoc && Number.isFinite(initLoc.x) && Number.isFinite(initLoc.y)
+                ? { x: initLoc.x, y: initLoc.y }
+                : { x: 0, y: 0 }
+        };
+        pageInteractionState.set(page, state);
+    }
+    return state;
+}
+
+/**
+ * 带超时保护的 Promise 执行器（防止超时后底层 Promise 迟到 reject 触发未捕获异常）
+ * @template T
+ * @param {Promise<T>|(() => Promise<T>)} promiseOrFactory
+ * @param {number} ms
+ * @param {string} [errorMessage='CLICK_TIMEOUT']
+ * @returns {Promise<T>}
+ */
+async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOUT') {
+    const budget = Math.max(1, Math.floor(ms));
+    const promise = typeof promiseOrFactory === 'function' ? promiseOrFactory() : promiseOrFactory;
+    if (promise && typeof promise.catch === 'function') {
+        promise.catch(() => { });
+    }
+    let timerId;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timerId = setTimeout(() => reject(new Error(errorMessage)), budget);
+            })
+        ]);
+    } finally {
+        clearTimeout(timerId);
+    }
+}
+
+/**
+ * 串行化同一页面上的交互动作，确保前一次鼠标移动彻底停止后才开始下一次动作
+ * @template T
+ * @param {object} page
+ * @param {number} deadline
+ * @param {(state: { queue: Promise<void>, cursorPos: { x: number, y: number } }) => Promise<T>} taskFn
+ * @returns {Promise<T>}
+ */
+async function runSerializedPageInteraction(page, deadline, taskFn) {
+    if (!page || typeof page !== 'object') {
+        return await taskFn({ queue: Promise.resolve(), cursorPos: { x: 0, y: 0 } });
+    }
+    const state = getPageInteractionState(page);
+    const prev = state.queue;
+    let release;
+    const current = new Promise((resolve) => {
+        release = resolve;
+    });
+    state.queue = prev.catch(() => { }).then(() => current);
+
+    try {
+        const waitRemaining = deadline - Date.now();
+        if (waitRemaining <= 0) {
+            throw new Error('CLICK_TIMEOUT');
+        }
+        await runWithTimeout(() => prev.catch(() => { }), waitRemaining, 'CLICK_TIMEOUT');
+        if (Date.now() >= deadline) {
+            throw new Error('CLICK_TIMEOUT');
+        }
+        return await taskFn(state);
+    } finally {
+        release();
+    }
+}
 
 /**
  * 生成指定范围内的随机数
@@ -69,22 +161,45 @@ export function getMimeType(filePath) {
  */
 export async function getRealViewport(page) {
     try {
-        return await page.evaluate(() => {
-            // 仅读取标准属性，不进行任何写入操作
-            const w = window.innerWidth;
-            const h = window.innerHeight;
-            return {
-                width: w,
-                height: h,
-                // 预留 20px 缓冲，防止鼠标移到滚动条上或贴边触发浏览器原生手势
-                safeWidth: w - 20,
-                safeHeight: h
-            };
-        });
+        if (page && typeof page.evaluate === 'function') {
+            const res = await page.evaluate(() => {
+                if (typeof window === 'undefined') return null;
+                // 仅读取标准属性，不进行任何写入操作
+                const w = window.innerWidth;
+                const h = window.innerHeight;
+                if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+                    return null;
+                }
+                return {
+                    width: w,
+                    height: h,
+                    // 预留 20px 缓冲，防止鼠标移到滚动条上或贴边触发浏览器原生手势
+                    safeWidth: Math.max(1, w - 20),
+                    safeHeight: h
+                };
+            });
+            if (res) return res;
+        }
     } catch (e) {
-        // Fallback: 如果上下文丢失，返回安全保守值
-        return { width: 1280, height: 720, safeWidth: 1260, safeHeight: 720 };
+        // Fallback below
     }
+    try {
+        if (typeof page?.viewportSize === 'function') {
+            const vp = page.viewportSize();
+            if (vp && Number.isFinite(vp.width) && Number.isFinite(vp.height) && vp.width > 0 && vp.height > 0) {
+                return {
+                    width: vp.width,
+                    height: vp.height,
+                    safeWidth: Math.max(1, vp.width - 20),
+                    safeHeight: vp.height
+                };
+            }
+        }
+    } catch (e) {
+        // Fallback below
+    }
+    // Fallback: 如果上下文丢失，返回安全保守值
+    return { width: 1280, height: 720, safeWidth: 1260, safeHeight: 720 };
 }
 
 /**
@@ -201,182 +316,657 @@ export function getHumanClickPoint(box, type = 'random') {
  * @param {number} stableFrames - 需要连续稳定的帧数，建议提高到 10 (约160ms)
  * @param {number} timeout - 总超时时间 (ms)
  */
-async function waitForElementStable(element, stableFrames = 20, timeout = 2000) {
-    if (!element) return;
+async function waitForElementStable(element, stableFrames = 12, timeout = 1500) {
+    if (!element || typeof element.evaluate !== 'function') return;
 
     try {
-        await element.evaluate((targetEl, { stableFrames, timeout }) => {
-            return new Promise((resolve) => {
-                let lastRect = targetEl.getBoundingClientRect();
-                let consecutiveStable = 0;
-                const startTime = performance.now();
+        await runWithTimeout(
+            () => element.evaluate((targetEl, { stableFrames, timeout }) => {
+                if (typeof requestAnimationFrame !== 'function' || typeof performance === 'undefined') {
+                    return;
+                }
+                return new Promise((resolve) => {
+                    let lastRect = targetEl.getBoundingClientRect();
+                    let consecutiveStable = 0;
+                    const startTime = performance.now();
 
-                function check() {
-                    // 1. 超时检查：如果超过总时间，不再等待直接返回，防止死循环
-                    if (performance.now() - startTime > timeout) {
-                        resolve();
-                        return;
-                    }
-
-                    const rect = targetEl.getBoundingClientRect();
-
-                    // 检查位置和大小是否变化 (容差 1px)
-                    const isSame =
-                        Math.abs(rect.x - lastRect.x) < 1 &&
-                        Math.abs(rect.y - lastRect.y) < 1 &&
-                        Math.abs(rect.width - lastRect.width) < 1 &&
-                        Math.abs(rect.height - lastRect.height) < 1;
-
-                    if (isSame) {
-                        consecutiveStable++;
-                        // 2. 只有连续 N 帧都不动才确定
-                        if (consecutiveStable >= stableFrames) {
+                    function check() {
+                        // 1. 超时检查：如果超过总时间，不再等待直接返回，防止死循环
+                        if (performance.now() - startTime > timeout) {
                             resolve();
                             return;
                         }
-                    } else {
-                        // 只要动了一次，计数器归零，重新开始计数
-                        consecutiveStable = 0;
-                        lastRect = rect;
+
+                        const rect = targetEl.getBoundingClientRect();
+
+                        // 检查位置和大小是否变化 (容差 1px)
+                        const isSame =
+                            Math.abs(rect.x - lastRect.x) < 1 &&
+                            Math.abs(rect.y - lastRect.y) < 1 &&
+                            Math.abs(rect.width - lastRect.width) < 1 &&
+                            Math.abs(rect.height - lastRect.height) < 1;
+
+                        if (isSame) {
+                            consecutiveStable++;
+                            // 2. 只有连续 N 帧都不动才确定
+                            if (consecutiveStable >= stableFrames) {
+                                resolve();
+                                return;
+                            }
+                        } else {
+                            // 只要动了一次，计数器归零，重新开始计数
+                            consecutiveStable = 0;
+                            lastRect = rect;
+                        }
+
+                        requestAnimationFrame(check);
                     }
 
-                    requestAnimationFrame(check);
-                }
-
-                // 3. 稍微延迟启动检测，给响应式框架留启动时间
-                setTimeout(() => {
-                    requestAnimationFrame(check);
-                }, 50);
-            });
-        }, { stableFrames, timeout });
+                    // 3. 稍微延迟启动检测，给响应式框架留启动时间
+                    setTimeout(() => {
+                        requestAnimationFrame(check);
+                    }, 40);
+                });
+            }, { stableFrames, timeout }),
+            timeout + 250,
+            'STABLE_TIMEOUT'
+        );
     } catch (e) {
         // 忽略错误，继续执行
     }
 }
 
 /**
- * 安全点击元素 (包含滚动、拟人化移动和点击)
+ * 计算元素盒模型与真实视口的有效交集矩形（无交集时返回 null，绝不将视口外元素强行钳位到边缘）
+ * @param {{ x: number, y: number, width: number, height: number }|null} box
+ * @param {{ width: number, height: number, safeWidth?: number, safeHeight?: number }} viewport
+ * @returns {{ x: number, y: number, width: number, height: number }|null}
+ */
+export function getVisibleClickRect(box, viewport) {
+    if (!box || !(box.width > 0 && box.height > 0)) return null;
+    const vw = Number.isFinite(viewport?.width) && viewport.width > 0 ? viewport.width : 1280;
+    const vh = Number.isFinite(viewport?.height) && viewport.height > 0 ? viewport.height : 720;
+    const left = Math.max(0, box.x);
+    const top = Math.max(0, box.y);
+    const right = Math.min(vw, box.x + box.width);
+    const bottom = Math.min(vh, box.y + box.height);
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 2 || height < 2) return null;
+    return { x: left, y: top, width, height };
+}
+
+/**
+ * 计算元素在考虑真实视口及祖先 overflow 滚动容器裁切后的实际可见矩形
+ * @param {import('playwright-core').ElementHandle} el
+ * @param {{ x: number, y: number, width: number, height: number }|null} box
+ * @param {{ width: number, height: number }} viewport
+ * @param {number} [timeoutMs=1000]
+ * @returns {Promise<{ x: number, y: number, width: number, height: number }|null>}
+ */
+async function getClippedVisibleClickRect(el, box, viewport, timeoutMs = 1000) {
+    const baseVisible = getVisibleClickRect(box, viewport);
+    if (!baseVisible) return null;
+    if (!el || typeof el.evaluate !== 'function') return baseVisible;
+
+    try {
+        const clipped = await runWithTimeout(
+            () => el.evaluate((node) => {
+                if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') {
+                    return null;
+                }
+                const r = node.getBoundingClientRect();
+                if (!(r.width > 0 && r.height > 0)) return { empty: true };
+                let left = Math.max(0, r.left);
+                let top = Math.max(0, r.top);
+                let right = Math.min(window.innerWidth, r.right);
+                let bottom = Math.min(window.innerHeight, r.bottom);
+
+                let cur = node.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                    const cs = getComputedStyle(cur);
+                    const clipX = /(hidden|scroll|auto|clip)/.test(cs.overflowX || cs.overflow || '');
+                    const clipY = /(hidden|scroll|auto|clip)/.test(cs.overflowY || cs.overflow || '');
+                    if (clipX || clipY) {
+                        const cr = cur.getBoundingClientRect();
+                        if (clipX) {
+                            left = Math.max(left, cr.left);
+                            right = Math.min(right, cr.right);
+                        }
+                        if (clipY) {
+                            top = Math.max(top, cr.top);
+                            bottom = Math.min(bottom, cr.bottom);
+                        }
+                    }
+                    cur = cur.parentElement;
+                }
+
+                const width = right - left;
+                const height = bottom - top;
+                if (width < 2 || height < 2) return { empty: true };
+                return { x: left, y: top, width, height };
+            }),
+            Math.max(100, Math.min(timeoutMs, 1000)),
+            'CLIP_RECT_TIMEOUT'
+        );
+        if (!clipped) return baseVisible;
+        if (clipped.empty) return null;
+        return getVisibleClickRect(clipped, viewport);
+    } catch {
+        return baseVisible;
+    }
+}
+
+/**
+ * 判断元素是否已足够完整地位于视口与滚动容器可见区域内（无需触发 scrollIntoViewIfNeeded）
+ * @param {{ x: number, y: number, width: number, height: number }|null} box
+ * @param {{ x: number, y: number, width: number, height: number }|null} visibleRect
+ * @param {{ width: number, height: number }} viewport
+ * @returns {boolean}
+ */
+function isTargetSufficientlyInView(box, visibleRect, viewport) {
+    if (!box || !visibleRect) return false;
+    const minW = Math.min(box.width, 8);
+    const minH = Math.min(box.height, 8);
+    if (visibleRect.width < minW || visibleRect.height < minH) return false;
+    const widthRatioOk = visibleRect.width >= box.width * 0.6 || visibleRect.width >= 24;
+    const heightRatioOk = visibleRect.height >= box.height * 0.6 || visibleRect.height >= 24;
+    const withinVertical = box.y >= 0 && (box.y + box.height) <= viewport.height;
+    return widthRatioOk && heightRatioOk && withinVertical;
+}
+
+/**
+ * 有界解析点击目标为 ElementHandle
+ * @param {import('playwright-core').Page} page
+ * @param {string|import('playwright-core').ElementHandle|import('playwright-core').Locator} target
+ * @param {number} remainingMs
+ * @returns {Promise<import('playwright-core').ElementHandle>}
+ */
+async function resolveClickElement(page, target, remainingMs) {
+    const budget = Math.max(1, Math.min(remainingMs, 2500));
+    if (typeof target === 'string') {
+        const el = await runWithTimeout(() => page.$(target), budget, 'CLICK_TIMEOUT');
+        if (!el) throw new Error(`未找到: ${target}`);
+        return el;
+    }
+    if (target && typeof target.elementHandle === 'function') {
+        const el = await runWithTimeout(
+            () => target.elementHandle({ timeout: budget }),
+            budget,
+            'CLICK_TIMEOUT'
+        );
+        if (!el) throw new Error('Locator 未匹配到元素');
+        return el;
+    }
+    if (!target || (typeof target.asElement === 'function' && !target.asElement())) {
+        throw new Error('Element handle invalid');
+    }
+    return target;
+}
+
+/**
+ * 校验页面在指定坐标处的最上层元素是否为目标本身或其子元素
+ * @param {import('playwright-core').ElementHandle} el
+ * @param {number} x
+ * @param {number} y
+ * @param {number} [timeoutMs=800]
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, reason?: string, hitTag?: string|null, hitClass?: string }>}
+ */
+async function checkClickPointHit(el, x, y, timeoutMs = 800) {
+    if (!el || typeof el.evaluate !== 'function') {
+        return { ok: true, skipped: true };
+    }
+    try {
+        const res = await runWithTimeout(
+            () => el.evaluate((targetEl, pt) => {
+                if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
+                    return { ok: true, skipped: true };
+                }
+                const hit = document.elementFromPoint(pt.x, pt.y);
+                if (!hit) {
+                    return { ok: false, reason: 'no_hit_element', hitTag: null, hitClass: '' };
+                }
+                const matched = hit === targetEl || targetEl.contains(hit);
+                return {
+                    ok: matched,
+                    reason: matched ? 'ok' : 'occluded',
+                    hitTag: hit.tagName || null,
+                    hitClass: typeof hit.className === 'string' ? hit.className.slice(0, 80) : ''
+                };
+            }, { x, y }),
+            Math.max(100, Math.min(timeoutMs, 800)),
+            'HIT_TEST_TIMEOUT'
+        );
+        return res || { ok: true, skipped: true };
+    } catch {
+        return { ok: true, skipped: true };
+    }
+}
+
+/**
+ * 有界确保目标进入可视区域，并返回最新元素句柄与有效可见交集矩形
+ * - 若元素已在视口及滚动容器可见范围内，则绝不调用 scrollIntoViewIfNeeded()；
+ * - 若元素位于视口或滚动容器之外，则优先有界 scrollIntoViewIfNeeded({ timeout })，失败/仍不可见再回退 JS scrollIntoView。
+ * @param {import('playwright-core').Page} page
+ * @param {string|import('playwright-core').ElementHandle|import('playwright-core').Locator} target
+ * @param {import('playwright-core').ElementHandle} initialEl
+ * @param {{ width: number, height: number, safeWidth: number, safeHeight: number }} viewport
+ * @param {number} deadline
+ * @returns {Promise<{ el: import('playwright-core').ElementHandle, box: object|null, visibleRect: object|null, scrolled: boolean }>}
+ */
+async function ensureClickTargetInView(page, target, initialEl, viewport, deadline) {
+    let el = initialEl;
+    const measure = async (handle) => {
+        const rem = deadline - Date.now();
+        if (rem <= 0) throw new Error('CLICK_TIMEOUT');
+        if (typeof handle?.boundingBox !== 'function') {
+            return { box: null, visibleRect: null, noBoxApi: true };
+        }
+        const box = await runWithTimeout(() => handle.boundingBox(), Math.min(rem, 1500), 'CLICK_TIMEOUT');
+        const visibleRect = box ? await getClippedVisibleClickRect(handle, box, viewport, Math.min(rem, 1000)) : null;
+        return { box, visibleRect, noBoxApi: false };
+    };
+
+    let measured = await measure(el);
+    if (measured.noBoxApi) {
+        return { el, box: null, visibleRect: null, scrolled: false, noBoxApi: true };
+    }
+
+    if (measured.box && isTargetSufficientlyInView(measured.box, measured.visibleRect, viewport)) {
+        return { el, box: measured.box, visibleRect: measured.visibleRect, scrolled: false };
+    }
+
+    // 尝试有界滚动到可视区域（严禁让单次 scrollIntoViewIfNeeded 吃光全部剩余预算，必须为 JS 兜底与点击留出余量）
+    let scrolled = false;
+    const scrollRem = deadline - Date.now();
+    if (scrollRem <= 0) throw new Error('CLICK_TIMEOUT');
+    const scrollBudget = Math.max(1, Math.min(scrollRem, 1200, Math.max(120, Math.floor(scrollRem * 0.4))));
+
+    if (typeof el.scrollIntoViewIfNeeded === 'function') {
+        try {
+            await runWithTimeout(
+                () => el.scrollIntoViewIfNeeded({ timeout: scrollBudget }),
+                scrollBudget,
+                'SCROLL_TIMEOUT'
+            );
+            scrolled = true;
+        } catch {
+            // Playwright 滚动超时或因非标准容器失败时，改用 DOM 原生 scrollIntoView 兜底
+        }
+    }
+
+    if (deadline - Date.now() <= 0) throw new Error('CLICK_TIMEOUT');
+    measured = await measure(el);
+    if (!measured.visibleRect && typeof el.evaluate === 'function') {
+        const jsRem = deadline - Date.now();
+        if (jsRem > 50) {
+            try {
+                await runWithTimeout(
+                    () => el.evaluate((node) => {
+                        if (node && typeof node.scrollIntoView === 'function') {
+                            node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                        }
+                    }),
+                    Math.min(jsRem, 1200),
+                    'SCROLL_TIMEOUT'
+                );
+                scrolled = true;
+            } catch {
+                // ignore
+            }
+        }
+        // Locator 在滚动后可能触发重渲染，尝试重新获取最新句柄
+        if (target && typeof target.elementHandle === 'function') {
+            const reRem = deadline - Date.now();
+            if (reRem > 50) {
+                try {
+                    el = await resolveClickElement(page, target, Math.min(reRem, 1200));
+                } catch {
+                    // keep previous el if re-resolve fails
+                }
+            }
+        }
+        if (deadline - Date.now() <= 0) throw new Error('CLICK_TIMEOUT');
+        measured = await measure(el);
+    }
+
+    return { el, box: measured.box, visibleRect: measured.visibleRect, scrolled };
+}
+
+/**
+ * 在有效可见交集矩形内解析最终点击点（可选通过 elementFromPoint 校验未被遮挡）
+ * @param {import('playwright-core').ElementHandle} el
+ * @param {{ x: number, y: number, width: number, height: number }} visibleRect
+ * @param {{ width: number, height: number }} viewport
+ * @param {{ bias?: string, verifyHit?: boolean, deadline?: number }} options
+ * @returns {Promise<{ x: number, y: number }>}
+ */
+async function resolveClickPoint(el, visibleRect, viewport, options = {}) {
+    const bias = options.bias || 'random';
+    const verifyHit = options.verifyHit === true;
+    const clampToViewport = (pt) => ({
+        x: clamp(pt.x, 1, Math.max(1, viewport.width - 1)),
+        y: clamp(pt.y, 1, Math.max(1, viewport.height - 1))
+    });
+
+    const primary = clampToViewport(getHumanClickPoint(visibleRect, bias));
+    if (!verifyHit) {
+        return primary;
+    }
+
+    const candidates = [
+        primary,
+        clampToViewport({ x: visibleRect.x + visibleRect.width * 0.5, y: visibleRect.y + visibleRect.height * 0.5 }),
+        clampToViewport({ x: visibleRect.x + visibleRect.width * 0.75, y: visibleRect.y + visibleRect.height * 0.5 }),
+        clampToViewport({ x: visibleRect.x + visibleRect.width * 0.25, y: visibleRect.y + visibleRect.height * 0.5 }),
+        clampToViewport({ x: visibleRect.x + visibleRect.width * 0.5, y: visibleRect.y + visibleRect.height * 0.25 }),
+        clampToViewport({ x: visibleRect.x + visibleRect.width * 0.5, y: visibleRect.y + visibleRect.height * 0.75 })
+    ];
+
+    let lastHit = null;
+    for (const pt of candidates) {
+        const rem = options.deadline ? options.deadline - Date.now() : 800;
+        if (rem <= 0) throw new Error('CLICK_TIMEOUT');
+        const hit = await checkClickPointHit(el, pt.x, pt.y, Math.min(rem, 600));
+        if (hit.ok) {
+            return pt;
+        }
+        lastHit = hit;
+    }
+
+    const occluder = lastHit?.hitTag
+        ? `${lastHit.hitTag}${lastHit.hitClass ? `.${lastHit.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
+        : (lastHit?.reason || 'unknown');
+    throw new Error(`TARGET_OCCLUDED: 目标被遮挡 (${occluder})`);
+}
+
+/**
+ * 可取消的拟人化鼠标贝塞尔移动执行器（使用 ghost-cursor 导出的 path() 生成轨迹）
+ * - 每一步均检查 deadline / aborted / page.isClosed()，超时立即停止，绝不残留后台移动循环；
+ * - 绝不调用 Chromium 专属 CDP 接口，完美兼容 Firefox/Camoufox 与 Chromium。
+ * @param {import('playwright-core').Page} page
+ * @param {{ cursorPos: { x: number, y: number } }} state
+ * @param {{ x: number, y: number }} destination
+ * @param {{ cursorSpeed?: number, deadline: number, isAborted: () => boolean, viewport?: { width: number, height: number } }} options
+ */
+async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40, deadline, isAborted, viewport }) {
+    const start = state.cursorPos || { x: 0, y: 0 };
+    const vw = Number.isFinite(viewport?.width) && viewport.width > 0 ? viewport.width : 1280;
+    const vh = Number.isFinite(viewport?.height) && viewport.height > 0 ? viewport.height : 720;
+    const dest = {
+        x: clamp(destination.x, 1, Math.max(1, vw - 1)),
+        y: clamp(destination.y, 1, Math.max(1, vh - 1))
+    };
+
+    if (typeof page?.mouse?.move === 'function') {
+        let points = [];
+        try {
+            points = generateGhostPath(start, dest, { moveSpeed: cursorSpeed }) || [];
+        } catch {
+            points = [];
+        }
+        if (!Array.isArray(points) || points.length < 2) {
+            points = [];
+            const steps = 8;
+            for (let i = 1; i <= steps; i++) {
+                const t = i / steps;
+                points.push({
+                    x: start.x + (dest.x - start.x) * t,
+                    y: start.y + (dest.y - start.y) * t
+                });
+            }
+        }
+
+        for (const rawPt of points) {
+            if (isAborted() || Date.now() >= deadline) {
+                throw new Error('CLICK_TIMEOUT');
+            }
+            if (typeof page.isClosed === 'function' && page.isClosed()) {
+                throw new Error('PAGE_CLOSED');
+            }
+            const pt = {
+                x: clamp(rawPt.x, 0, Math.max(1, vw - 1)),
+                y: clamp(rawPt.y, 0, Math.max(1, vh - 1))
+            };
+            const stepRemaining = deadline - Date.now();
+            if (stepRemaining <= 0) {
+                throw new Error('CLICK_TIMEOUT');
+            }
+            await runWithTimeout(
+                () => page.mouse.move(pt.x, pt.y),
+                Math.min(stepRemaining, 2500),
+                'CLICK_TIMEOUT'
+            );
+            state.cursorPos = pt;
+        }
+
+        if (isAborted() || Date.now() >= deadline) {
+            throw new Error('CLICK_TIMEOUT');
+        }
+        if (typeof page.isClosed === 'function' && page.isClosed()) {
+            throw new Error('PAGE_CLOSED');
+        }
+        const finalRemaining = deadline - Date.now();
+        if (finalRemaining <= 0) {
+            throw new Error('CLICK_TIMEOUT');
+        }
+        await runWithTimeout(
+            () => page.mouse.move(dest.x, dest.y),
+            Math.min(finalRemaining, 2500),
+            'CLICK_TIMEOUT'
+        );
+        state.cursorPos = dest;
+        return;
+    }
+
+    // 兼容未提供 page.mouse.move 的轻量 mock
+    if (typeof page?.cursor?.moveTo === 'function') {
+        const remaining = deadline - Date.now();
+        if (isAborted() || remaining <= 0) {
+            throw new Error('CLICK_TIMEOUT');
+        }
+        await runWithTimeout(
+            () => page.cursor.moveTo(dest, { moveSpeed: cursorSpeed }),
+            remaining,
+            'CLICK_TIMEOUT'
+        );
+        state.cursorPos = dest;
+    }
+}
+
+/**
+ * 安全点击元素 (包含有界滚动、真实视口交集校验、可取消拟人化贝塞尔移动和点击)
  * 支持 CSS selector、ElementHandle 和 Locator 三种输入
  * @param {import('playwright-core').Page} page - Playwright 页面对象
  * @param {string|import('playwright-core').ElementHandle|import('playwright-core').Locator} target - CSS 选择器、元素句柄或 Locator
  * @param {object} [options] - 点击选项
  * @param {string} [options.bias='random'] - 偏移偏好: 'input' 或 'random'
  * @param {number} [options.clickCount=1] - 点击次数: 1=单击, 2=双击
- * @param {number} [options.timeout=15000] - 超时时间 (毫秒)
- * @param {boolean} [options.waitStable=false] - 是否等待元素布局稳定后再点击
+ * @param {number} [options.timeout=25000] - 超时时间 (毫秒)
+ * @param {boolean} [options.waitStable=true] - 是否等待元素布局稳定后再点击
+ * @param {number} [options.cursorSpeed=40] - ghost-cursor 移动速度
+ * @param {boolean} [options.verifyHit=false] - 是否在点击前执行 elementFromPoint 遮挡校验
  * @returns {Promise<void>}
  */
 export async function safeClick(page, target, options = {}) {
     const clickCount = options.clickCount || 1;
     const waitStable = options.waitStable !== false; // 默认 true
+    const verifyHit = options.verifyHit === true;
     const selector = typeof target === 'string' ? target : '元素';
     // humanizeCursorMode: false=禁用, true=ghost-cursor, "camou"=Camoufox内置
-    // 只有 true 时才使用 ghost-cursor，其他情况都使用原生点击
-    const useGhostCursor = page?._humanizeCursorMode === true && page?.cursor;
+    // 只有 true 时才使用 ghost-cursor 贝塞尔轨迹，其他情况保留原有原生路径
+    const useGhostCursor = page?._humanizeCursorMode === true && Boolean(page?.cursor);
     const cursorSpeed = options.cursorSpeed ?? 40;
 
     // 动态计算超时时间：使用 ghost-cursor 时，速度越慢超时越长
-    // 公式：基础超时 + 额外时间(50000ms / 速度)
-    // 速度40时额外1.25s，速度10时额外5s，速度5时额外10s
     const baseTimeout = options.timeout || TIMEOUTS.ELEMENT_CLICK;
     const timeout = useGhostCursor
         ? baseTimeout + Math.ceil(50000 / cursorSpeed)
         : baseTimeout;
-
-    // 元素定位函数（可重复调用以获取新鲜的 ElementHandle）
-    const resolveElement = async () => {
-        if (typeof target === 'string') {
-            // CSS selector
-            const el = await page.$(target);
-            if (!el) throw new Error(`未找到: ${target}`);
-            return el;
-        } else if (typeof target.elementHandle === 'function') {
-            // Locator (来自 page.getByRole, page.getByText 等)
-            const el = await target.elementHandle();
-            if (!el) throw new Error(`Locator 未匹配到元素`);
-            return el;
-        } else {
-            // ElementHandle
-            if (!target || !target.asElement()) throw new Error(`Element handle invalid`);
-            return target;
-        }
-    };
+    const deadline = Date.now() + timeout;
 
     let aborted = false;
+    const isAborted = () => aborted || Date.now() >= deadline;
 
-    const doClick = async () => {
-        // 1. 首次获取元素（用于滚动和等待稳定）
-        const logKey = `${selector} ${target} ${options.bias || 'random'}`;
-        logger.debug('浏览器', `[safeClick] 开始查找: ${logKey}`);
-        let el = await resolveElement();
-        logger.debug('浏览器', `[safeClick] 已找到 ${logKey}`);
-
-        // 2. 确保元素在可视区域内
-        logger.debug('浏览器', `[safeClick] 滚动到可视区域...`);
-        if (aborted) return;
-        await el.scrollIntoViewIfNeeded().catch(() => { });
-        if (aborted) return;
-
-        // 3. 如果开启了布局稳定等待，等待元素位置稳定
-        if (waitStable) {
-            logger.debug('浏览器', `[safeClick] 等待元素稳定...`);
-            await waitForElementStable(el);
-            if (aborted) return;
-            logger.debug('浏览器', `[safeClick] 元素已稳定`);
-
-            // 4. 重新获取元素引用（防止等待期间 DOM 变化导致 detached 错误）
-            // 仅对 Locator 类型重新获取，ElementHandle 无法刷新
-            if (typeof target.elementHandle === 'function') {
-                logger.debug('浏览器', `[safeClick] 重新获取元素引用...`);
-                el = await resolveElement();
+    try {
+        await runSerializedPageInteraction(page, deadline, async (state) => {
+            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+            if (typeof page?.isClosed === 'function' && page.isClosed()) {
+                throw new Error('PAGE_CLOSED');
             }
-        }
 
-        if (aborted) return;
-        // 5. 使用自维护 ghost-cursor 拟人鼠标轨迹 (仅当 humanizeCursor=true)
-        if (useGhostCursor) {
-            const box = await el.boundingBox();
-            if (aborted) return;
-            logger.debug('浏览器', `[safeClick] boundingBox: ${JSON.stringify(box)}`);
-            if (box) {
-                const { x, y } = getHumanClickPoint(box, options.bias || 'random');
-                logger.debug('浏览器', `[safeClick] 移动鼠标到 (${x.toFixed(0)}, ${y.toFixed(0)})...`);
-                await page.cursor.moveTo({ x, y }, { moveSpeed: cursorSpeed });
-                if (aborted) return;
-                logger.debug('浏览器', `[safeClick] 执行点击...`);
-                await page.mouse.click(x, y, { clickCount });
+            const logKey = `${selector} ${options.bias || 'random'}`;
+            logger.debug('浏览器', `[safeClick] 开始查找: ${logKey}`);
+
+            // 1. 有界解析元素句柄
+            let el = await resolveClickElement(page, target, deadline - Date.now());
+            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+            logger.debug('浏览器', `[safeClick] 已找到 ${logKey}`);
+
+            // 2. 获取真实视口并仅在必要时执行有界滚动
+            const viewport = await getRealViewport(page);
+            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+
+            let viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
+            el = viewState.el;
+            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+
+            // 3. 如果开启了布局稳定等待，执行有界等稳并在 Locator 场景下重新解析与测量
+            if (waitStable) {
+                const stableRem = deadline - Date.now();
+                if (stableRem <= 0) throw new Error('CLICK_TIMEOUT');
+                logger.debug('浏览器', `[safeClick] 等待元素稳定...`);
+                await waitForElementStable(el, 12, Math.min(stableRem, 1400));
+                if (isAborted()) throw new Error('CLICK_TIMEOUT');
+                logger.debug('浏览器', `[safeClick] 元素已稳定`);
+
+                if (target && typeof target.elementHandle === 'function') {
+                    const reRem = deadline - Date.now();
+                    if (reRem <= 0) throw new Error('CLICK_TIMEOUT');
+                    logger.debug('浏览器', `[safeClick] 重新获取元素引用...`);
+                    el = await resolveClickElement(page, target, Math.min(reRem, 1500));
+                }
+                viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
+                el = viewState.el;
+                if (isAborted()) throw new Error('CLICK_TIMEOUT');
+            }
+
+            // 4. 校验可见矩形（ghost-cursor 与严格命中校验绝不允许对空盒模型或视口外点空，且绝不降级到 CDP cursor.click）
+            let visibleRect = viewState.visibleRect;
+            if (!visibleRect && !viewState.noBoxApi) {
+                if (!viewState.box || !(viewState.box.width > 0 && viewState.box.height > 0)) {
+                    throw new Error('TARGET_NOT_VISIBLE: 元素不可见或尺寸为零');
+                }
+                throw new Error('TARGET_OUT_OF_VIEWPORT: 元素位于视口可视区域之外');
+            }
+
+            // 5. 使用可取消的 ghost-cursor 拟人贝塞尔轨迹 (仅当 humanizeCursor=true)
+            if (useGhostCursor) {
+                if (!visibleRect) {
+                    throw new Error('TARGET_NOT_VISIBLE: 无法获取有效元素边界框');
+                }
+                const pt = await resolveClickPoint(el, visibleRect, viewport, {
+                    bias: options.bias || 'random',
+                    verifyHit,
+                    deadline
+                });
+                if (isAborted()) throw new Error('CLICK_TIMEOUT');
+                logger.debug('浏览器', `[safeClick] 拟人移动鼠标到 (${pt.x.toFixed(0)}, ${pt.y.toFixed(0)})...`);
+                await moveCursorHumanized(page, state, pt, {
+                    cursorSpeed,
+                    deadline,
+                    isAborted,
+                    viewport
+                });
+                if (isAborted()) throw new Error('CLICK_TIMEOUT');
+                if (typeof page?.isClosed === 'function' && page.isClosed()) {
+                    throw new Error('PAGE_CLOSED');
+                }
+                const clickRem = deadline - Date.now();
+                if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
+                logger.debug('浏览器', `[safeClick] 执行拟人鼠标点击...`);
+                await runWithTimeout(
+                    () => page.mouse.click(pt.x, pt.y, { clickCount }),
+                    Math.min(clickRem, 2500),
+                    'CLICK_TIMEOUT'
+                );
+                state.cursorPos = pt;
                 return;
             }
-            // 如果无法获取 box，降级到默认点击
-            logger.debug('浏览器', `[safeClick] boundingBox 为 null，降级到 cursor.click`);
-            await page.cursor.click(el);
-            return;
-        }
 
-        // 6. 使用原生点击 (humanizeCursor=false 或 "camou")
-        const mode = page?._humanizeCursorMode;
-        logger.debug('浏览器', `[safeClick] humanizeCursor=${mode} 使用原生点击`);
-        // force: true 跳过可操作性检查（遮挡检测等），避免在复杂页面卡住
-        await el.click({ clickCount, force: true });
-    };
-
-    // 带超时的执行（移除了重试机制）
-    let timeoutId;
-    try {
-        const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => {
-                aborted = true;
-                reject(new Error('CLICK_TIMEOUT'));
-            }, timeout);
+            // 6. 使用原生点击 (humanizeCursor=false 或 "camou")
+            if (verifyHit && visibleRect) {
+                // 即使在原生/Camoufox 模式下，启用 verifyHit 时也绝不穿透弹窗盲点
+                await resolveClickPoint(el, visibleRect, viewport, {
+                    bias: options.bias || 'random',
+                    verifyHit: true,
+                    deadline
+                });
+            }
+            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+            const clickRem = deadline - Date.now();
+            if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
+            const mode = page?._humanizeCursorMode;
+            logger.debug('浏览器', `[safeClick] humanizeCursor=${mode} 使用原生点击`);
+            // force: true 跳过可操作性检查（遮挡检测等），避免在复杂页面卡住；同时受剩余时间预算约束
+            await runWithTimeout(
+                () => el.click({ clickCount, force: true, timeout: clickRem }),
+                clickRem,
+                'CLICK_TIMEOUT'
+            );
         });
-
-        await Promise.race([
-            doClick().finally(() => clearTimeout(timeoutId)),
-            timeoutPromise
-        ]);
     } catch (err) {
-        clearTimeout(timeoutId);
+        aborted = true;
         throw new Error(`点击操作失败 (${selector}): ${err.message}`);
+    } finally {
+        aborted = true;
+    }
+}
+
+/**
+ * 安全悬停元素（拟人模式使用可取消贝塞尔鼠标移动，原生模式使用有界 hover）
+ * @param {import('playwright-core').Page} page
+ * @param {string|import('playwright-core').ElementHandle|import('playwright-core').Locator} target
+ * @param {object} [options={}]
+ * @returns {Promise<void>}
+ */
+export async function safeHover(page, target, options = {}) {
+    const useGhostCursor = page?._humanizeCursorMode === true && Boolean(page?.cursor);
+    const cursorSpeed = options.cursorSpeed ?? 45;
+    const baseTimeout = options.timeout || 5000;
+    const timeout = useGhostCursor ? baseTimeout + Math.ceil(50000 / cursorSpeed) : baseTimeout;
+    const deadline = Date.now() + timeout;
+    let aborted = false;
+    const isAborted = () => aborted || Date.now() >= deadline;
+
+    try {
+        await runSerializedPageInteraction(page, deadline, async (state) => {
+            const el = await resolveClickElement(page, target, deadline - Date.now());
+            const viewport = await getRealViewport(page);
+            const viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
+            if (useGhostCursor && viewState.visibleRect) {
+                const pt = await resolveClickPoint(viewState.el, viewState.visibleRect, viewport, {
+                    bias: options.bias || 'center',
+                    verifyHit: options.verifyHit === true,
+                    deadline
+                });
+                await moveCursorHumanized(page, state, pt, {
+                    cursorSpeed,
+                    deadline,
+                    isAborted,
+                    viewport
+                });
+                return;
+            }
+            const rem = Math.max(1, deadline - Date.now());
+            if (typeof viewState.el?.hover === 'function') {
+                await runWithTimeout(() => viewState.el.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT');
+            } else if (typeof target?.hover === 'function') {
+                await runWithTimeout(() => target.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT');
+            }
+        });
+    } finally {
+        aborted = true;
     }
 }
 
@@ -390,50 +980,67 @@ export async function safeClick(page, target, options = {}) {
  * @param {number} [options.deltaX=0] - 水平滚动距离 (正值向右)
  * @param {number} [options.deltaY=0] - 垂直滚动距离 (正值向下)
  * @param {string} [options.bias='random'] - 偏移偏好: 'input' 或 'random'
+ * @param {number} [options.timeout=15000] - 超时时间 (毫秒)
  * @returns {Promise<void>}
  */
 export async function safeScroll(page, target, options = {}) {
+    const timeout = options.timeout || 15000;
+    const deadline = Date.now() + timeout;
+    const deltaX = options.deltaX || 0;
+    const deltaY = options.deltaY || 0;
+    let aborted = false;
+    const isAborted = () => aborted || Date.now() >= deadline;
+
     try {
-        let el;
+        await runSerializedPageInteraction(page, deadline, async (state) => {
+            const el = await resolveClickElement(page, target, deadline - Date.now());
+            const viewport = await getRealViewport(page);
+            const box = typeof el.boundingBox === 'function'
+                ? await runWithTimeout(() => el.boundingBox(), Math.min(deadline - Date.now(), 1500), 'CLICK_TIMEOUT')
+                : null;
+            const visibleRect = getVisibleClickRect(box, viewport);
 
-        // 判断输入类型
-        if (typeof target === 'string') {
-            // CSS selector
-            el = await page.$(target);
-            if (!el) throw new Error(`未找到: ${target}`);
-        } else if (typeof target.elementHandle === 'function') {
-            // Locator (来自 page.getByRole, page.getByText 等)
-            el = await target.elementHandle();
-            if (!el) throw new Error(`Locator 未匹配到元素`);
-        } else {
-            // ElementHandle
-            el = target;
-            if (!el || !el.asElement()) throw new Error(`Element handle invalid`);
-        }
-
-        const deltaX = options.deltaX || 0;
-        const deltaY = options.deltaY || 0;
-
-        // 使用 ghost-cursor hover 后滚动
-        if (page.cursor) {
-            const box = await el.boundingBox();
-            if (box) {
-                const { x, y } = getHumanClickPoint(box, options.bias || 'random');
-                await page.cursor.moveTo({ x, y });
-                await page.mouse.wheel(deltaX, deltaY);
+            // 使用可取消拟人鼠标移动后滚轮滚动（严禁调用 CDP 依赖的 page.cursor.move(el)）
+            if (page?._humanizeCursorMode === true && page?.cursor && visibleRect) {
+                const pt = await resolveClickPoint(el, visibleRect, viewport, {
+                    bias: options.bias || 'random',
+                    verifyHit: false,
+                    deadline
+                });
+                await moveCursorHumanized(page, state, pt, {
+                    cursorSpeed: options.cursorSpeed ?? 40,
+                    deadline,
+                    isAborted,
+                    viewport
+                });
+                await runWithTimeout(
+                    () => page.mouse.wheel(deltaX, deltaY),
+                    Math.min(Math.max(1, deadline - Date.now()), 2500),
+                    'CLICK_TIMEOUT'
+                );
                 return;
             }
-            // 如果无法获取 box，降级到元素中心点滚动
-            await page.cursor.move(el);
-            await page.mouse.wheel(deltaX, deltaY);
-            return;
-        }
 
-        // 降级逻辑: 直接在元素上 hover 并滚动
-        await el.hover();
-        await page.mouse.wheel(deltaX, deltaY);
+            if (!visibleRect && typeof el.hover !== 'function') {
+                throw new Error('TARGET_NOT_VISIBLE: 滚动目标不可见');
+            }
+
+            // 降级逻辑: 直接在元素上 hover 并滚动
+            if (typeof el.hover === 'function') {
+                const rem = Math.max(1, deadline - Date.now());
+                await runWithTimeout(() => el.hover({ timeout: rem }), rem + 100, 'CLICK_TIMEOUT');
+            }
+            await runWithTimeout(
+                () => page.mouse.wheel(deltaX, deltaY),
+                Math.min(Math.max(1, deadline - Date.now()), 2500),
+                'CLICK_TIMEOUT'
+            );
+        });
     } catch (err) {
+        aborted = true;
         throw err;
+    } finally {
+        aborted = true;
     }
 }
 
