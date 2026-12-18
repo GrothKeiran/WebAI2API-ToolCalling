@@ -10,11 +10,18 @@ import {
     sendSseDone,
     sendHeartbeat,
     sendApiError,
+    isResponseWritable,
     buildChatCompletion,
     buildChatCompletionChunk,
     createToolSseStreamController
 } from './respond.js';
 import { ERROR_CODES } from './errors.js';
+import {
+    CLIENT_ABORTED_CODE,
+    CLIENT_ABORTED_MESSAGE,
+    isClientAbortError,
+    isClientAbortResult
+} from '../utils/abort.js';
 import { incrementSuccess, incrementFailed } from '../utils/stats.js';
 import { createRecord, updateRecord, processResponseMedia } from '../utils/history.js';
 import { runToolCallingPipeline } from './tools/index.js';
@@ -57,7 +64,16 @@ import { runToolCallingPipeline } from './tools/index.js';
  */
 export function createQueueManager(queueConfig, callbacks) {
     const { maxConcurrent, queueBuffer, keepaliveMode } = queueConfig;
-    const { initBrowser, generate, config, navigateToMonitor, getCookies } = callbacks;
+    const {
+        initBrowser,
+        generate,
+        config,
+        navigateToMonitor,
+        getCookies,
+        historyHooks = null
+    } = callbacks;
+    const createHistoryRecord = historyHooks?.createRecord || createRecord;
+    const updateHistoryRecord = historyHooks?.updateRecord || updateRecord;
 
     // 计算有效队列大小：0 表示不限制，否则为 maxConcurrent + buffer
     const effectiveQueueSize = queueBuffer === 0 ? Infinity : (maxConcurrent + queueBuffer);
@@ -75,11 +91,25 @@ export function createQueueManager(queueConfig, callbacks) {
     let poolContext = null;
 
     /**
-     * 清理任务临时文件
+     * 清理任务临时文件与生命周期监听（幂等，最多执行一次）
      * @param {TaskContext} task - 任务上下文
      */
     async function cleanupTask(task) {
-        if (task?.imagePaths) {
+        if (!task || task._cleanedUp) return;
+        task._cleanedUp = true;
+
+        if (task.signal && task._onAbort) {
+            task.signal.removeEventListener('abort', task._onAbort);
+            task._onAbort = null;
+        }
+        if (typeof task.onLifecycleCleanup === 'function') {
+            try {
+                task.onLifecycleCleanup();
+            } catch {
+                // ignore
+            }
+        }
+        if (task.imagePaths && task.imagePaths.length > 0) {
             const fs = await import('fs/promises');
             for (const p of task.imagePaths) {
                 try {
@@ -88,6 +118,19 @@ export function createQueueManager(queueConfig, callbacks) {
                     logger.debug('服务器', `临时文件清理失败: ${p}`);
                 }
             }
+        }
+    }
+
+    /**
+     * 幂等写入已创建历史记录的终态（确保每条任务记录终态只落库一次）
+     */
+    function finalizeHistoryOnce(task, updates) {
+        if (!task || !task._recordCreated || task._recordFinalized) return;
+        task._recordFinalized = true;
+        try {
+            updateHistoryRecord(task.id, updates);
+        } catch (e) {
+            logger.debug('服务器', `更新历史记录失败: ${e.message}`);
         }
     }
 
@@ -106,15 +149,23 @@ export function createQueueManager(queueConfig, callbacks) {
             isStreaming,
             reasoning,
             toolContext,
-            disableWebTools
+            disableWebTools,
+            signal = null
         } = task;
         const startTime = Date.now();
+        const isAborted = () => Boolean(signal?.aborted) || !isResponseWritable(res);
+
+        // 出队后、启动生成前再次确认客户端未取消
+        if (isAborted()) {
+            logger.info('服务器', '[队列] 任务出队后检测到客户端已取消，跳过执行', { id });
+            return;
+        }
 
         logger.info('服务器', '[队列] 开始处理任务', { id, remaining: queue.length });
 
         // 创建历史记录
         try {
-            createRecord({
+            createHistoryRecord({
                 id,
                 modelId,
                 modelName,
@@ -123,6 +174,7 @@ export function createQueueManager(queueConfig, callbacks) {
                 isStreaming,
                 status: 'pending'
             });
+            task._recordCreated = true;
         } catch (e) {
             logger.debug('服务器', `创建历史记录失败: ${e.message}`);
         }
@@ -135,10 +187,21 @@ export function createQueueManager(queueConfig, callbacks) {
                 heartbeatInterval = null;
             }
         };
+        task._stopHeartbeat = stopHeartbeat;
 
-        if (isStreaming) {
+        const handleClientAborted = async () => {
+            stopHeartbeat();
+            logger.info('服务器', '[队列] 客户端已取消请求，终止响应写出并更新历史终态', { id });
+            finalizeHistoryOnce(task, {
+                status: 'failed',
+                errorMessage: `${CLIENT_ABORTED_CODE}: ${CLIENT_ABORTED_MESSAGE}`,
+                durationMs: Date.now() - startTime
+            });
+        };
+
+        if (isStreaming && !isAborted()) {
             heartbeatInterval = setInterval(() => {
-                if (res.writableEnded) {
+                if (isAborted()) {
                     stopHeartbeat();
                     return;
                 }
@@ -147,9 +210,19 @@ export function createQueueManager(queueConfig, callbacks) {
         }
 
         try {
+            if (isAborted()) {
+                await handleClientAborted();
+                return;
+            }
+
             // 确保 Pool 已初始化
             if (!poolContext) {
                 poolContext = await initBrowser(config);
+            }
+
+            if (isAborted()) {
+                await handleClientAborted();
+                return;
             }
 
             // ============================================================
@@ -161,6 +234,7 @@ export function createQueueManager(queueConfig, callbacks) {
                     ? createToolSseStreamController(res, {
                         modelName,
                         toolChoice: toolContext.toolChoice,
+                        signal,
                         onFirstChunk: stopHeartbeat,
                         onAbortStream: (reason) => {
                             logger.info('工具调用', '[ToolCall] stream_truncated_fabrication', { id, reason });
@@ -173,11 +247,13 @@ export function createQueueManager(queueConfig, callbacks) {
                     id,
                     reasoning,
                     disableWebTools: !!disableWebTools,
-                    allowNativeToolRecovery
+                    allowNativeToolRecovery,
+                    signal
                 };
 
                 if (streamController) {
                     generateMeta.onDelta = (delta) => {
+                        if (isAborted()) return;
                         if (delta?.reasoning) {
                             streamController.pushReasoningDelta(delta.reasoning);
                         }
@@ -189,18 +265,19 @@ export function createQueueManager(queueConfig, callbacks) {
 
                 const result = await generate(poolContext, prompt, imagePaths, modelId, generateMeta);
 
+                if (isAborted() || isClientAbortResult(result, signal)) {
+                    await handleClientAborted();
+                    return;
+                }
+
                 if (result.error) {
                     stopHeartbeat();
                     await incrementFailed();
-                    try {
-                        updateRecord(id, {
-                            status: 'failed',
-                            errorMessage: result.error,
-                            durationMs: Date.now() - startTime
-                        });
-                    } catch (e) {
-                        logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-                    }
+                    finalizeHistoryOnce(task, {
+                        status: 'failed',
+                        errorMessage: result.error,
+                        durationMs: Date.now() - startTime
+                    });
                     sendApiError(res, {
                         code: ERROR_CODES.GENERATION_FAILED,
                         message: result.error,
@@ -226,32 +303,35 @@ export function createQueueManager(queueConfig, callbacks) {
                     initialResult,
                     toolContext,
                     toolConfig: config?.tool_calling,
+                    signal,
                     retryGenerate: async (retryPrompt, attempt) => {
                         return await generate(poolContext, retryPrompt, imagePaths, modelId, {
                             id,
                             reasoning,
                             disableWebTools: !!disableWebTools,
                             allowNativeToolRecovery,
-                            silentRetryAttempt: attempt
+                            silentRetryAttempt: attempt,
+                            signal
                         });
                     },
                     meta: { id, modelId, modelName }
                 });
 
+                if (isAborted() || pipelineResult?.mode === 'aborted') {
+                    await handleClientAborted();
+                    return;
+                }
+
                 if (pipelineResult.mode === 'error') {
                     stopHeartbeat();
                     await incrementFailed();
                     const errMsg = pipelineResult.error || '工具调用生成结果为空';
-                    try {
-                        updateRecord(id, {
-                            status: 'failed',
-                            errorMessage: errMsg,
-                            reasoningContent: pipelineResult.reasoning || null,
-                            durationMs: Date.now() - startTime
-                        });
-                    } catch (e) {
-                        logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-                    }
+                    finalizeHistoryOnce(task, {
+                        status: 'failed',
+                        errorMessage: errMsg,
+                        reasoningContent: pipelineResult.reasoning || null,
+                        durationMs: Date.now() - startTime
+                    });
                     sendApiError(res, {
                         code: ERROR_CODES.GENERATION_FAILED,
                         message: errMsg,
@@ -271,17 +351,13 @@ export function createQueueManager(queueConfig, callbacks) {
                     })
                     : (pipelineResult.content || '');
 
-                try {
-                    updateRecord(id, {
-                        status: 'success',
-                        responseText: historyText,
-                        reasoningContent: pipelineResult.reasoning || null,
-                        responseMedia: [],
-                        durationMs: Date.now() - startTime
-                    });
-                } catch (e) {
-                    logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-                }
+                finalizeHistoryOnce(task, {
+                    status: 'success',
+                    responseText: historyText,
+                    reasoningContent: pipelineResult.reasoning || null,
+                    responseMedia: [],
+                    durationMs: Date.now() - startTime
+                });
 
                 if (isStreaming) {
                     if (pipelineResult.mode === 'tool_calls') {
@@ -309,25 +385,26 @@ export function createQueueManager(queueConfig, callbacks) {
                 return;
             }
 
-            // 调用核心生图/普通对话逻辑 (通过 Pool 分发，100% 原逻辑)
-            const result = await generate(poolContext, prompt, imagePaths, modelId, { id, reasoning });
+            // 调用核心生图/普通对话逻辑 (通过 Pool 分发，透传 signal)
+            const result = await generate(poolContext, prompt, imagePaths, modelId, { id, reasoning, signal });
 
             // 清除心跳
             stopHeartbeat();
+
+            if (isAborted() || isClientAbortResult(result, signal)) {
+                await handleClientAborted();
+                return;
+            }
 
             // 处理结果
             if (result.error) {
                 // 生成失败：记录统计和历史
                 await incrementFailed();
-                try {
-                    updateRecord(id, {
-                        status: 'failed',
-                        errorMessage: result.error,
-                        durationMs: Date.now() - startTime
-                    });
-                } catch (e) {
-                    logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-                }
+                finalizeHistoryOnce(task, {
+                    status: 'failed',
+                    errorMessage: result.error,
+                    durationMs: Date.now() - startTime
+                });
                 sendApiError(res, {
                     code: ERROR_CODES.GENERATION_FAILED,
                     message: result.error,
@@ -367,17 +444,13 @@ export function createQueueManager(queueConfig, callbacks) {
 
             // 更新历史记录（异步处理媒体，不阻塞响应）
             processResponseMedia(result, id).then(responseMedia => {
-                try {
-                    updateRecord(id, {
-                        status: 'success',
-                        responseText: historyResponseText,
-                        reasoningContent,
-                        responseMedia,
-                        durationMs: Date.now() - startTime
-                    });
-                } catch (e) {
-                    logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-                }
+                finalizeHistoryOnce(task, {
+                    status: 'success',
+                    responseText: historyResponseText,
+                    reasoningContent,
+                    responseMedia,
+                    durationMs: Date.now() - startTime
+                });
             }).catch(e => {
                 logger.debug('服务器', `处理响应媒体失败: ${e.message}`);
             });
@@ -399,23 +472,27 @@ export function createQueueManager(queueConfig, callbacks) {
             // 清除心跳
             stopHeartbeat();
 
+            if (isClientAbortError(err, signal) || isAborted()) {
+                await handleClientAborted();
+                return;
+            }
+
             // 记录失败统计和历史
             await incrementFailed();
-            try {
-                updateRecord(id, {
-                    status: 'failed',
-                    errorMessage: err.message,
-                    durationMs: Date.now() - startTime
-                });
-            } catch (e) {
-                logger.debug('服务器', `更新历史记录失败: ${e.message}`);
-            }
+            finalizeHistoryOnce(task, {
+                status: 'failed',
+                errorMessage: err.message,
+                durationMs: Date.now() - startTime
+            });
             logger.error('服务器', '任务处理失败', { id, error: err.message });
             sendApiError(res, {
                 code: ERROR_CODES.INTERNAL_ERROR,
                 message: err.message,
                 isStreaming
             });
+        } finally {
+            stopHeartbeat();
+            task._stopHeartbeat = null;
         }
     }
 
@@ -423,31 +500,36 @@ export function createQueueManager(queueConfig, callbacks) {
      * 处理队列中的任务
      */
     async function processQueue() {
-        // 如果正在处理的任务已满，或队列为空，则停止
-        if (processingCount >= maxConcurrent || queue.length === 0) {
-            // 队列空闲时，触发监控跳转
-            if (processingCount === 0 && queue.length === 0 && navigateToMonitor) {
-                navigateToMonitor().catch(() => { });
+        while (processingCount < maxConcurrent && queue.length > 0) {
+            // 取出下一个任务（跳过已取消任务，不占用并发槽位）
+            const task = queue.shift();
+            if (!task || task._state === 'cancelled_queued' || task.signal?.aborted) {
+                await cleanupTask(task);
+                continue;
             }
-            return;
+
+            task._state = 'running';
+            processingCount++;
+            processingTasks.push(task);  // 添加到处理中列表
+
+            // 异步执行当前槽位任务；单个统一 finally 保证计数与清理幂等
+            (async () => {
+                try {
+                    await processTask(task);
+                } finally {
+                    task._state = 'finished';
+                    const idx = processingTasks.indexOf(task);
+                    if (idx !== -1) processingTasks.splice(idx, 1);
+                    await cleanupTask(task);
+                    processingCount--;
+                    processQueue();
+                }
+            })();
         }
 
-        // 取出下一个任务
-        const task = queue.shift();
-        processingCount++;
-        processingTasks.push(task);  // 添加到处理中列表
-
-        try {
-            await processTask(task);
-        } finally {
-            // 从处理中列表移除
-            const idx = processingTasks.indexOf(task);
-            if (idx !== -1) processingTasks.splice(idx, 1);
-            // 清理临时文件
-            cleanupTask(task);
-            processingCount--;
-            // 递归处理下一个任务
-            processQueue();
+        // 队列空闲时，触发监控跳转
+        if (processingCount === 0 && queue.length === 0 && navigateToMonitor) {
+            navigateToMonitor().catch(() => { });
         }
     }
 
@@ -456,6 +538,41 @@ export function createQueueManager(queueConfig, callbacks) {
      * @param {TaskContext} task - 任务上下文
      */
     function addTask(task) {
+        task._state = 'queued';
+        task._recordCreated = false;
+        task._recordFinalized = false;
+        task._cleanedUp = false;
+
+        if (task.signal?.aborted) {
+            task._state = 'cancelled_queued';
+            logger.info('服务器', '[队列] 入队时检测到客户端已取消，直接清理跳过', { id: task.id });
+            cleanupTask(task).catch(() => { });
+            return;
+        }
+
+        if (task.signal) {
+            const onAbort = () => {
+                if (task._state === 'queued') {
+                    task._state = 'cancelled_queued';
+                    const idx = queue.indexOf(task);
+                    if (idx !== -1) {
+                        queue.splice(idx, 1);
+                    }
+                    logger.info('服务器', '[队列] 排队中的任务已被客户端取消并立即移出队列', { id: task.id, remaining: queue.length });
+                    cleanupTask(task).catch(() => { });
+                    return;
+                }
+                if (task._state === 'running') {
+                    if (typeof task._stopHeartbeat === 'function') {
+                        task._stopHeartbeat();
+                    }
+                    logger.info('服务器', '[队列] 运行中的任务收到客户端取消信号，已停止心跳并通知下游中止', { id: task.id });
+                }
+            };
+            task._onAbort = onAbort;
+            task.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
         queue.push(task);
         processQueue();
     }

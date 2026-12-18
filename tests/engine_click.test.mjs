@@ -4,12 +4,14 @@ import {
     safeClick,
     safeScroll,
     safeHover,
+    humanType,
     getVisibleClickRect,
     buildSafeHumanPath,
     buildSubmenuHumanPath,
     resetPageInteractionState,
     getPageInteractionSnapshot
 } from '../src/backend/engine/utils.js';
+import { CLIENT_ABORTED_CODE, createClientAbortError } from '../src/utils/abort.js';
 
 function createMockClickPage({
     humanizeCursorMode = true,
@@ -734,4 +736,67 @@ test('9. 悬停二级菜单走廊拟人轨迹（向右/向左展开、垂直错�
     );
     assert.equal(generationResetDuringPostHit, true, '应在移动后命中复验阶段触发 generation 重置');
     assert.equal(genPage.getMetrics().mouseClicks.length, 0, 'generation 重置后旧操作绝不得继续执行 mouse.click');
+});
+
+test('10. 客户端 signal 在 safeClick 鼠标移动途中与 humanType 输入途中取消：立即中断且后续零误点/零按键', async () => {
+    // 10a. safeClick 移动第 3 步时触发客户端取消 -> 立刻抛 CLIENT_ABORTED，绝不触发 mouse.click，且无残留后台 move
+    const clickPage = createMockClickPage({ humanizeCursorMode: true, moveDelayMs: 12 });
+    const acClick = new AbortController();
+    const origMove = clickPage.mouse.move.bind(clickPage.mouse);
+    let moveSteps = 0;
+    clickPage.mouse.move = async (x, y) => {
+        moveSteps += 1;
+        await origMove(x, y);
+        if (moveSteps === 3) {
+            acClick.abort(createClientAbortError());
+        }
+    };
+
+    const btn = createMockElement({ box: { x: 850, y: 480, width: 110, height: 36 } });
+    await assert.rejects(
+        () => safeClick(clickPage, btn, {
+            bias: 'button',
+            waitStable: false,
+            timeout: 4000,
+            cursorSpeed: 100,
+            signal: acClick.signal
+        }),
+        (err) => err?.code === CLIENT_ABORTED_CODE
+    );
+
+    const movesAtAbort = clickPage.getMetrics().moves.length;
+    assert.equal(clickPage.getMetrics().mouseClicks.length, 0, '移动途中取消绝不得触发 mouse.click');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(clickPage.getMetrics().mouseClicks.length, 0, '取消等待后依然绝不得出现迟到点击');
+    assert.equal(clickPage.getMetrics().moves.length, movesAtAbort, '取消后绝不得残留后台鼠标移动');
+
+    // 10b. humanType 逐字输入第 3 个字符时触发客户端取消 -> 立刻抛 CLIENT_ABORTED 且停止后续按键
+    const typedChars = [];
+    const acType = new AbortController();
+    const typePage = {
+        _humanizeCursorMode: false,
+        keyboard: {
+            async down() { },
+            async up() { },
+            async press() { },
+            async type(ch) {
+                typedChars.push(ch);
+                if (typedChars.length === 3) {
+                    acType.abort(createClientAbortError());
+                }
+            }
+        }
+    };
+    const fakeInput = { async focus() { } };
+    await assert.rejects(
+        () => humanType(typePage, fakeInput, 'abcdefghijklmnopqrstuvwx', {
+            skipFocus: true,
+            signal: acType.signal
+        }),
+        (err) => err?.code === CLIENT_ABORTED_CODE
+    );
+    const countAtAbort = typedChars.length;
+    assert.ok(countAtAbort <= 4, `取消后应立即停止逐字输入，实际输入 ${countAtAbort} 字符`);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(typedChars.length, countAtAbort, '取消后不得继续追加按键');
 });

@@ -82,6 +82,8 @@ test('2. sanitizeLogMeta 与 formatLogMeta 纯函数边界与日志等级控制�
         id: 'abc',
         onDelta: () => {},
         onAbort: function () {},
+        signal: new AbortController().signal,
+        pageOperationToken: Symbol('op'),
         empty: undefined
     });
     assert.equal(onlyCallbacks, '');

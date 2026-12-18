@@ -182,6 +182,7 @@ function createFakeChatglmPage({
 
         if (!aborted && sseFrames) {
             const resp = makeMockSseResponse(sseFrames, 200, streamUrl);
+            emitter.emit('response', resp);
             for (const w of waitResolvers) {
                 if (await w.predicate(resp)) w.resolve(resp);
             }

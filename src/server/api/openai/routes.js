@@ -3,10 +3,12 @@
  * @description 处理 /v1 路径下的所有 API 请求
  */
 
+import fs from 'fs/promises';
 import crypto from 'crypto';
 import { logger } from '../../../utils/logger.js';
+import { createClientAbortError, isClientAbortError } from '../../../utils/abort.js';
 import { ERROR_CODES } from '../../errors.js';
-import { sendJson, sendApiError } from '../../respond.js';
+import { sendJson, sendApiError, isResponseWritable } from '../../respond.js';
 import { parseRequest } from './parse.js';
 
 /**
@@ -79,19 +81,72 @@ export function createOpenAIRouter(context) {
         }
     }
 
+    async function cleanupTempImages(paths) {
+        if (!Array.isArray(paths) || paths.length === 0) return;
+        for (const p of paths) {
+            try {
+                await fs.unlink(p);
+            } catch {
+                // ignore cleanup errors
+            }
+        }
+    }
+
     /**
      * 处理 POST /v1/chat/completions
      */
     async function handleChatCompletions(req, res, requestId) {
-        const chunks = [];
-        for await (const chunk of req) {
-            chunks.push(chunk);
+        const controller = new AbortController();
+        const { signal } = controller;
+        let isStreaming = false;
+        let handedOffToQueue = false;
+        let listenersCleaned = false;
+
+        const abortClient = () => {
+            if (!signal.aborted) {
+                controller.abort(createClientAbortError());
+            }
+        };
+
+        // Node.js 18+ 在读完 POST body 后会自然触发 req 'close'，严禁以 req.on('close') 判定取消；
+        // 仅使用 req 'aborted' 与 res 'close'（且 !res.writableEnded）精确识别客户端提前断开。
+        const onResClose = () => {
+            if (!res.writableEnded) {
+                abortClient();
+            }
+        };
+
+        const cleanupListeners = () => {
+            if (listenersCleaned) return;
+            listenersCleaned = true;
+            if (typeof req.off === 'function') req.off('aborted', abortClient);
+            else if (typeof req.removeListener === 'function') req.removeListener('aborted', abortClient);
+            if (typeof res.off === 'function') res.off('close', onResClose);
+            else if (typeof res.removeListener === 'function') res.removeListener('close', onResClose);
+        };
+
+        if (typeof req.once === 'function') {
+            req.once('aborted', abortClient);
+        }
+        if (typeof res.once === 'function') {
+            res.once('close', onResClose);
         }
 
         try {
+            const chunks = [];
+            for await (const chunk of req) {
+                if (signal.aborted) return;
+                chunks.push(chunk);
+            }
+
+            if (signal.aborted || !isResponseWritable(res)) {
+                logger.info('服务器', '客户端在读取请求体期间已断开，放弃处理', { id: requestId });
+                return;
+            }
+
             const body = Buffer.concat(chunks).toString();
             const data = JSON.parse(body);
-            const isStreaming = data.stream === true;
+            isStreaming = data.stream === true;
 
             // 限流检查
             if (!isStreaming && !queueManager.canAcceptNonStreaming()) {
@@ -104,6 +159,11 @@ export function createOpenAIRouter(context) {
                 return;
             }
 
+            if (signal.aborted || !isResponseWritable(res)) {
+                logger.info('服务器', '客户端在入队前已取消请求', { id: requestId });
+                return;
+            }
+
             // 设置 SSE 响应头
             if (isStreaming) {
                 res.writeHead(200, {
@@ -113,7 +173,7 @@ export function createOpenAIRouter(context) {
                 });
             }
 
-            // 解析请求
+            // 解析请求（支持在解析与工具定义外部纠错阶段响应客户端取消）
             const parseResult = await parseRequest(data, {
                 tempDir,
                 imageLimit,
@@ -124,10 +184,22 @@ export function createOpenAIRouter(context) {
                 toolConfig: config?.tool_calling,
                 fetchImpl,
                 requestId,
+                signal,
                 logger
             });
 
+            if (signal.aborted || !isResponseWritable(res)) {
+                if (parseResult?.success && parseResult.data?.imagePaths) {
+                    await cleanupTempImages(parseResult.data.imagePaths);
+                }
+                logger.info('服务器', '客户端在请求解析阶段已取消，未加入任务队列', { id: requestId });
+                return;
+            }
+
             if (!parseResult.success) {
+                if (parseResult.error?.code === 'CLIENT_ABORTED') {
+                    return;
+                }
                 sendApiError(res, {
                     code: parseResult.error.code,
                     message: parseResult.error.error,
@@ -146,13 +218,20 @@ export function createOpenAIRouter(context) {
             } = parseResult.data;
             const reasoning = data.reasoning === true;
 
+            if (signal.aborted || !isResponseWritable(res)) {
+                await cleanupTempImages(imagePaths);
+                logger.info('服务器', '客户端在入队前已取消，已清理临时文件', { id: requestId });
+                return;
+            }
+
             logger.info('服务器', `[队列] 请求入队: ${prompt.slice(0, 100)}...`, {
                 id: requestId,
                 images: imagePaths.length,
                 ...(toolContext ? { toolCalling: true, tools: toolContext.tools.length, disableWebTools: !!disableWebTools } : {})
             });
 
-            // 加入队列
+            // 加入队列：将取消信号与监听清理职责移交给任务生命周期管理
+            handedOffToQueue = true;
             queueManager.addTask({
                 req,
                 res,
@@ -164,15 +243,27 @@ export function createOpenAIRouter(context) {
                 isStreaming,
                 reasoning,
                 toolContext,
-                disableWebTools
+                disableWebTools,
+                signal,
+                abortController: controller,
+                onLifecycleCleanup: cleanupListeners
             });
 
         } catch (err) {
+            if (isClientAbortError(err, signal) || signal.aborted || !isResponseWritable(res)) {
+                logger.info('服务器', '客户端在请求处理前已取消/断开', { id: requestId });
+                return;
+            }
             logger.error('服务器', '请求处理失败', { id: requestId, error: err.message });
             sendApiError(res, {
                 code: ERROR_CODES.INTERNAL_ERROR,
-                message: err.message
+                message: err.message,
+                isStreaming
             });
+        } finally {
+            if (!handedOffToQueue) {
+                cleanupListeners();
+            }
         }
     }
 

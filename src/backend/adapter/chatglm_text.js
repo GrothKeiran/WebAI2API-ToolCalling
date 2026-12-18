@@ -30,6 +30,14 @@ import {
     gotoWithCheck,
     isPageAuthLocked
 } from '../utils/index.js';
+import { createAbortableResponseWaiter } from '../utils/responseWaiter.js';
+import {
+    createClientAbortError,
+    createClientAbortResult,
+    isClientAbortError,
+    throwIfAborted,
+    waitWithSignal
+} from '../../utils/abort.js';
 import { TIMEOUTS } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -66,8 +74,13 @@ export const CHATGLM_INPUT_SELECTORS = Object.freeze([
 
 export const CHATGLM_SEND_BUTTON_SELECTORS = Object.freeze([
     'button.send-button[aria-label="发送"]',
-    'button.send-button',
+    'button.send-button:not(.send-button--stop)',
     'button[aria-label="发送"]'
+]);
+
+export const CHATGLM_STOP_BUTTON_SELECTORS = Object.freeze([
+    'button.send-button.send-button--stop[aria-label="停止生成"]',
+    'button.send-button--stop'
 ]);
 
 export const CHATGLM_MODEL_TRIGGER_SELECTORS = Object.freeze([
@@ -385,17 +398,19 @@ export async function findVisibleChatglmControl(page, selectors) {
     return null;
 }
 
-export async function waitForChatglmControlState(checkFn, timeoutMs = 1200, intervalMs = 100) {
+export async function waitForChatglmControlState(checkFn, timeoutMs = 1200, intervalMs = 100, signal = null) {
     if (typeof checkFn !== 'function') return true;
     const deadline = Date.now() + Math.max(0, timeoutMs);
     while (true) {
+        throwIfAborted(signal);
         try {
             if (await checkFn()) return true;
-        } catch {
+        } catch (err) {
+            if (isClientAbortError(err, signal)) throw err;
             // ignore transient poll errors
         }
         if (Date.now() >= deadline) return false;
-        await sleep(intervalMs, intervalMs + 40);
+        await sleep(intervalMs, intervalMs + 40, signal);
     }
 }
 
@@ -570,8 +585,11 @@ export async function clickChatglmControl(page, locator, options = {}) {
         verifyHit = true,
         pathStyle = 'default',
         corridor = null,
+        signal = options.meta?.signal || null,
         meta = {}
     } = options;
+
+    throwIfAborted(signal);
 
     if (!locator) {
         throw new Error(`[${stage}] 目标控件不存在`);
@@ -585,8 +603,10 @@ export async function clickChatglmControl(page, locator, options = {}) {
         } catch { /* ignore */ }
     }
 
+    throwIfAborted(signal);
     const errors = [];
     const viewCheck = await ensureChatglmControlInView(page, locator, { timeout: Math.min(timeout, 2500) });
+    throwIfAborted(signal);
     if (viewCheck.occluded && verifyHit) {
         const occluder = viewCheck.hitTag
             ? `${viewCheck.hitTag}${viewCheck.hitClass ? `.${viewCheck.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
@@ -602,12 +622,14 @@ export async function clickChatglmControl(page, locator, options = {}) {
             cursorSpeed,
             verifyHit,
             pathStyle,
-            corridor
+            corridor,
+            signal
         });
+        throwIfAborted(signal);
         if (typeof verify !== 'function') {
             return true;
         }
-        return await waitForChatglmControlState(verify, verifyTimeoutMs, 90);
+        return await waitForChatglmControlState(verify, verifyTimeoutMs, 90, signal);
     };
 
     let occludedError = null;
@@ -618,6 +640,7 @@ export async function clickChatglmControl(page, locator, options = {}) {
         errors.push('safeClick(state_unchanged)');
 
         if (allowRetryOnUnchanged) {
+            throwIfAborted(signal);
             await ensureChatglmControlInView(page, locator, { timeout: Math.min(timeout, 2000) });
             if (await runHumanizedAttempt()) {
                 return { method: 'safeClick' };
@@ -625,6 +648,9 @@ export async function clickChatglmControl(page, locator, options = {}) {
             errors.push('safeClickRetry(state_unchanged)');
         }
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         const msg = String(e?.message || 'safeClick_failed').replace(/\r?\n/g, ' ').slice(0, 140);
         if (typeof verify === 'function') {
             try {
@@ -639,35 +665,44 @@ export async function clickChatglmControl(page, locator, options = {}) {
         errors.push(`safeClick(${msg})`);
     }
 
+    throwIfAborted(signal);
     if (occludedError) {
         throw new Error(`[${stage}] ${occludedError}`);
     }
 
     if (allowNativeFallback && typeof locator.click === 'function') {
+        throwIfAborted(signal);
         logger.warn('适配器', `[${stage}] 拟人点击未达成预期状态，执行受控原生点击降级`, { ...meta, stage });
         try {
             await locator.click({ force: true, timeout: Math.min(timeout, 4000) });
-            if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90)) {
+            if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90, signal)) {
                 return { method: 'locatorClick' };
             }
             errors.push('locatorClick(state_unchanged)');
         } catch (e) {
+            if (isClientAbortError(e, signal) || signal?.aborted) {
+                throw createClientAbortError();
+            }
             const msg = String(e?.message || 'locator_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
             errors.push(`locatorClick(${msg})`);
         }
     }
 
     if (allowDomFallback && await isLocatorClickableVisible(locator) && typeof locator.evaluate === 'function') {
+        throwIfAborted(signal);
         logger.warn('适配器', `[${stage}] 执行受控可见 DOM click 降级`, { ...meta, stage });
         try {
             await locator.evaluate((el) => {
                 if (el && typeof el.click === 'function') el.click();
             });
-            if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90)) {
+            if (typeof verify !== 'function' || await waitForChatglmControlState(verify, verifyTimeoutMs, 90, signal)) {
                 return { method: 'domClick' };
             }
             errors.push('domClick(state_unchanged)');
         } catch (e) {
+            if (isClientAbortError(e, signal) || signal?.aborted) {
+                throw createClientAbortError();
+            }
             errors.push(`domClick(${String(e?.message || 'failed').slice(0, 100)})`);
         }
     }
@@ -719,11 +754,14 @@ async function readChatglmModeSwitchState(page) {
  * @returns {Promise<{ ok: boolean, alreadyChatMode?: boolean, switched?: boolean, error?: string }>}
  */
 export async function ensureChatglmChatMode(page, meta = {}) {
+    const signal = meta?.signal || null;
+    throwIfAborted(signal);
     const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
         ? meta.controlClickTimeoutMs
         : CHATGLM_CONTROL_CLICK_TIMEOUT_MS;
 
     const initial = await readChatglmModeSwitchState(page);
+    throwIfAborted(signal);
     if (!initial.found) {
         return {
             ok: false,
@@ -751,14 +789,19 @@ export async function ensureChatglmChatMode(page, meta = {}) {
                 return st.found && st.chatActive && !st.taskActive;
             },
             verifyTimeoutMs: 1400,
+            signal,
             meta
         });
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         return { ok: false, error: `[切换对话模式] ${e.message}` };
     }
 
-    await sleep(160, 260);
+    await sleep(160, 260, signal);
     const verified = await readChatglmModeSwitchState(page);
+    throwIfAborted(signal);
     if (!verified.found || !verified.chatActive || verified.taskActive) {
         return { ok: false, error: '[切换对话模式] 切换后未能确认「对话」模式激活，已阻止在任务模式下发送' };
     }
@@ -800,6 +843,8 @@ async function readChatglmTriggerState(trigger) {
  */
 export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) {
     if (!modelConfig) return { ok: true };
+    const signal = meta?.signal || null;
+    throwIfAborted(signal);
     const targetDisplay = (modelConfig.displayName || modelConfig.codeName || modelConfig.id).trim();
     const targetCode = (modelConfig.codeName || modelConfig.id).trim();
     const normalizedTargets = new Set(
@@ -829,10 +874,11 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
     let trigger = null;
     const deadline = Date.now() + Math.max(0, triggerWaitMs);
     while (true) {
+        throwIfAborted(signal);
         trigger = await findTrigger();
         if (trigger) break;
         if (Date.now() >= deadline) break;
-        await sleep(120, 180);
+        await sleep(120, 180, signal);
     }
 
     if (!trigger) {
@@ -910,11 +956,12 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
             });
 
             // 模型切换后等待 Vue/DOM 稳定并重置 cursor 状态，随后重新解析 trigger
-            await sleep(200, 320);
+            await sleep(200, 320, signal);
             resetPageInteractionState(page);
         }
 
         // 2. 复核思考强度，若未匹配则展开二级菜单 .sender-think-sub-popover 切换（走廊拟人轨迹 + 至多一次安全恢复）
+        throwIfAborted(signal);
         const refreshedTriggerForEffort = (await findTrigger()) || trigger;
         const postModelState = await readChatglmTriggerState(refreshedTriggerForEffort);
         const needEffortSwitch = Boolean(desiredEffortLabel) && !postModelState.effortText.includes(desiredEffortLabel);
@@ -930,6 +977,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
             let effortDone = false;
             let lastEffortError = null;
             for (let attempt = 0; attempt < 2 && !effortDone; attempt++) {
+                throwIfAborted(signal);
                 if (attempt > 0) {
                     logger.debug('适配器', `ChatGLM 思考强度二级菜单首次切换未完成，收起浮层后重试一次 -> ${desiredEffortLabel}`, meta);
                     await closeChatglmPopups(page, {
@@ -938,7 +986,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                         alwaysEscape: true,
                         meta
                     });
-                    await sleep(140, 220);
+                    await sleep(140, 220, signal);
                     if (await checkEffortApplied()) {
                         effortDone = true;
                         break;
@@ -960,9 +1008,12 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                     await safeHover(page, subEntry, {
                         bias: 'center',
                         timeout: Math.min(clickTimeoutMs, 3500),
-                        cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED
-                    }).catch(() => { });
-                    await sleep(180, 280);
+                        cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED,
+                        signal
+                    }).catch((err) => {
+                        if (isClientAbortError(err, signal)) throw err;
+                    });
+                    await sleep(180, 280, signal);
                 }
                 if (!(await isSubOpen())) {
                     await clickChatglmControl(page, subEntry, {
@@ -974,6 +1025,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                         verifyHit: true,
                         verify: isSubOpen,
                         verifyTimeoutMs: 1400,
+                        signal,
                         meta
                     });
                 }
@@ -1006,6 +1058,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                     verifyHit: true,
                     pathStyle: 'submenu',
                     corridor,
+                    signal,
                     meta
                 };
 
@@ -1014,12 +1067,15 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                         logger.info('适配器', `切换 ChatGLM 思考强度 -> ${desiredEffortLabel} (${desiredEffort})`, meta);
                     }
                     await clickChatglmControl(page, matchedEffortRow, clickOpts);
-                    await sleep(160, 260);
-                    effortDone = await waitForChatglmControlState(checkEffortApplied, 800, 100);
+                    await sleep(160, 260, signal);
+                    effortDone = await waitForChatglmControlState(checkEffortApplied, 800, 100, signal);
                     if (!effortDone) {
                         lastEffortError = new Error(`思考强度未切换为 ${desiredEffortLabel}`);
                     }
                 } catch (err) {
+                    if (isClientAbortError(err, signal) || signal?.aborted) {
+                        throw createClientAbortError();
+                    }
                     lastEffortError = err;
                     if (await checkEffortApplied()) {
                         effortDone = true;
@@ -1033,6 +1089,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
         }
 
         // 3. 确认模型与子菜单完全收起、等待 DOM 稳定、重置 cursor 状态并重新解析 trigger 验收
+        throwIfAborted(signal);
         const freshTriggerFinal = (await findTrigger()) || trigger;
         const closeRes = await closeChatglmPopups(page, {
             popupSelectors: CHATGLM_THINK_POPUP_SELECTORS,
@@ -1043,7 +1100,7 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
             return { ok: false, error: '[关闭模型菜单] 切换模型后弹窗未能收起，已阻止继续操作' };
         }
 
-        await sleep(160, 260);
+        await sleep(160, 260, signal);
         resetPageInteractionState(page);
 
         const verifyTrigger = await findTrigger();
@@ -1060,6 +1117,10 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
 
         return { ok: true };
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            resetPageInteractionState(page, { keepCursorPos: true });
+            throw createClientAbortError();
+        }
         await closeChatglmPopups(page, { popupSelectors: CHATGLM_THINK_POPUP_SELECTORS, toggleTrigger: trigger, meta }).catch(() => { });
         resetPageInteractionState(page);
         return { ok: false, error: `切换 ChatGLM 模型失败: ${e.message}` };
@@ -1136,6 +1197,8 @@ async function checkChatglmNetworkOffBadge(page) {
  * @param {object} meta
  */
 async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
+    const signal = meta?.signal || null;
+    throwIfAborted(signal);
     const addBtn = await findVisibleChatglmControl(page, CHATGLM_ADD_MENU_SELECTORS);
     if (!addBtn) {
         return { ok: false, addBtn: null, error: '[禁用联网搜索] 未找到可见的 ChatGLM `+` 工具菜单按钮' };
@@ -1151,6 +1214,7 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
         verifyHit: true,
         verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-add-popover', '.chat-sender-add-popover']),
         verifyTimeoutMs: 1400,
+        signal,
         meta
     });
 
@@ -1176,9 +1240,12 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
         await safeHover(page, networkRow, {
             bias: 'center',
             timeout: Math.min(clickTimeoutMs, 3500),
-            cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED
-        }).catch(() => { });
-        await sleep(180, 280);
+            cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED,
+            signal
+        }).catch((err) => {
+            if (isClientAbortError(err, signal)) throw err;
+        });
+        await sleep(180, 280, signal);
     }
     if (!(await isNetworkMenuOpen())) {
         await clickChatglmControl(page, networkRow, {
@@ -1190,6 +1257,7 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
             verifyHit: true,
             verify: isNetworkMenuOpen,
             verifyTimeoutMs: 1400,
+            signal,
             meta
         });
     }
@@ -1225,6 +1293,8 @@ async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
  * @returns {Promise<{ ok: boolean, alreadyDisabled?: boolean, updated?: boolean, error?: string }>}
  */
 export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
+    const signal = meta?.signal || null;
+    throwIfAborted(signal);
     const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
         ? meta.controlClickTimeoutMs
         : CHATGLM_CONTROL_CLICK_TIMEOUT_MS;
@@ -1233,6 +1303,7 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
     try {
         // 先确保无残留浮层遮挡
         const preClose = await closeChatglmPopups(page, { meta });
+        throwIfAborted(signal);
         if (!preClose.closed) {
             return { ok: false, error: '[禁用联网搜索] 页面存在无法收起的残留浮层' };
         }
@@ -1246,6 +1317,7 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
 
         let lastAttemptError = '';
         for (let attempt = 0; attempt < 2; attempt++) {
+            throwIfAborted(signal);
             if (attempt > 0) {
                 logger.warn('适配器', `ChatGLM 关闭联网搜索第 1 次尝试未确认生效 (${lastAttemptError || 'badge_unverified'})，收起浮层后重新悬停重试一次...`, meta);
                 const resetClose = await closeChatglmPopups(page, {
@@ -1257,7 +1329,7 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
                 if (!resetClose.closed) {
                     return { ok: false, error: '[禁用联网搜索] 重试前无法收起残留联网菜单，已阻止发送' };
                 }
-                await sleep(140, 220);
+                await sleep(140, 220, signal);
 
                 // 重试前先检查是否其实已经关闭成功
                 const retryBadge = await checkChatglmNetworkOffBadge(page);
@@ -1312,9 +1384,13 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
                     verifyHit: true,
                     pathStyle: 'submenu',
                     corridor,
+                    signal,
                     meta
                 });
             } catch (clickErr) {
+                if (isClientAbortError(clickErr, signal) || signal?.aborted) {
+                    throw createClientAbortError();
+                }
                 lastAttemptError = clickErr?.message || 'close_option_click_failed';
                 // 即使点击抛错也检查是否已经达成关闭态（避免重复点击）
                 const postErrBadge = await checkChatglmNetworkOffBadge(page);
@@ -1332,7 +1408,7 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
                 continue;
             }
 
-            await sleep(160, 260);
+            await sleep(160, 260, signal);
             const closedRes = await closeChatglmPopups(page, {
                 popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
                 toggleTrigger: addBtn,
@@ -1346,7 +1422,7 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
             const badgeVerified = await waitForChatglmControlState(async () => {
                 const st = await checkChatglmNetworkOffBadge(page);
                 return st.badgeVisible && st.isOff;
-            }, 1200, 100);
+            }, 1200, 100, signal);
 
             if (badgeVerified) {
                 logger.info('适配器', 'ChatGLM 内置「联网搜索」已关闭并校验生效', meta);
@@ -1357,9 +1433,13 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
         }
 
         // 两次点击后若仍未见关闭徽标，做一次只读重开菜单确认（兼容不渲染徽标但明确勾选「关闭」的 UI 变体，前提无矛盾激活态）
+        throwIfAborted(signal);
         const finalBadge = await checkChatglmNetworkOffBadge(page);
         if (!finalBadge.isActive) {
-            const verifyOpened = await openChatglmNetworkSubmenu(page, clickTimeoutMs, meta).catch(() => ({ ok: false }));
+            const verifyOpened = await openChatglmNetworkSubmenu(page, clickTimeoutMs, meta).catch((err) => {
+                if (isClientAbortError(err, signal) || signal?.aborted) throw createClientAbortError();
+                return { ok: false };
+            });
             if (verifyOpened.ok) {
                 const confirmedChecked = await isChatglmNetworkOptionChecked(verifyOpened.closeOption);
                 const verifyClosed = await closeChatglmPopups(page, {
@@ -1387,6 +1467,10 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
             error: `[禁用联网搜索] 未能确认 ChatGLM 联网搜索已关闭 (${lastAttemptError || 'network-status-button 未进入关闭态'})`
         };
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            resetPageInteractionState(page, { keepCursorPos: true });
+            throw createClientAbortError();
+        }
         await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta }).catch(() => { });
         return { ok: false, error: `关闭 ChatGLM 联网搜索失败: ${e.message}` };
     }
@@ -1445,22 +1529,27 @@ async function isValidChatglmInputCandidate(cand) {
  */
 export async function resolveChatglmMessageInput(page, options = {}) {
     const timeout = Number.isFinite(options.timeout) ? options.timeout : TIMEOUTS.INPUT_WAIT;
+    const signal = options.signal || null;
+    throwIfAborted(signal);
     const startTime = Date.now();
 
     while (isPageAuthLocked(page)) {
+        throwIfAborted(signal);
         if (Date.now() - startTime >= timeout) break;
-        await sleep(300, 600);
+        await sleep(300, 600, signal);
     }
 
     const elapsed = Date.now() - startTime;
     const deadline = Date.now() + Math.max(timeout - elapsed, 1500);
 
     while (true) {
+        throwIfAborted(signal);
         if (page && typeof page.locator === 'function') {
             for (const sel of CHATGLM_INPUT_SELECTORS) {
                 const group = page.locator(sel);
                 const candidates = await enumerateLocatorCandidates(group, 10);
                 for (const cand of candidates) {
+                    throwIfAborted(signal);
                     if (await isValidChatglmInputCandidate(cand)) {
                         return cand;
                     }
@@ -1472,7 +1561,7 @@ export async function resolveChatglmMessageInput(page, options = {}) {
             if (blocking) throw new Error(blocking);
             throw new Error('未找到可用的 ChatGLM 对话输入框 (textarea.el-textarea__inner)');
         }
-        await sleep(120, 200);
+        await sleep(120, 200, signal);
     }
 }
 
@@ -1513,6 +1602,8 @@ function normalizePromptNewlines(s) {
  * 聚焦 ChatGLM 主输入框并拟人输入提示词（复用同一目标，校验焦点与内容完整，绝不记录 prompt 原文）
  */
 export async function focusChatglmMessageInput(page, prompt, meta = {}) {
+    const signal = meta?.signal || null;
+    throwIfAborted(signal);
     const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
         ? meta.controlClickTimeoutMs
         : CHATGLM_CONTROL_CLICK_TIMEOUT_MS;
@@ -1521,14 +1612,16 @@ export async function focusChatglmMessageInput(page, prompt, meta = {}) {
         : TIMEOUTS.INPUT_WAIT;
 
     const overlayRes = await closeChatglmPopups(page, { meta });
+    throwIfAborted(signal);
     if (!overlayRes.closed) {
         return { ok: false, error: '[聚焦 ChatGLM 输入框] 页面仍有未收起浮层遮挡输入框，已阻止输入与发送' };
     }
 
     let inputTarget;
     try {
-        inputTarget = await resolveChatglmMessageInput(page, { timeout: inputTimeoutMs });
+        inputTarget = await resolveChatglmMessageInput(page, { timeout: inputTimeoutMs, signal });
     } catch (e) {
+        if (isClientAbortError(e, signal)) throw createClientAbortError();
         return { ok: false, error: e.message };
     }
 
@@ -1541,12 +1634,15 @@ export async function focusChatglmMessageInput(page, prompt, meta = {}) {
             allowDomFallback: false,
             allowRetryOnUnchanged: false,
             verifyHit: true,
+            signal,
             meta
         });
     } catch (e) {
+        if (isClientAbortError(e, signal)) throw createClientAbortError();
         return { ok: false, error: e.message };
     }
 
+    throwIfAborted(signal);
     let focused = await isInputElementFocused(inputTarget);
     if (!focused && typeof inputTarget.focus === 'function') {
         await inputTarget.focus().catch(() => { });
@@ -1556,8 +1652,8 @@ export async function focusChatglmMessageInput(page, prompt, meta = {}) {
         return { ok: false, error: '[聚焦 ChatGLM 输入框] 聊天输入框未能获得焦点，已阻止输入与发送' };
     }
 
-    await humanType(page, inputTarget, prompt, { skipFocus: true });
-    await sleep(160, 280);
+    await humanType(page, inputTarget, prompt, { skipFocus: true, signal });
+    await sleep(160, 280, signal);
 
     const stillValid = await isValidChatglmInputCandidate(inputTarget);
     if (!stillValid) {
@@ -1582,6 +1678,8 @@ export async function focusChatglmMessageInput(page, prompt, meta = {}) {
  */
 export async function resolveChatglmSendButton(page, options = {}) {
     if (!page || typeof page.locator !== 'function') return null;
+    const signal = options.signal || null;
+    throwIfAborted(signal);
     const timeout = Number.isFinite(options.timeout) ? options.timeout : 3500;
     const deadline = Date.now() + Math.max(0, timeout);
 
@@ -1592,7 +1690,9 @@ export async function resolveChatglmSendButton(page, options = {}) {
         }
         if (typeof cand.getAttribute === 'function') {
             const cls = (await cand.getAttribute('class').catch(() => '')) || '';
-            if (/(?:^|\s)send-button--disabled(?:\s|$)/.test(cls)) return false;
+            if (/(?:^|\s)send-button--(?:disabled|stop)(?:\s|$)/.test(cls)) return false;
+            const ariaLabel = ((await cand.getAttribute('aria-label').catch(() => '')) || '').trim();
+            if (/停止|stop/i.test(ariaLabel)) return false;
             const disabledAttr = await cand.getAttribute('disabled').catch(() => null);
             const ariaDisabled = ((await cand.getAttribute('aria-disabled').catch(() => '')) || '').trim().toLowerCase();
             if (disabledAttr !== null || ariaDisabled === 'true') return false;
@@ -1600,7 +1700,9 @@ export async function resolveChatglmSendButton(page, options = {}) {
         if (typeof cand.evaluate === 'function') {
             const ok = await cand.evaluate((el) => {
                 if (!el || el.disabled) return false;
-                if (el.classList?.contains('send-button--disabled')) return false;
+                if (el.classList?.contains('send-button--disabled') || el.classList?.contains('send-button--stop')) return false;
+                const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+                if (/停止|stop/i.test(ariaLabel)) return false;
                 const aria = (el.getAttribute?.('aria-disabled') || '').toLowerCase();
                 if (aria === 'true') return false;
                 if (typeof getComputedStyle === 'function') {
@@ -1617,18 +1719,162 @@ export async function resolveChatglmSendButton(page, options = {}) {
     };
 
     while (true) {
+        throwIfAborted(signal);
         for (const sel of CHATGLM_SEND_BUTTON_SELECTORS) {
             const group = page.locator(sel);
             const candidates = await enumerateLocatorCandidates(group, 8);
             for (const cand of candidates) {
+                throwIfAborted(signal);
                 if (await isEnabledSendButton(cand)) {
                     return cand;
                 }
             }
         }
         if (Date.now() >= deadline) return null;
-        await sleep(100, 160);
+        await sleep(100, 160, signal);
     }
+}
+
+/**
+ * 严格判定候选元素是否为 ChatGLM 流式生成中的「停止生成」按钮（排除发送态、禁用态与语音按钮）
+ */
+async function isChatglmStopButtonActive(cand) {
+    if (!cand) return false;
+    if (!(await isLocatorClickableVisible(cand))) return false;
+    if (typeof cand.isDisabled === 'function' && await cand.isDisabled().catch(() => false)) {
+        return false;
+    }
+    if (typeof cand.getAttribute === 'function') {
+        const cls = (await cand.getAttribute('class').catch(() => '')) || '';
+        if (!/(?:^|\s)send-button--stop(?:\s|$)/.test(cls)) return false;
+        if (/(?:^|\s)send-button--disabled(?:\s|$)/.test(cls)) return false;
+        const ariaLabel = ((await cand.getAttribute('aria-label').catch(() => '')) || '').trim();
+        if (/^(?:发送|send|语音|voice)$/i.test(ariaLabel)) return false;
+    }
+    if (typeof cand.evaluate === 'function') {
+        const valid = await cand.evaluate((el) => {
+            if (!el || el.disabled) return false;
+            if (!el.classList?.contains('send-button--stop')) return false;
+            if (el.classList?.contains('send-button--disabled')) return false;
+            const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+            if (/^(?:发送|send|语音|voice)$/i.test(ariaLabel)) return false;
+            if (typeof getComputedStyle === 'function') {
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                    return false;
+                }
+            }
+            return true;
+        }).catch(() => false);
+        if (!valid) return false;
+    }
+    return true;
+}
+
+/**
+ * 查找当前可见且处于流式停止态的 ChatGLM「停止生成」按钮
+ */
+async function findActiveChatglmStopButton(page) {
+    if (!page || typeof page.locator !== 'function') return null;
+    for (const sel of CHATGLM_STOP_BUTTON_SELECTORS) {
+        const group = page.locator(sel);
+        const candidates = await enumerateLocatorCandidates(group, 4);
+        for (const cand of candidates) {
+            if (await isChatglmStopButtonActive(cand)) {
+                return cand;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * 客户端取消后在独立短预算内安全停止 ChatGLM 网页端流式生成：
+ * - 仅允许当前页面拥有者且本任务确已发送请求时执行；
+ * - 严格确认目标为 `button.send-button--stop` 且非发送/语音态，至多点击 1 次且绝不使用 Enter；
+ * - 短轮询确认停止态退出；若仍持续生成则隔离当前独占页面（绝不关闭共享浏览器/Context）。
+ * @param {import('playwright-core').Page} page
+ * @param {object} [options={}]
+ * @returns {Promise<{ attempted: boolean, clicked: boolean, stopped: boolean, isolated: boolean }>}
+ */
+export async function stopChatglmGeneration(page, options = {}) {
+    const {
+        budgetMs = 2200,
+        isPageOwner = () => true,
+        recreateIsolatedPage = null,
+        meta = {}
+    } = options;
+
+    if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+        return { attempted: false, clicked: false, stopped: true, isolated: false };
+    }
+    if (typeof isPageOwner === 'function' && !isPageOwner()) {
+        return { attempted: false, clicked: false, stopped: false, isolated: false };
+    }
+
+    const deadline = Date.now() + Math.max(400, budgetMs);
+    resetPageInteractionState(page, { keepCursorPos: true });
+
+    // 短窗口等待停止按钮出现（处理刚点击发送后按钮尚未切为 stop 态的瞬间）
+    let stopBtn = await findActiveChatglmStopButton(page);
+    const appearDeadline = Math.min(deadline, Date.now() + 650);
+    while (!stopBtn && Date.now() < appearDeadline) {
+        await sleep(80, 120);
+        stopBtn = await findActiveChatglmStopButton(page);
+    }
+
+    if (!stopBtn) {
+        return { attempted: true, clicked: false, stopped: true, isolated: false };
+    }
+
+    let clicked = false;
+    try {
+        // 最终点击前再次确认仍处于停止生成态（防止此时已结束切回发送按钮）
+        if (await isChatglmStopButtonActive(stopBtn)) {
+            const clickBudget = Math.max(400, Math.min(1200, deadline - Date.now()));
+            logger.info('适配器', '客户端已取消，正在点击 ChatGLM「停止生成」按钮...', meta);
+            await safeClick(page, stopBtn, {
+                bias: 'button',
+                waitStable: false,
+                timeout: clickBudget,
+                cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED,
+                verifyHit: true
+            });
+            clicked = true;
+        }
+    } catch (e) {
+        logger.debug('适配器', `点击 ChatGLM「停止生成」按钮异常（将继续复核停止态）: ${e.message}`, meta);
+    }
+
+    // 短轮询确认停止按钮消失（已退出流式生成态）
+    let stopped = !(await findActiveChatglmStopButton(page));
+    while (!stopped && Date.now() < deadline) {
+        await sleep(90, 140);
+        stopped = !(await findActiveChatglmStopButton(page));
+    }
+
+    if (stopped) {
+        resetPageInteractionState(page, { keepCursorPos: true });
+        logger.info('适配器', 'ChatGLM 网页端流式生成已确认停止', { ...meta, clicked });
+        return { attempted: true, clicked, stopped: true, isolated: false };
+    }
+
+    // 若网页仍卡在持续生成且无法通过按钮停止，仅隔离当前独占页面（绝不关闭共享 Browser/Context）
+    let isolated = false;
+    logger.warn('适配器', 'ChatGLM 停止按钮点击后仍处于生成态，执行独占页面安全隔离', meta);
+    if (typeof recreateIsolatedPage === 'function') {
+        try {
+            isolated = Boolean(await recreateIsolatedPage());
+        } catch {
+            isolated = false;
+        }
+    } else if (typeof page.goto === 'function') {
+        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 }).catch(() => { });
+        resetPageInteractionState(page);
+        isolated = true;
+    }
+
+    return { attempted: true, clicked, stopped: isolated, isolated };
 }
 
 /**
@@ -1741,16 +1987,22 @@ export async function extractChatglmReplyFromDom(page, options = {}) {
         prompt = '',
         knownThinking = '',
         skipDelay = false,
+        signal = options?.meta?.signal || null,
         meta = {}
     } = options;
 
     try {
+        throwIfAborted(signal);
         if (!skipDelay) {
-            await sleep(350, 600);
+            await sleep(350, 600, signal);
         }
+        throwIfAborted(signal);
         const snapshot = await collectChatglmDomSnapshot(page);
         return selectChatglmAnswerFromDomSnapshot(snapshot, { baseline, messageId, prompt, knownThinking });
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         logger.debug('适配器', `ChatGLM DOM 兜底提取失败: ${e.message}`, meta);
         return '';
     }
@@ -1829,6 +2081,11 @@ function resolveChatglmModelSpec(modelId, activeModels) {
  * @returns {Promise<{text?: string, reasoning?: string, error?: string, retryable?: boolean}>}
  */
 async function generate(context, prompt, imgPaths, modelId, meta = {}) {
+    const signal = meta?.signal || null;
+    if (signal?.aborted) {
+        return createClientAbortResult();
+    }
+
     if (Array.isArray(imgPaths) && imgPaths.length > 0) {
         return {
             error: 'ChatGLM 文本适配器暂不支持图片输入（imagePolicy=forbidden）',
@@ -1836,8 +2093,9 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         };
     }
 
-    const { page, config, modelScopeKey = null } = context;
+    const { page, config, modelScopeKey = null, recreateIsolatedPage = null } = context;
     const waitTimeout = config?.backend?.pool?.waitTimeout ?? 120000;
+    const isPageOwner = typeof meta?.isPageOwner === 'function' ? meta.isPageOwner : () => true;
 
     // 确保页面已绑定幂等的被动目录捕获监听器
     attachChatglmPageListener(page);
@@ -1847,12 +2105,29 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
     let routeAbortReason = null;
     let chatRequestObserved = false;
+    let sendInitiated = false;
+    let responseWaiter = null;
+
+    const onGenerateAbort = () => {
+        if (isPageOwner()) {
+            resetPageInteractionState(page, { keepCursorPos: true });
+        }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onGenerateAbort, { once: true });
+    }
 
     const routeMatcher = (url) => isChatglmAnyStreamUrl(url);
 
     const routeHandler = async (route) => {
         const request = route.request();
         const url = request.url();
+
+        if (signal?.aborted) {
+            routeAbortReason = 'client_aborted';
+            await route.abort('aborted').catch(() => { });
+            return;
+        }
 
         // 任何任务模式/旧版 Agent 流端点一律 fail-closed 拦截拒绝
         if (isChatglmBlockedTaskStreamUrl(url)) {
@@ -1892,6 +2167,12 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 return;
             }
 
+            if (signal?.aborted) {
+                routeAbortReason = 'client_aborted';
+                await route.abort('aborted').catch(() => { });
+                return;
+            }
+
             if (rewritten.modified) {
                 await route.continue({ postData: JSON.stringify(rewritten.payload) });
                 return;
@@ -1907,12 +2188,14 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     let routeRegistered = false;
 
     try {
+        throwIfAborted(signal);
         logger.info('适配器', '开启 ChatGLM 新会话...', meta);
-        await gotoWithCheck(page, TARGET_URL);
+        await gotoWithCheck(page, TARGET_URL, { signal });
 
         // 1. 等待首页输入框就绪并检测登录/验证码阻塞弹窗
         const inputWaitTimeout = Number.isFinite(meta?.inputTimeoutMs) ? meta.inputTimeoutMs : TIMEOUTS.INPUT_WAIT;
-        await resolveChatglmMessageInput(page, { timeout: inputWaitTimeout });
+        await resolveChatglmMessageInput(page, { timeout: inputWaitTimeout, signal });
+        throwIfAborted(signal);
         const preBlock = await detectChatglmBlockingDialog(page);
         if (preBlock) {
             logger.warn('适配器', preBlock, meta);
@@ -1920,6 +2203,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
 
         // 2. 强制确保处于「对话」模式（绝不允许停留在「任务」模式）
+        throwIfAborted(signal);
         const modeRes = await ensureChatglmChatMode(page, meta);
         if (!modeRes.ok) {
             logger.warn('适配器', modeRes.error, meta);
@@ -1927,6 +2211,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
 
         // 3. 选择目标模型与思考强度（切模后等待稳定、确认菜单关闭并重置 cursor 状态）
+        throwIfAborted(signal);
         if (modelConfig) {
             const selectRes = await selectChatglmModelAndEffort(page, modelConfig, meta);
             if (!selectRes.ok) {
@@ -1936,6 +2221,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
 
         // 4. 强制关闭内置联网搜索
+        throwIfAborted(signal);
         const searchRes = await ensureChatglmWebSearchDisabled(page, meta);
         if (!searchRes.ok) {
             logger.warn('适配器', searchRes.error, meta);
@@ -1943,6 +2229,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
 
         // 5. 聚焦主输入框并拟人输入提示词（复用同一目标，校验焦点与内容）
+        throwIfAborted(signal);
         logger.info('适配器', '输入提示词...', meta);
         const inputRes = await focusChatglmMessageInput(page, prompt, meta);
         if (!inputRes.ok) {
@@ -1952,66 +2239,73 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         const activeInput = inputRes.input;
 
         // 5.5 采集发送前 DOM 基线
+        throwIfAborted(signal);
         const domBaseline = await captureChatglmDomBaseline(page);
 
         // 6. 注册精确 fail-closed 路由拦截器（finally 精准解绑）
+        throwIfAborted(signal);
         if (typeof page.route === 'function') {
             await page.route(routeMatcher, routeHandler);
             routeRegistered = true;
         }
 
-        // 7. 启动 SSE 响应监听
-        let parsedResult = null;
-        const responsePromise = page.waitForResponse(async (response) => {
-            const url = response.url();
-            if (!isChatglmChatStreamUrl(url)) return false;
-            if (response.request().method() !== 'POST') return false;
-            chatRequestObserved = true;
-
-            const status = response.status();
-            if (status !== 200) {
-                parsedResult = {
-                    text: '',
-                    reasoning: '',
-                    isComplete: false,
-                    isTerminalError: true,
-                    finishStatus: `HTTP_${status}`,
-                    errorMessage: `HTTP_${status}`,
-                    conversationId: null,
-                    messageId: null,
-                    diagnostics: {
-                        isComplete: false,
-                        isTerminalError: true,
-                        finishStatus: `HTTP_${status}`,
-                        textLength: 0,
-                        reasoningLength: 0,
-                        domAttempted: false,
-                        domSucceeded: false,
-                        domTextLength: 0
-                    }
-                };
-                return true;
-            }
-
-            try {
-                const body = await response.text();
-                const parsed = parseChatglmSseBody(body);
-                if (parsed.isComplete || parsed.isTerminalError) {
-                    parsedResult = parsed;
-                    return true;
+        // 7. 启动可取消、带 operationToken 防晚到污染的 SSE 响应监听
+        responseWaiter = createAbortableResponseWaiter(page, {
+            timeout: waitTimeout,
+            signal,
+            match: (response) => {
+                const url = response.url();
+                if (!isChatglmChatStreamUrl(url)) return false;
+                return response.request().method() === 'POST';
+            },
+            onMatch: () => {
+                chatRequestObserved = true;
+            },
+            handle: async (response, { signal: waitSignal }) => {
+                const status = response.status();
+                if (status !== 200) {
+                    return {
+                        done: true,
+                        value: {
+                            text: '',
+                            reasoning: '',
+                            isComplete: false,
+                            isTerminalError: true,
+                            finishStatus: `HTTP_${status}`,
+                            errorMessage: `HTTP_${status}`,
+                            conversationId: null,
+                            messageId: null,
+                            diagnostics: {
+                                isComplete: false,
+                                isTerminalError: true,
+                                finishStatus: `HTTP_${status}`,
+                                textLength: 0,
+                                reasoningLength: 0,
+                                domAttempted: false,
+                                domSucceeded: false,
+                                domTextLength: 0
+                            }
+                        }
+                    };
                 }
-                parsedResult = parsed;
-                return true;
-            } catch (e) {
-                logger.debug('适配器', `读取 ChatGLM SSE 响应体失败: ${e.message}`, meta);
-                return false;
-            }
-        }, { timeout: waitTimeout });
-        responsePromise.catch(() => { });
 
-        // 8. 单次拟人发送动作（检查 send-button--disabled、可见性与未遮挡）
+                try {
+                    const body = await waitWithSignal(response.text(), waitSignal);
+                    const parsed = parseChatglmSseBody(body);
+                    return { done: true, value: parsed };
+                } catch (e) {
+                    if (isClientAbortError(e, waitSignal)) throw e;
+                    logger.debug('适配器', `读取 ChatGLM SSE 响应体失败: ${e.message}`, meta);
+                    return { done: false };
+                }
+            }
+        });
+
+        // 8. 单次拟人发送动作（检查 send-button--disabled/stop、可见性与未遮挡；发送前再次校验取消）
+        throwIfAborted(signal);
         const sendBtnWaitMs = Number.isFinite(meta?.sendButtonTimeoutMs) ? meta.sendButtonTimeoutMs : 3500;
-        const sendBtn = await resolveChatglmSendButton(page, { timeout: sendBtnWaitMs });
+        const sendBtn = await resolveChatglmSendButton(page, { timeout: sendBtnWaitMs, signal });
+        throwIfAborted(signal);
         if (sendBtn) {
             await clickChatglmControl(page, sendBtn, {
                 stage: '点击 ChatGLM 发送按钮',
@@ -2021,8 +2315,10 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 allowDomFallback: false,
                 allowRetryOnUnchanged: false,
                 verifyHit: true,
+                signal,
                 meta
             });
+            sendInitiated = true;
         } else {
             const hasOverlay = await hasVisibleChatglmPopup(page);
             const inputFocused = await isInputElementFocused(activeInput);
@@ -2032,12 +2328,17 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                     retryable: false
                 };
             }
+            throwIfAborted(signal);
             await page.keyboard.press('Enter');
+            sendInitiated = true;
         }
 
         // 8.5 发送后快速核查拦截中止与阻塞弹窗
-        await sleep(220, 360);
+        await sleep(220, 360, signal);
         if (routeAbortReason) {
+            if (routeAbortReason === 'client_aborted' || signal?.aborted) {
+                throw createClientAbortError();
+            }
             return {
                 error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
                 retryable: false
@@ -2052,9 +2353,13 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         logger.info('适配器', '等待 ChatGLM 生成结果...', meta);
 
         // 9. 等待响应完成
+        let parsedResult = null;
         try {
-            await responsePromise;
+            parsedResult = await responseWaiter.promise;
         } catch (e) {
+            if (isClientAbortError(e, signal) || signal?.aborted) {
+                throw createClientAbortError();
+            }
             if (routeAbortReason) {
                 return {
                     error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
@@ -2070,6 +2375,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             throw e;
         }
 
+        throwIfAborted(signal);
         if (routeAbortReason) {
             return {
                 error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
@@ -2101,6 +2407,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         const nativeToolAttempted = parsedResult.nativeToolAttempted === true;
 
         if (!textContent) {
+            throwIfAborted(signal);
             diagnostics.domAttempted = true;
             const domText = await extractChatglmReplyFromDom(page, {
                 baseline: domBaseline,
@@ -2110,6 +2417,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 skipDelay: meta?.skipDomFallbackDelay === true,
                 meta
             });
+            throwIfAborted(signal);
             if (domText) {
                 textContent = domText;
                 diagnostics.domSucceeded = true;
@@ -2148,11 +2456,33 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
         return result;
     } catch (err) {
+        if (isClientAbortError(err, signal) || signal?.aborted) {
+            responseWaiter?.dispose();
+            if (sendInitiated || chatRequestObserved) {
+                await stopChatglmGeneration(page, {
+                    isPageOwner,
+                    recreateIsolatedPage,
+                    meta
+                }).catch(() => { });
+            } else if (isPageOwner()) {
+                resetPageInteractionState(page, { keepCursorPos: true });
+            }
+            logger.info('适配器', 'ChatGLM 生成任务已响应客户端取消并完成清理', {
+                ...meta,
+                sendInitiated,
+                chatRequestObserved
+            });
+            return createClientAbortResult();
+        }
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
         logger.error('适配器', 'ChatGLM 生成任务失败', { ...meta, error: err.message });
         return { error: `生成任务失败: ${err.message}` };
     } finally {
+        responseWaiter?.dispose();
+        if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onGenerateAbort);
+        }
         if (routeRegistered && typeof page.unroute === 'function') {
             await page.unroute(routeMatcher, routeHandler).catch(() => { });
         }

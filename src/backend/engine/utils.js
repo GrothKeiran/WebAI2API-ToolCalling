@@ -24,6 +24,12 @@ import path from 'path';
 import { path as generateGhostPath } from 'ghost-cursor-playwright-port';
 import { logger } from '../../utils/logger.js';
 import { TIMEOUTS } from '../../utils/constants.js';
+import {
+    abortableSleep,
+    createClientAbortError,
+    isClientAbortError,
+    throwIfAborted
+} from '../../utils/abort.js';
 
 /**
  * 页面级鼠标交互状态（WeakMap 防止跨页面串扰与内存泄漏）
@@ -120,22 +126,38 @@ export function getPageInteractionSnapshot(page) {
  * @param {string} [errorMessage='CLICK_TIMEOUT']
  * @returns {Promise<T>}
  */
-async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOUT') {
+async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOUT', signal = null) {
+    throwIfAborted(signal);
     const budget = Math.max(1, Math.floor(ms));
     const promise = typeof promiseOrFactory === 'function' ? promiseOrFactory() : promiseOrFactory;
     if (promise && typeof promise.catch === 'function') {
         promise.catch(() => { });
     }
     let timerId;
+    let onAbort = null;
     try {
-        return await Promise.race([
+        const racers = [
             promise,
             new Promise((_, reject) => {
                 timerId = setTimeout(() => reject(new Error(errorMessage)), budget);
             })
-        ]);
+        ];
+        if (signal) {
+            racers.push(new Promise((_, reject) => {
+                if (signal.aborted) {
+                    reject(createClientAbortError());
+                    return;
+                }
+                onAbort = () => reject(createClientAbortError());
+                signal.addEventListener('abort', onAbort, { once: true });
+            }));
+        }
+        return await Promise.race(racers);
     } finally {
         clearTimeout(timerId);
+        if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort);
+        }
     }
 }
 
@@ -145,9 +167,11 @@ async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOU
  * @param {object} page
  * @param {number} deadline
  * @param {(state: { queue: Promise<void>, activeOperation: Promise<void>|null, cursorPos: { x: number, y: number }, generation: number }, isStale: () => boolean) => Promise<T>} taskFn
+ * @param {AbortSignal|null} [signal=null]
  * @returns {Promise<T>}
  */
-async function runSerializedPageInteraction(page, deadline, taskFn) {
+async function runSerializedPageInteraction(page, deadline, taskFn, signal = null) {
+    throwIfAborted(signal);
     if (!page || typeof page !== 'object') {
         return await taskFn(
             { queue: Promise.resolve(), activeOperation: null, cursorPos: { x: 0, y: 0 }, generation: 0 },
@@ -167,7 +191,8 @@ async function runSerializedPageInteraction(page, deadline, taskFn) {
         if (waitRemaining <= 0) {
             throw new Error('CLICK_TIMEOUT');
         }
-        await runWithTimeout(() => prev.catch(() => { }), waitRemaining, 'CLICK_TIMEOUT');
+        await runWithTimeout(() => prev.catch(() => { }), waitRemaining, 'CLICK_TIMEOUT', signal);
+        throwIfAborted(signal);
         if (Date.now() >= deadline) {
             throw new Error('CLICK_TIMEOUT');
         }
@@ -195,13 +220,18 @@ export function random(min, max) {
 }
 
 /**
- * 随机休眠一段时间
+ * 随机休眠一段时间（可选响应 AbortSignal 立即中断）
  * @param {number} min - 最小毫秒数
  * @param {number} max - 最大毫秒数
+ * @param {AbortSignal|null} [signal=null] - 可选取消信号
  * @returns {Promise<void>}
  */
-export function sleep(min, max) {
-    return new Promise(r => setTimeout(r, Math.floor(random(min, max))));
+export function sleep(min, max, signal = null) {
+    const ms = Math.floor(random(min, max));
+    if (signal) {
+        return abortableSleep(ms, signal);
+    }
+    return new Promise(r => setTimeout(r, ms));
 }
 
 /**
@@ -1135,8 +1165,10 @@ async function moveCursorHumanized(page, state, destination, {
     viewport,
     maxPoints = 36,
     pathStyle = 'default',
-    corridor = null
+    corridor = null,
+    signal = null
 }) {
+    throwIfAborted(signal);
     const vw = Number.isFinite(viewport?.width) && viewport.width > 0 ? viewport.width : 1280;
     const vh = Number.isFinite(viewport?.height) && viewport.height > 0 ? viewport.height : 720;
     const safeStart = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
@@ -1153,6 +1185,7 @@ async function moveCursorHumanized(page, state, destination, {
 
     if (typeof page?.mouse?.move === 'function') {
         for (const pt of points) {
+            throwIfAborted(signal);
             if (isAborted() || isStale() || Date.now() >= deadline) {
                 throw new Error('CLICK_TIMEOUT');
             }
@@ -1169,7 +1202,8 @@ async function moveCursorHumanized(page, state, destination, {
             await runWithTimeout(
                 () => page.mouse.move(pt.x, pt.y),
                 Math.min(stepRemaining, 2500),
-                'CLICK_TIMEOUT'
+                'CLICK_TIMEOUT',
+                signal
             );
             state.cursorPos = { x: pt.x, y: pt.y };
         }
@@ -1178,6 +1212,7 @@ async function moveCursorHumanized(page, state, destination, {
 
     // 兼容未提供 page.mouse.move 的轻量 mock
     if (typeof page?.cursor?.moveTo === 'function') {
+        throwIfAborted(signal);
         const remaining = deadline - Date.now();
         if (isAborted() || isStale() || remaining <= 0) {
             throw new Error('CLICK_TIMEOUT');
@@ -1185,7 +1220,8 @@ async function moveCursorHumanized(page, state, destination, {
         await runWithTimeout(
             () => page.cursor.moveTo(dest, { moveSpeed: cursorSpeed }),
             remaining,
-            'CLICK_TIMEOUT'
+            'CLICK_TIMEOUT',
+            signal
         );
         state.cursorPos = { x: dest.x, y: dest.y };
     }
@@ -1206,6 +1242,9 @@ async function moveCursorHumanized(page, state, destination, {
  * @returns {Promise<void>}
  */
 export async function safeClick(page, target, options = {}) {
+    const signal = options.signal || null;
+    throwIfAborted(signal);
+
     const clickCount = options.clickCount || 1;
     const waitStable = options.waitStable !== false; // 默认 true
     const verifyHit = options.verifyHit === true;
@@ -1224,10 +1263,11 @@ export async function safeClick(page, target, options = {}) {
     const deadline = Date.now() + timeout;
 
     let aborted = false;
-    const isAborted = () => aborted || Date.now() >= deadline;
+    const isAborted = () => aborted || Boolean(signal?.aborted) || Date.now() >= deadline;
 
     try {
         await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
+            throwIfAborted(signal);
             if (isAborted() || isStale()) throw new Error('CLICK_TIMEOUT');
             if (typeof page?.isClosed === 'function' && page.isClosed()) {
                 throw new Error('PAGE_CLOSED');
@@ -1238,15 +1278,18 @@ export async function safeClick(page, target, options = {}) {
 
             // 1. 有界解析元素句柄
             let el = await resolveClickElement(page, target, deadline - Date.now());
+            throwIfAborted(signal);
             if (isAborted()) throw new Error('CLICK_TIMEOUT');
             logger.debug('浏览器', `[safeClick] 已找到 ${logKey}`);
 
             // 2. 获取真实视口并仅在必要时执行有界滚动
             const viewport = await getRealViewport(page);
+            throwIfAborted(signal);
             if (isAborted()) throw new Error('CLICK_TIMEOUT');
 
             let viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
             el = viewState.el;
+            throwIfAborted(signal);
             if (isAborted()) throw new Error('CLICK_TIMEOUT');
 
             // 3. 如果开启了布局稳定等待，执行有界等稳并在 Locator 场景下重新解析与测量
@@ -1255,6 +1298,7 @@ export async function safeClick(page, target, options = {}) {
                 if (stableRem <= 0) throw new Error('CLICK_TIMEOUT');
                 logger.debug('浏览器', `[safeClick] 等待元素稳定...`);
                 await waitForElementStable(el, 12, Math.min(stableRem, 1400));
+                throwIfAborted(signal);
                 if (isAborted()) throw new Error('CLICK_TIMEOUT');
                 logger.debug('浏览器', `[safeClick] 元素已稳定`);
 
@@ -1266,6 +1310,7 @@ export async function safeClick(page, target, options = {}) {
                 }
                 viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
                 el = viewState.el;
+                throwIfAborted(signal);
                 if (isAborted()) throw new Error('CLICK_TIMEOUT');
             }
 
@@ -1290,6 +1335,7 @@ export async function safeClick(page, target, options = {}) {
                     verifyHit,
                     deadline
                 });
+                throwIfAborted(signal);
                 if (isAborted()) throw new Error('CLICK_TIMEOUT');
                 logger.debug('浏览器', `[safeClick] 拟人移动鼠标到 (${pt.x.toFixed(0)}, ${pt.y.toFixed(0)}) [style=${pathStyle}]...`);
                 await moveCursorHumanized(page, state, pt, {
@@ -1299,8 +1345,10 @@ export async function safeClick(page, target, options = {}) {
                     isStale,
                     viewport,
                     pathStyle,
-                    corridor
+                    corridor,
+                    signal
                 });
+                throwIfAborted(signal);
                 if (isAborted() || isStale()) throw new Error('CLICK_TIMEOUT');
                 if (typeof page?.isClosed === 'function' && page.isClosed()) {
                     throw new Error('PAGE_CLOSED');
@@ -1309,6 +1357,7 @@ export async function safeClick(page, target, options = {}) {
                 // 关键保护（特别是悬停二级菜单）：移动完成后、鼠标按下前再次确认目标仍存在且坐标仍命中，
                 // 防止移动途中子菜单关闭导致误点底层其他按钮
                 if (verifyHit || pathStyle === 'submenu') {
+                    throwIfAborted(signal);
                     const postRem = deadline - Date.now();
                     if (postRem <= 0) throw new Error('CLICK_TIMEOUT');
                     let postEl = el;
@@ -1316,14 +1365,17 @@ export async function safeClick(page, target, options = {}) {
                         try {
                             postEl = await resolveClickElement(page, target, Math.min(postRem, 800));
                         } catch {
+                            throwIfAborted(signal);
                             throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标已消失');
                         }
                     }
+                    throwIfAborted(signal);
                     if (typeof postEl?.boundingBox === 'function') {
                         const postBox = await runWithTimeout(
                             () => postEl.boundingBox(),
                             Math.min(Math.max(1, deadline - Date.now()), 800),
-                            'CLICK_TIMEOUT'
+                            'CLICK_TIMEOUT',
+                            signal
                         );
                         if (!postBox || !(postBox.width > 0 && postBox.height > 0)) {
                             throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标不可见或尺寸为零');
@@ -1333,7 +1385,9 @@ export async function safeClick(page, target, options = {}) {
                             throw new Error('TARGET_MOVED: 鼠标移动完成后目标位置已变化');
                         }
                     }
+                    throwIfAborted(signal);
                     const postHit = await checkClickPointHit(postEl, pt.x, pt.y, Math.min(Math.max(1, deadline - Date.now()), 600));
+                    throwIfAborted(signal);
                     if (!postHit.ok || (pathStyle === 'submenu' && postHit.skipped)) {
                         if (pathStyle === 'submenu' && postHit.skipped) {
                             throw new Error('TARGET_OCCLUDED: 无法确认子菜单目标命中');
@@ -1345,7 +1399,8 @@ export async function safeClick(page, target, options = {}) {
                     }
                 }
 
-                // 实际点击前再次校验取消、generation 失效、超时与页面关闭，防止异步复验期间状态失效导致旧操作误点
+                // 实际点击前再次校验客户端取消、generation 失效、超时与页面关闭，防止异步复验期间状态失效导致旧操作误点
+                throwIfAborted(signal);
                 if (isAborted() || isStale() || Date.now() >= deadline) {
                     throw new Error('CLICK_TIMEOUT');
                 }
@@ -1359,7 +1414,8 @@ export async function safeClick(page, target, options = {}) {
                 await runWithTimeout(
                     () => page.mouse.click(pt.x, pt.y, { clickCount }),
                     Math.min(clickRem, 2500),
-                    'CLICK_TIMEOUT'
+                    'CLICK_TIMEOUT',
+                    signal
                 );
                 state.cursorPos = sanitizeCursorPos(pt, state.cursorPos);
                 return;
@@ -1374,6 +1430,7 @@ export async function safeClick(page, target, options = {}) {
                     deadline
                 });
             }
+            throwIfAborted(signal);
             if (isAborted()) throw new Error('CLICK_TIMEOUT');
             const clickRem = deadline - Date.now();
             if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
@@ -1383,11 +1440,15 @@ export async function safeClick(page, target, options = {}) {
             await runWithTimeout(
                 () => el.click({ clickCount, force: true, timeout: clickRem }),
                 clickRem,
-                'CLICK_TIMEOUT'
+                'CLICK_TIMEOUT',
+                signal
             );
-        });
+        }, signal);
     } catch (err) {
         aborted = true;
+        if (isClientAbortError(err, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         throw new Error(`点击操作失败 (${selector}): ${err.message}`);
     } finally {
         aborted = true;
@@ -1402,6 +1463,9 @@ export async function safeClick(page, target, options = {}) {
  * @returns {Promise<void>}
  */
 export async function safeHover(page, target, options = {}) {
+    const signal = options.signal || null;
+    throwIfAborted(signal);
+
     const useGhostCursor = page?._humanizeCursorMode === true
         && (Boolean(page?.cursor) || typeof page?.mouse?.move === 'function');
     const cursorSpeed = options.cursorSpeed ?? 45;
@@ -1409,35 +1473,46 @@ export async function safeHover(page, target, options = {}) {
     const timeout = useGhostCursor ? baseTimeout + Math.ceil(50000 / cursorSpeed) : baseTimeout;
     const deadline = Date.now() + timeout;
     let aborted = false;
-    const isAborted = () => aborted || Date.now() >= deadline;
+    const isAborted = () => aborted || Boolean(signal?.aborted) || Date.now() >= deadline;
 
     try {
         await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
+            throwIfAborted(signal);
             const el = await resolveClickElement(page, target, deadline - Date.now());
+            throwIfAborted(signal);
             const viewport = await getRealViewport(page);
             const viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
+            throwIfAborted(signal);
             if (useGhostCursor && viewState.visibleRect) {
                 const pt = await resolveClickPoint(viewState.el, viewState.visibleRect, viewport, {
                     bias: options.bias || 'center',
                     verifyHit: options.verifyHit === true,
                     deadline
                 });
+                throwIfAborted(signal);
                 await moveCursorHumanized(page, state, pt, {
                     cursorSpeed,
                     deadline,
                     isAborted,
                     isStale,
-                    viewport
+                    viewport,
+                    signal
                 });
                 return;
             }
             const rem = Math.max(1, deadline - Date.now());
             if (typeof viewState.el?.hover === 'function') {
-                await runWithTimeout(() => viewState.el.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT');
+                await runWithTimeout(() => viewState.el.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT', signal);
             } else if (typeof target?.hover === 'function') {
-                await runWithTimeout(() => target.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT');
+                await runWithTimeout(() => target.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT', signal);
             }
-        });
+        }, signal);
+    } catch (err) {
+        aborted = true;
+        if (isClientAbortError(err, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
+        throw err;
     } finally {
         aborted = true;
     }
@@ -1454,24 +1529,31 @@ export async function safeHover(page, target, options = {}) {
  * @param {number} [options.deltaY=0] - 垂直滚动距离 (正值向下)
  * @param {string} [options.bias='random'] - 偏移偏好: 'input' 或 'random'
  * @param {number} [options.timeout=15000] - 超时时间 (毫秒)
+ * @param {AbortSignal|null} [options.signal=null] - 客户端取消信号
  * @returns {Promise<void>}
  */
 export async function safeScroll(page, target, options = {}) {
+    const signal = options.signal || null;
+    throwIfAborted(signal);
+
     const timeout = options.timeout || 15000;
     const deadline = Date.now() + timeout;
     const deltaX = options.deltaX || 0;
     const deltaY = options.deltaY || 0;
     let aborted = false;
-    const isAborted = () => aborted || Date.now() >= deadline;
+    const isAborted = () => aborted || Boolean(signal?.aborted) || Date.now() >= deadline;
 
     try {
         await runSerializedPageInteraction(page, deadline, async (state, isStale) => {
+            throwIfAborted(signal);
             const el = await resolveClickElement(page, target, deadline - Date.now());
+            throwIfAborted(signal);
             const viewport = await getRealViewport(page);
             const box = typeof el.boundingBox === 'function'
-                ? await runWithTimeout(() => el.boundingBox(), Math.min(deadline - Date.now(), 1500), 'CLICK_TIMEOUT')
+                ? await runWithTimeout(() => el.boundingBox(), Math.min(deadline - Date.now(), 1500), 'CLICK_TIMEOUT', signal)
                 : null;
             const visibleRect = getVisibleClickRect(box, viewport);
+            throwIfAborted(signal);
 
             // 使用可取消拟人鼠标移动后滚轮滚动（严禁调用 CDP 依赖的 page.cursor.move(el)）
             if (page?._humanizeCursorMode === true && (page?.cursor || typeof page?.mouse?.move === 'function') && visibleRect) {
@@ -1485,12 +1567,15 @@ export async function safeScroll(page, target, options = {}) {
                     deadline,
                     isAborted,
                     isStale,
-                    viewport
+                    viewport,
+                    signal
                 });
+                throwIfAborted(signal);
                 await runWithTimeout(
                     () => page.mouse.wheel(deltaX, deltaY),
                     Math.min(Math.max(1, deadline - Date.now()), 2500),
-                    'CLICK_TIMEOUT'
+                    'CLICK_TIMEOUT',
+                    signal
                 );
                 return;
             }
@@ -1502,16 +1587,21 @@ export async function safeScroll(page, target, options = {}) {
             // 降级逻辑: 直接在元素上 hover 并滚动
             if (typeof el.hover === 'function') {
                 const rem = Math.max(1, deadline - Date.now());
-                await runWithTimeout(() => el.hover({ timeout: rem }), rem + 100, 'CLICK_TIMEOUT');
+                await runWithTimeout(() => el.hover({ timeout: rem }), rem + 100, 'CLICK_TIMEOUT', signal);
             }
+            throwIfAborted(signal);
             await runWithTimeout(
                 () => page.mouse.wheel(deltaX, deltaY),
                 Math.min(Math.max(1, deadline - Date.now()), 2500),
-                'CLICK_TIMEOUT'
+                'CLICK_TIMEOUT',
+                signal
             );
-        });
+        }, signal);
     } catch (err) {
         aborted = true;
+        if (isClientAbortError(err, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         throw err;
     } finally {
         aborted = true;
@@ -1519,17 +1609,19 @@ export async function safeScroll(page, target, options = {}) {
 }
 
 /**
- * 模拟人类键盘输入
+ * 模拟人类键盘输入（支持 AbortSignal 在任意击键/停顿/粘贴节点立即中止）
  * 支持 CSS selector 和 ElementHandle 两种输入
  * @param {import('playwright-core').Page} page - Playwright 页面对象
  * @param {string|import('playwright-core').ElementHandle|null} target - CSS 选择器、元素句柄，或 null（需配合 skipFocus 使用）
  * @param {string} text - 要输入的文本
  * @param {object} [options] - 可选配置
  * @param {boolean} [options.skipFocus=false] - 跳过元素定位和 focus，直接输入（适用于已获得焦点的场景）
+ * @param {AbortSignal|null} [options.signal=null] - 客户端取消信号
  * @returns {Promise<void>}
  */
 export async function humanType(page, target, text, options = {}) {
-    const { skipFocus = false } = options;
+    const { skipFocus = false, signal = null } = options;
+    throwIfAborted(signal);
 
     // 如果不跳过 focus，需要定位并聚焦元素
     if (!skipFocus) {
@@ -1544,13 +1636,17 @@ export async function humanType(page, target, text, options = {}) {
             if (!el) throw new Error(`Element handle invalid`);
         }
 
+        throwIfAborted(signal);
         await el.focus();
     }
+
+    throwIfAborted(signal);
 
     // 智能输入策略
     if (text.length < 50) {
         // 短文本: 保持拟人化逐字输入
         for (let i = 0; i < text.length; i++) {
+            throwIfAborted(signal);
             const char = text[i];
             const nextChar = text[i + 1];
 
@@ -1561,26 +1657,29 @@ export async function humanType(page, target, text, options = {}) {
                 await page.keyboard.press('Enter');
                 await page.keyboard.up('Shift');
                 i++; // 跳过 \n
-                await sleep(30, 100);
+                await sleep(30, 100, signal);
                 continue;
             } else if (char === '\n' || char === '\r') {
                 // Unix/Mac 换行符 (\n 或 \r)
                 await page.keyboard.down('Shift');
                 await page.keyboard.press('Enter');
                 await page.keyboard.up('Shift');
-                await sleep(30, 100);
+                await sleep(30, 100, signal);
                 continue;
             }
 
             // 模拟错字 (5% 概率)
             if (Math.random() < 0.05) {
+                throwIfAborted(signal);
                 await page.keyboard.type('x', { delay: random(50, 150) });
-                await sleep(100, 300);
+                await sleep(100, 300, signal);
+                throwIfAborted(signal);
                 await page.keyboard.press('Backspace', { delay: random(50, 100) });
             }
+            throwIfAborted(signal);
             await page.keyboard.type(char, { delay: random(30, 100) });
             // 随机击键间隔
-            await sleep(30, 100);
+            await sleep(30, 100, signal);
         }
     } else {
         // 长文本: 假装打字 -> 停顿 -> 粘贴
@@ -1589,6 +1688,7 @@ export async function humanType(page, target, text, options = {}) {
 
         // 1. 假装打字几个字符 (需要处理换行符，避免触发发送)
         for (let i = 0; i < fakeText.length; i++) {
+            throwIfAborted(signal);
             const char = fakeText[i];
             const nextChar = fakeText[i + 1];
 
@@ -1598,13 +1698,13 @@ export async function humanType(page, target, text, options = {}) {
                 await page.keyboard.press('Enter');
                 await page.keyboard.up('Shift');
                 i++; // 跳过 \n
-                await sleep(30, 100);
+                await sleep(30, 100, signal);
                 continue;
             } else if (char === '\n' || char === '\r') {
                 await page.keyboard.down('Shift');
                 await page.keyboard.press('Enter');
                 await page.keyboard.up('Shift');
-                await sleep(30, 100);
+                await sleep(30, 100, signal);
                 continue;
             }
 
@@ -1612,16 +1712,19 @@ export async function humanType(page, target, text, options = {}) {
         }
 
         // 2. 停顿思考
-        await sleep(500, 1000);
+        await sleep(500, 1000, signal);
+        throwIfAborted(signal);
 
         // 3. 全选删除 (macOS 使用 Meta/Command, Windows/Linux 使用 Control)
         const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
         await page.keyboard.down(modifierKey);
         await page.keyboard.press('A');
         await page.keyboard.up(modifierKey);
-        await sleep(100, 300);
+        await sleep(100, 300, signal);
+        throwIfAborted(signal);
         await page.keyboard.press('Backspace');
-        await sleep(100, 300);
+        await sleep(100, 300, signal);
+        throwIfAborted(signal);
 
         // 4. 瞬间粘贴全部文本 (始终使用已获取的 ElementHandle，支持 Shadow DOM)
         await page.evaluate((content) => {
@@ -1684,15 +1787,19 @@ async function findAllFileInputs(page) {
  */
 export async function pasteImages(page, target, filePaths, options = {}, meta = {}) {
     if (!filePaths || filePaths.length === 0) return;
+    const signal = options.signal || meta?.signal || null;
+    throwIfAborted(signal);
     logger.info('浏览器', `正在处理 ${filePaths.length} 张图片...`, meta);
 
     // 1. 拟人化: 先点击一下目标区域 (让后台看起来像是用户聚焦了输入框)
-    await safeClick(page, target, { bias: 'input' });
-    await sleep(300, 500);
+    await safeClick(page, target, { bias: 'input', signal });
+    await sleep(300, 500, signal);
 
     try {
+        throwIfAborted(signal);
         logger.debug('浏览器', '正在深度扫描文件上传控件...');
         const fileInputs = await findAllFileInputs(page);
+        throwIfAborted(signal);
 
         if (fileInputs.length === 0) {
             throw new Error('未找到任何 input[type="file"] 控件,无法上传');
@@ -1705,6 +1812,7 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
         let uploaded = false;
 
         for (const handle of fileInputs) {
+            throwIfAborted(signal);
             try {
                 // 检查元素是否连接在 DOM 上
                 const isConnected = await handle.evaluate(el => el.isConnected);
@@ -1716,6 +1824,7 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
                 logger.debug('浏览器', '已通过原生控件提交图片');
                 break; // 只要有一个成功就停止
             } catch (e) {
+                if (isClientAbortError(e, signal)) throw e;
                 // 忽略不可操作的 input (比如被禁用的)
                 logger.debug('浏览器', `跳过不可用的文件输入框: ${e.message}`);
             }
@@ -1730,7 +1839,8 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
             const expectedUploads = filePaths.length;
             let validatedCount = 0;
 
-            const uploadPromise = new Promise((resolve) => {
+            const uploadPromise = new Promise((resolve, reject) => {
+                let onAbort = null;
                 const timeout = setTimeout(() => {
                     cleanup();
                     logger.warn('浏览器', `图片上传等待超时 (已确认: ${validatedCount}/${expectedUploads})`, meta);
@@ -1751,7 +1861,23 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
                 const cleanup = () => {
                     clearTimeout(timeout);
                     page.off('response', onResponse);
+                    if (signal && onAbort) {
+                        signal.removeEventListener('abort', onAbort);
+                    }
                 };
+
+                if (signal) {
+                    if (signal.aborted) {
+                        cleanup();
+                        reject(createClientAbortError());
+                        return;
+                    }
+                    onAbort = () => {
+                        cleanup();
+                        reject(createClientAbortError());
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
 
                 page.on('response', onResponse);
             });
@@ -1762,10 +1888,13 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
         } else {
             // 默认行为: 等待上传预览出现
             logger.info('浏览器', `已提交图片, 等待预览生成...`, meta);
-            await sleep(500, 1000);
+            await sleep(500, 1000, signal);
         }
 
     } catch (e) {
+        if (isClientAbortError(e, signal)) {
+            throw createClientAbortError();
+        }
         logger.error('浏览器', `上传失败: ${e.message}`);
         throw e;
     }
@@ -1780,11 +1909,15 @@ export async function pasteImages(page, target, filePaths, options = {}, meta = 
  * @param {Function} [options.uploadValidator] - 自定义上传确认回调函数, 接收 response 参数，返回 true 表示该响应代表一次成功上传
  * @param {number} [options.timeout=60000] - 上传超时时间 (毫秒)
  * @param {string} [options.clickAction='click'] - 点击动作: 'click' 或 'dblclick'
+ * @param {AbortSignal|null} [options.signal=null] - 客户端取消信号
  * @param {Object} [meta] - 元数据 (用于日志)
  * @returns {Promise<void>}
  */
 export async function uploadFilesViaChooser(page, triggerTarget, filePaths, options = {}, meta = {}) {
     if (!filePaths || filePaths.length === 0) return;
+
+    const signal = options.signal || meta?.signal || null;
+    throwIfAborted(signal);
 
     const timeout = options.timeout || 60000;
     const clickAction = options.clickAction || 'click';
@@ -1793,14 +1926,16 @@ export async function uploadFilesViaChooser(page, triggerTarget, filePaths, opti
 
     logger.info('浏览器', `正在处理 ${filePaths.length} 张图片 (filechooser 模式)...`, meta);
 
+    let cleanupUpload = () => { };
     // 设置上传确认监听
-    const uploadPromise = new Promise((resolve) => {
+    const uploadPromise = new Promise((resolve, reject) => {
         if (!options.uploadValidator) {
             // 无验证器，直接 resolve
             resolve();
             return;
         }
 
+        let onAbort = null;
         const timeoutId = setTimeout(() => {
             cleanup();
             logger.warn('浏览器', `图片上传等待超时 (已确认: ${uploadedCount}/${expectedUploads})`, meta);
@@ -1821,37 +1956,64 @@ export async function uploadFilesViaChooser(page, triggerTarget, filePaths, opti
         const cleanup = () => {
             clearTimeout(timeoutId);
             page.off('response', onResponse);
+            if (signal && onAbort) {
+                signal.removeEventListener('abort', onAbort);
+            }
         };
+        cleanupUpload = cleanup;
+
+        if (signal) {
+            if (signal.aborted) {
+                cleanup();
+                reject(createClientAbortError());
+                return;
+            }
+            onAbort = () => {
+                cleanup();
+                reject(createClientAbortError());
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
 
         page.on('response', onResponse);
     });
+    uploadPromise.catch(() => { });
 
     // 设置等待 filechooser 事件（在点击之前，带超时保护）
     const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 30000 });
+    fileChooserPromise.catch(() => { });
 
-    // 点击触发按钮（支持单击或双击）
-    const clickCount = clickAction === 'dblclick' ? 2 : 1;
-    await safeClick(page, triggerTarget, { bias: 'button', clickCount });
-
-    // 等待 filechooser 事件并设置文件（带异常保护）
-    let fileChooser;
     try {
-        fileChooser = await fileChooserPromise;
-    } catch (e) {
-        // filechooser 超时通常意味着点击没有触发文件选择器
-        // 抛出可识别的错误让上层决定是否重试
-        const error = new Error(`文件选择器等待超时: ${e.message}`);
-        error.code = 'UPLOAD_FILECHOOSER_TIMEOUT';
-        throw error;
-    }
+        // 点击触发按钮（支持单击或双击）
+        const clickCount = clickAction === 'dblclick' ? 2 : 1;
+        await safeClick(page, triggerTarget, { bias: 'button', clickCount, signal });
 
-    await fileChooser.setFiles(filePaths);
-    logger.debug('浏览器', '已通过 filechooser 提交文件');
+        // 等待 filechooser 事件并设置文件（带异常与取消保护）
+        let fileChooser;
+        try {
+            fileChooser = await runWithTimeout(() => fileChooserPromise, 30000, 'UPLOAD_FILECHOOSER_TIMEOUT', signal);
+        } catch (e) {
+            if (isClientAbortError(e, signal)) {
+                throw createClientAbortError();
+            }
+            // filechooser 超时通常意味着点击没有触发文件选择器
+            // 抛出可识别的错误让上层决定是否重试
+            const error = new Error(`文件选择器等待超时: ${e.message}`);
+            error.code = 'UPLOAD_FILECHOOSER_TIMEOUT';
+            throw error;
+        }
 
-    // 等待上传完成（如果有验证器）
-    if (options.uploadValidator) {
-        await uploadPromise;
-        logger.info('浏览器', '所有图片上传完成', meta);
+        throwIfAborted(signal);
+        await fileChooser.setFiles(filePaths);
+        logger.debug('浏览器', '已通过 filechooser 提交文件');
+
+        // 等待上传完成（如果有验证器）
+        if (options.uploadValidator) {
+            await uploadPromise;
+            logger.info('浏览器', '所有图片上传完成', meta);
+        }
+    } finally {
+        cleanupUpload();
     }
 }
 

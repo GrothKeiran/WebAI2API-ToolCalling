@@ -9,6 +9,12 @@ import { initBrowserBase, createCursor } from '../engine/launcher.js';
 import { resetPageInteractionState } from '../engine/utils.js';
 import { registry } from '../registry.js';
 import { tryGotoWithCheck } from '../utils/page.js';
+import {
+    createClientAbortError,
+    createClientAbortResult,
+    isClientAbortError,
+    isClientAbortResult
+} from '../../utils/abort.js';
 
 /**
  * Worker 类 - 封装单个浏览器实例
@@ -38,6 +44,10 @@ export class Worker {
         this.page = null;
         this.busyCount = 0;
         this.initialized = false;
+
+        // 单页面独占执行锁与当前拥有者 operation token（防止并发任务操作同一页面或等待任务取消误伤当前拥有者）
+        this._activePageOwner = null;
+        this._pageLockWaiters = [];
 
         // 浏览器所有权（用于共享浏览器场景的协调重启）
         this._isBrowserOwner = false;  // 是否是浏览器的所有者（负责重启）
@@ -486,10 +496,93 @@ export class Worker {
     }
 
     /**
+     * 获取当前 Worker 单页面的独占执行权（FIFO 可取消锁）
+     * - 仅允许当前页面拥有者执行浏览器操作与停止生成；
+     * - 等待锁的任务若被客户端取消，立即从等待队列移除并抛出 CLIENT_ABORTED，绝不影响当前页面拥有者。
+     * @private
+     * @param {AbortSignal|null} [signal]
+     * @returns {Promise<{ token: symbol, release: () => void }>}
+     */
+    async _acquirePageExecutionLock(signal = null) {
+        if (signal?.aborted) {
+            throw createClientAbortError();
+        }
+
+        const grant = () => {
+            const token = Symbol(`worker-page-op:${this.name}`);
+            this._activePageOwner = token;
+            let released = false;
+            const release = () => {
+                if (released) return;
+                released = true;
+                if (this._activePageOwner === token) {
+                    this._activePageOwner = null;
+                }
+                while (this._pageLockWaiters.length > 0) {
+                    const next = this._pageLockWaiters.shift();
+                    if (next.settled) continue;
+                    if (next.signal?.aborted) {
+                        next.cleanup();
+                        next.settled = true;
+                        next.reject(createClientAbortError());
+                        continue;
+                    }
+                    next.cleanup();
+                    next.settled = true;
+                    next.resolve(grant());
+                    return;
+                }
+            };
+            return { token, release };
+        };
+
+        if (this._activePageOwner === null) {
+            return grant();
+        }
+
+        return await new Promise((resolve, reject) => {
+            const waiter = {
+                signal,
+                resolve,
+                reject,
+                settled: false,
+                onAbort: null,
+                cleanup() {
+                    if (this.signal && this.onAbort) {
+                        this.signal.removeEventListener('abort', this.onAbort);
+                        this.onAbort = null;
+                    }
+                }
+            };
+
+            if (signal) {
+                waiter.onAbort = () => {
+                    if (waiter.settled) return;
+                    waiter.settled = true;
+                    waiter.cleanup();
+                    const idx = this._pageLockWaiters.indexOf(waiter);
+                    if (idx !== -1) {
+                        this._pageLockWaiters.splice(idx, 1);
+                    }
+                    reject(createClientAbortError());
+                };
+                signal.addEventListener('abort', waiter.onAbort, { once: true });
+            }
+
+            this._pageLockWaiters.push(waiter);
+        });
+    }
+
+    /**
      * Merge 模式下的故障转移生成
      * @private
      */
     async _generateWithFailover(ctx, prompt, paths, modelId, meta, failoverConfig = {}) {
+        const signal = meta?.signal || null;
+        if (signal?.aborted) {
+            return createClientAbortResult();
+        }
+
         const maxRetries = failoverConfig.maxRetries || 2;
         const candidateTypes = this._getCandidateTypes(modelId);
 
@@ -502,8 +595,16 @@ export class Worker {
         let lastRetryable = undefined;
 
         for (let i = 0; i < maxAttempts; i++) {
+            if (signal?.aborted) {
+                return createClientAbortResult();
+            }
+
             const { type, modelId: actualModelId } = candidateTypes[i];
             const result = await this._executeAdapter(ctx, type, actualModelId, prompt, paths, meta);
+
+            if (signal?.aborted || isClientAbortResult(result, signal)) {
+                return createClientAbortResult();
+            }
 
             if (!result.error) {
                 return result;
@@ -556,42 +657,92 @@ export class Worker {
      * @private
      */
     async _executeAdapter(ctx, type, modelId, prompt, paths, meta) {
-        // 检查 Worker 是否已初始化（浏览器崩溃后会被标记为 false）
-        if (!this.initialized || !this.page || this.page.isClosed()) {
-            logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
-            try {
-                await this._reinit();
-            } catch (e) {
-                logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
-                return { error: `Worker 重新初始化失败: ${e.message}` };
+        const signal = meta?.signal || null;
+        if (signal?.aborted) {
+            return createClientAbortResult();
+        }
+
+        let lock = null;
+        try {
+            lock = await this._acquirePageExecutionLock(signal);
+        } catch (err) {
+            if (isClientAbortError(err, signal) || signal?.aborted) {
+                return createClientAbortResult();
             }
+            throw err;
         }
-
-        const adapter = registry.getAdapter(type);
-        if (!adapter) {
-            return { error: `适配器不存在: ${type}` };
-        }
-
-        logger.info('工作池', `[${this.name}] 执行任务 -> ${type}/${modelId}`, meta);
-
-        const subContext = {
-            ...ctx,
-            page: this.page,
-            config: this.globalConfig,
-            proxyConfig: this.proxyConfig,
-            userDataDir: this.userDataDir,
-            modelScopeKey: this.modelScopeKey
-        };
-
-        // 扩展 meta，添加 adapter 和 model 信息
-        const enrichedMeta = { ...meta, adapter: type, model: modelId };
 
         this.busyCount++;
         try {
-            // 传递原始 modelId，由适配器自己解析
-            return await adapter.generate(subContext, prompt, paths, modelId, enrichedMeta);
+            if (signal?.aborted) {
+                return createClientAbortResult();
+            }
+
+            // 检查 Worker 是否已初始化（浏览器崩溃后会被标记为 false）
+            if (!this.initialized || !this.page || this.page.isClosed()) {
+                logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
+                try {
+                    await this._reinit();
+                } catch (e) {
+                    logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
+                    return { error: `Worker 重新初始化失败: ${e.message}` };
+                }
+            }
+
+            if (signal?.aborted) {
+                return createClientAbortResult();
+            }
+
+            const adapter = registry.getAdapter(type);
+            if (!adapter) {
+                return { error: `适配器不存在: ${type}` };
+            }
+
+            logger.info('工作池', `[${this.name}] 执行任务 -> ${type}/${modelId}`, meta);
+
+            const subContext = {
+                ...ctx,
+                page: this.page,
+                config: this.globalConfig,
+                proxyConfig: this.proxyConfig,
+                userDataDir: this.userDataDir,
+                modelScopeKey: this.modelScopeKey,
+                recreateIsolatedPage: async () => {
+                    // 若当前页无法可靠停止持续生成，仅隔离/重建当前独占页面，绝不关闭共享 Browser/Context
+                    if (this._activePageOwner !== lock.token) return false;
+                    if (!this.browser || this.browser.isClosed?.()) return false;
+                    const oldPage = this.page;
+                    if (oldPage && !oldPage.isClosed()) {
+                        await oldPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 3000 }).catch(() => { });
+                        resetPageInteractionState(oldPage);
+                    }
+                    return true;
+                }
+            };
+
+            // 扩展 meta，添加 adapter、model 及页面独占所有权令牌
+            const enrichedMeta = {
+                ...meta,
+                adapter: type,
+                model: modelId,
+                pageOperationToken: lock.token,
+                isPageOwner: () => this._activePageOwner === lock.token
+            };
+
+            // 传递原始 modelId，由适配器自己解析（只有适配器彻底完成停止生成与监听清理后才会返回并释放锁与 busyCount）
+            const res = await adapter.generate(subContext, prompt, paths, modelId, enrichedMeta);
+            if (isClientAbortResult(res, signal) || signal?.aborted) {
+                return createClientAbortResult();
+            }
+            return res;
+        } catch (err) {
+            if (isClientAbortError(err, signal) || signal?.aborted) {
+                return createClientAbortResult();
+            }
+            throw err;
         } finally {
             this.busyCount--;
+            lock.release();
         }
     }
 

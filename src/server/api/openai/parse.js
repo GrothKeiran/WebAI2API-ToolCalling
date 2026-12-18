@@ -8,6 +8,7 @@ import path from 'path';
 import sharp from 'sharp';
 import { IMAGE_POLICY } from '../../../backend/registry.js';
 import { ERROR_CODES, getErrorMessage } from '../../errors.js';
+import { createClientAbortError, isClientAbortError, throwIfAborted } from '../../../utils/abort.js';
 import {
     hasToolDefinitions,
     hasToolMessageHistory,
@@ -80,8 +81,11 @@ export async function parseRequest(data, options) {
         toolConfig,
         fetchImpl,
         requestId,
+        signal = null,
         logger
     } = options;
+
+    throwIfAborted(signal);
 
     const messages = data.messages;
     const isStreaming = data.stream === true;
@@ -135,16 +139,17 @@ export async function parseRequest(data, options) {
                 toolConfig,
                 fetchImpl,
                 requestId,
+                signal,
                 logger
             });
         }
-        return await parseTextRequest(messages, tempDir, imageLimit, modelKey, isStreaming);
+        return await parseTextRequest(messages, tempDir, imageLimit, modelKey, isStreaming, signal);
     }
 
     // ============================================================
     // 分支 B: 生图模型解析 (原有逻辑)
     // ============================================================
-    return await parseImageRequest(messages, tempDir, imageLimit, modelKey, isStreaming, getImagePolicy);
+    return await parseImageRequest(messages, tempDir, imageLimit, modelKey, isStreaming, getImagePolicy, signal);
 }
 
 /**
@@ -152,16 +157,29 @@ export async function parseRequest(data, options) {
  * @param {string} tempDir
  * @param {number} imageLimit
  */
-function createContentProcessor(tempDir, imageLimit) {
+function createContentProcessor(tempDir, imageLimit, signal = null) {
     const imagePaths = [];
     let globalImageCount = 0;
 
+    function cleanupSavedImages() {
+        for (const p of imagePaths) {
+            try {
+                fs.unlinkSync(p);
+            } catch {
+                // ignore
+            }
+        }
+        imagePaths.length = 0;
+    }
+
     async function processContent(content) {
+        throwIfAborted(signal);
         let textBuffer = '';
         if (typeof content === 'string') {
             textBuffer += content;
         } else if (Array.isArray(content)) {
             for (const item of content) {
+                throwIfAborted(signal);
                 if (item.type === 'text') {
                     textBuffer += item.text;
                 } else if (item.type === 'image_url' && item.image_url?.url) {
@@ -178,6 +196,10 @@ function createContentProcessor(tempDir, imageLimit) {
                         const imagePath = await saveBase64Image(url, tempDir);
                         if (imagePath) {
                             imagePaths.push(imagePath);
+                            if (signal?.aborted) {
+                                cleanupSavedImages();
+                                throw createClientAbortError();
+                            }
                             // 插入占位符
                             textBuffer += `[图片${globalImageCount}]`;
                         } else {
@@ -192,7 +214,7 @@ function createContentProcessor(tempDir, imageLimit) {
         return textBuffer;
     }
 
-    return { imagePaths, processContent };
+    return { imagePaths, processContent, cleanupSavedImages };
 }
 
 /**
@@ -201,14 +223,16 @@ function createContentProcessor(tempDir, imageLimit) {
  * @param {object} options
  */
 async function parseToolTextRequest(data, options) {
-    const { tempDir, imageLimit, modelId, isStreaming, toolConfig, fetchImpl, requestId, logger } = options;
+    const { tempDir, imageLimit, modelId, isStreaming, toolConfig, fetchImpl, requestId, signal = null, logger } = options;
     const messages = data.messages;
+    throwIfAborted(signal);
 
     // 1. 快通道：本地归一化并校验 tools / functions / tool_choice / parallel_tool_calls
     let normalized = normalizeToolDefinitions(data);
 
     // 2. 慢通道（仅当本地定义校验失败且确实需要外部纠错、并且 fallback_cleaner 已启用时触发）
     if (!normalized.valid && normalized.needsExternalRepair && toolConfig?.fallback_cleaner?.enabled === true) {
+        throwIfAborted(signal);
         const targetKey = data.tools !== undefined ? 'tools' : 'functions';
         const rawField = data[targetKey];
 
@@ -222,8 +246,12 @@ async function parseToolTextRequest(data, options) {
             rawInput: rawField,
             config: toolConfig.fallback_cleaner,
             meta: { id: requestId },
-            fetchImpl
+            fetchImpl,
+            signal
         });
+        if (repairResult?.aborted || signal?.aborted) {
+            throw createClientAbortError();
+        }
 
         if (repairResult.ok) {
             const repairedData = { ...data, [targetKey]: repairResult.repaired };
@@ -262,13 +290,22 @@ async function parseToolTextRequest(data, options) {
     }
 
     // 2. 序列化完整多轮消息（保留 assistant.tool_calls 与 role: "tool"）并注入压缩 TS 签名与尾部锚定
-    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
-    const finalPrompt = await buildToolConversationPrompt(messages, {
-        tools: normalized.tools,
-        toolChoice: normalized.toolChoice,
-        parallelToolCalls: normalized.parallelToolCalls,
-        processContent
-    });
+    const { imagePaths, processContent, cleanupSavedImages } = createContentProcessor(tempDir, imageLimit, signal);
+    let finalPrompt;
+    try {
+        finalPrompt = await buildToolConversationPrompt(messages, {
+            tools: normalized.tools,
+            toolChoice: normalized.toolChoice,
+            parallelToolCalls: normalized.parallelToolCalls,
+            processContent
+        });
+        throwIfAborted(signal);
+    } catch (err) {
+        if (isClientAbortError(err, signal)) {
+            cleanupSavedImages();
+        }
+        throw err;
+    }
 
     const forceDisableWebTools = toolConfig?.force_disable_web_tools !== false;
 
@@ -298,17 +335,92 @@ async function parseToolTextRequest(data, options) {
  * - 无工具定义但历史包含 assistant.tool_calls / function_call / role: tool|function：
  *   复用共享序列化器保留完整结构与顺序（不遗漏末尾 tool 消息，不额外创建 toolContext）。
  */
-async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming) {
-    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
+async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming, signal = null) {
+    throwIfAborted(signal);
+    const { imagePaths, processContent, cleanupSavedImages } = createContentProcessor(tempDir, imageLimit, signal);
 
-    if (hasToolMessageHistory(messages)) {
-        const hasDialogueMsg = messages.some(m => m && m.role !== 'system' && m.role !== 'developer');
-        if (!hasDialogueMsg) {
+    try {
+        if (hasToolMessageHistory(messages)) {
+            const hasDialogueMsg = messages.some(m => m && m.role !== 'system' && m.role !== 'developer');
+            if (!hasDialogueMsg) {
+                return parseError(ERROR_CODES.NO_USER_MESSAGES);
+            }
+            const finalPrompt = await buildTextConversationWithToolHistoryPrompt(messages, {
+                processContent
+            });
+            throwIfAborted(signal);
+            return {
+                success: true,
+                data: {
+                    prompt: finalPrompt,
+                    imagePaths,
+                    modelId,
+                    modelName: modelId,
+                    isStreaming
+                }
+            };
+        }
+
+        let systemPrompt = '';
+        let historyPrompt = '';
+        let currentPrompt = '';
+
+        // 1. 提取 System Prompt
+        const systemMsg = messages.find(m => m.role === 'system');
+        if (systemMsg) {
+            const content = await processContent(systemMsg.content);
+            if (content) {
+                systemPrompt = `=== 系统指令 (永远置顶) ===\n${content}\n\n`;
+            }
+        }
+
+        // 2. 区分历史和当前消息
+        // 找到最后一条 user 消息的索引
+        let lastUserIndex = -1;
+        for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i].role === 'user') {
+                lastUserIndex = i;
+                break;
+            }
+        }
+
+        if (lastUserIndex === -1) {
             return parseError(ERROR_CODES.NO_USER_MESSAGES);
         }
-        const finalPrompt = await buildTextConversationWithToolHistoryPrompt(messages, {
-            processContent
+
+        // 3. 构建历史对话 (不包含 system 和 最后一条 user)
+        const historyMessages = messages.filter((m, index) => {
+            return m.role !== 'system' && index < lastUserIndex;
         });
+
+        if (historyMessages.length > 0) {
+            historyPrompt += `=== 历史对话 (滑动窗口或摘要) ===\n`;
+            for (const msg of historyMessages) {
+                const roleName = msg.role === 'user' ? 'User' : 'AI';
+                const content = await processContent(msg.content);
+                historyPrompt += `${roleName}: ${content}\n`;
+            }
+            historyPrompt += `\n`;
+        }
+
+        // 4. 构建当前输入
+        const lastUserMsg = messages[lastUserIndex];
+        const currentContent = await processContent(lastUserMsg.content);
+
+        // 判断是否需要添加分割符号
+        const hasContext = systemPrompt || historyPrompt;
+        if (hasContext) {
+            // 有上下文，添加分割符
+            currentPrompt = `=== 当前输入 ===\nUser: ${currentContent}`;
+        } else {
+            // 没有上下文，直接使用内容
+            currentPrompt = currentContent;
+        }
+
+        // 5. 合并最终 Prompt
+        const finalPrompt = systemPrompt + historyPrompt + currentPrompt;
+        throwIfAborted(signal);
+
         return {
             success: true,
             data: {
@@ -319,83 +431,19 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
                 isStreaming
             }
         };
-    }
-
-    let systemPrompt = '';
-    let historyPrompt = '';
-    let currentPrompt = '';
-
-    // 1. 提取 System Prompt
-    const systemMsg = messages.find(m => m.role === 'system');
-    if (systemMsg) {
-        const content = await processContent(systemMsg.content);
-        if (content) {
-            systemPrompt = `=== 系统指令 (永远置顶) ===\n${content}\n\n`;
+    } catch (err) {
+        if (isClientAbortError(err, signal)) {
+            cleanupSavedImages();
         }
+        throw err;
     }
-
-    // 2. 区分历史和当前消息
-    // 找到最后一条 user 消息的索引
-    let lastUserIndex = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === 'user') {
-            lastUserIndex = i;
-            break;
-        }
-    }
-
-    if (lastUserIndex === -1) {
-        return parseError(ERROR_CODES.NO_USER_MESSAGES);
-    }
-
-    // 3. 构建历史对话 (不包含 system 和 最后一条 user)
-    const historyMessages = messages.filter((m, index) => {
-        return m.role !== 'system' && index < lastUserIndex;
-    });
-
-    if (historyMessages.length > 0) {
-        historyPrompt += `=== 历史对话 (滑动窗口或摘要) ===\n`;
-        for (const msg of historyMessages) {
-            const roleName = msg.role === 'user' ? 'User' : 'AI';
-            const content = await processContent(msg.content);
-            historyPrompt += `${roleName}: ${content}\n`;
-        }
-        historyPrompt += `\n`;
-    }
-
-    // 4. 构建当前输入
-    const lastUserMsg = messages[lastUserIndex];
-    const currentContent = await processContent(lastUserMsg.content);
-
-    // 判断是否需要添加分割符号
-    const hasContext = systemPrompt || historyPrompt;
-    if (hasContext) {
-        // 有上下文，添加分割符
-        currentPrompt = `=== 当前输入 ===\nUser: ${currentContent}`;
-    } else {
-        // 没有上下文，直接使用内容
-        currentPrompt = currentContent;
-    }
-
-    // 5. 合并最终 Prompt
-    const finalPrompt = systemPrompt + historyPrompt + currentPrompt;
-
-    return {
-        success: true,
-        data: {
-            prompt: finalPrompt,
-            imagePaths,
-            modelId,
-            modelName: modelId,
-            isStreaming
-        }
-    };
 }
 
 /**
  * 解析生图请求 (原有逻辑)
  */
-async function parseImageRequest(messages, tempDir, imageLimit, modelId, isStreaming, getImagePolicy) {
+async function parseImageRequest(messages, tempDir, imageLimit, modelId, isStreaming, getImagePolicy, signal = null) {
+    throwIfAborted(signal);
     // 筛选用户消息
     const userMessages = messages.filter(m => m.role === 'user');
     if (userMessages.length === 0) {
@@ -408,64 +456,87 @@ async function parseImageRequest(messages, tempDir, imageLimit, modelId, isStrea
     const imagePaths = [];
     let imageCount = 0;
 
-    // 解析内容
-    if (Array.isArray(lastMessage.content)) {
-        for (const item of lastMessage.content) {
-            if (item.type === 'text') {
-                prompt += item.text + ' ';
-            } else if (item.type === 'image_url' && item.image_url?.url) {
-                imageCount++;
+    const cleanupImages = () => {
+        for (const p of imagePaths) {
+            try { fs.unlinkSync(p); } catch { /* ignore */ }
+        }
+        imagePaths.length = 0;
+    };
 
-                // 图片数量检查
-                if (imageLimit <= 10) {
-                    if (imageCount > imageLimit) {
-                        return parseError(ERROR_CODES.TOO_MANY_IMAGES, `图片数量超过限制（最大 ${imageLimit} 张）`);
-                    }
-                } else {
-                    // imageLimit > 10：超过浏览器硬限制时忽略
-                    if (imageCount > 10) {
-                        continue;
-                    }
-                }
+    try {
+        // 解析内容
+        if (Array.isArray(lastMessage.content)) {
+            for (const item of lastMessage.content) {
+                throwIfAborted(signal);
+                if (item.type === 'text') {
+                    prompt += item.text + ' ';
+                } else if (item.type === 'image_url' && item.image_url?.url) {
+                    imageCount++;
 
-                // 处理 data URL
-                const url = item.image_url.url;
-                if (url.startsWith('data:image')) {
-                    const imagePath = await saveBase64Image(url, tempDir);
-                    if (imagePath) {
-                        imagePaths.push(imagePath);
+                    // 图片数量检查
+                    if (imageLimit <= 10) {
+                        if (imageCount > imageLimit) {
+                            cleanupImages();
+                            return parseError(ERROR_CODES.TOO_MANY_IMAGES, `图片数量超过限制（最大 ${imageLimit} 张）`);
+                        }
+                    } else {
+                        // imageLimit > 10：超过浏览器硬限制时忽略
+                        if (imageCount > 10) {
+                            continue;
+                        }
+                    }
+
+                    // 处理 data URL
+                    const url = item.image_url.url;
+                    if (url.startsWith('data:image')) {
+                        const imagePath = await saveBase64Image(url, tempDir);
+                        if (imagePath) {
+                            imagePaths.push(imagePath);
+                            if (signal?.aborted) {
+                                cleanupImages();
+                                throw createClientAbortError();
+                            }
+                        }
                     }
                 }
             }
+        } else {
+            prompt = lastMessage.content;
         }
-    } else {
-        prompt = lastMessage.content;
-    }
 
-    prompt = prompt.trim();
+        throwIfAborted(signal);
+        prompt = prompt.trim();
 
-    // 图片策略校验
-    const hasImage = imagePaths.length > 0;
-    const policy = modelId ? getImagePolicy(modelId) : IMAGE_POLICY.OPTIONAL;
+        // 图片策略校验
+        const hasImage = imagePaths.length > 0;
+        const policy = modelId ? getImagePolicy(modelId) : IMAGE_POLICY.OPTIONAL;
 
-    if (policy === IMAGE_POLICY.REQUIRED && !hasImage) {
-        return parseError(ERROR_CODES.IMAGE_REQUIRED, `模型 ${modelId} 需要参考图`);
-    }
-
-    if (policy === IMAGE_POLICY.FORBIDDEN && hasImage) {
-        return parseError(ERROR_CODES.IMAGE_FORBIDDEN, `模型 ${modelId} 不支持图片输入`);
-    }
-
-    return {
-        success: true,
-        data: {
-            prompt,
-            imagePaths,
-            modelId,
-            modelName: modelId,
-            isStreaming
+        if (policy === IMAGE_POLICY.REQUIRED && !hasImage) {
+            cleanupImages();
+            return parseError(ERROR_CODES.IMAGE_REQUIRED, `模型 ${modelId} 需要参考图`);
         }
-    };
+
+        if (policy === IMAGE_POLICY.FORBIDDEN && hasImage) {
+            cleanupImages();
+            return parseError(ERROR_CODES.IMAGE_FORBIDDEN, `模型 ${modelId} 不支持图片输入`);
+        }
+
+        return {
+            success: true,
+            data: {
+                prompt,
+                imagePaths,
+                modelId,
+                modelName: modelId,
+                isStreaming
+            }
+        };
+    } catch (err) {
+        if (isClientAbortError(err, signal)) {
+            cleanupImages();
+        }
+        throw err;
+    }
 }
 
 /**

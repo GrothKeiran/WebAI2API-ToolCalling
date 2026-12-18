@@ -7,6 +7,7 @@ import {
     manifest,
     QWEN_KNOWN_NATIVE_TOOL_KEYS
 } from '../src/backend/adapter/qwen_text.js';
+import { resetPageInteractionState } from '../src/backend/engine/utils.js';
 import { registry } from '../src/backend/registry.js';
 
 const CHROMIUM_PATH = '/usr/bin/chromium';
@@ -19,7 +20,8 @@ function buildQwenLayoutFixtureHtml({
     keepPopupOpenUntilEscape = false,
     strictSecondaryHover = true,
     dropSecondaryTimes = 0,
-    initialSecondaryOpen = false
+    initialSecondaryOpen = false,
+    revertStopToSendAfterMoves = 0
 } = {}) {
     const isZh = locale === 'zh';
     const modeLabel = isZh ? '选择模式' : 'Select Mode';
@@ -109,11 +111,16 @@ function buildQwenLayoutFixtureHtml({
     height: 32px; padding: 0 10px; border-radius: 16px; background: #f4f4f5;
     display: inline-flex; align-items: center; cursor: pointer; font-size: 13px;
   }
+  .chat-prompt-send-button { display: inline-flex; align-items: center; flex: 0 0 32px; }
   button.send-button {
     width: 32px; height: 32px; border-radius: 50%; border: none; background: #111; color: #fff;
     cursor: pointer; flex: 0 0 32px;
   }
   button.send-button:disabled { background: #ccc; cursor: not-allowed; opacity: 0.5; }
+  button.stop-button {
+    width: 32px; height: 32px; border-radius: 50%; border: none; background: #222; color: #fff;
+    cursor: pointer; flex: 0 0 32px;
+  }
 
   /* 弹出菜单：模拟实测 640px 高度下的溢出滚动容器（底部“工具”开关默认掉出容器与视口外） */
   .qwen-chat-v2-dropdown-menu-popup {
@@ -205,7 +212,9 @@ function buildQwenLayoutFixtureHtml({
         <div class="qwen-thinking-selector" data-mode="${initialThinkingMode}">
           <div class="qwen-chat-v2-dropdown-menu-select">${autoLabel}</div>
         </div>
-        <button type="button" class="send-button" aria-label="${sendAria}" disabled>↑</button>
+        <div class="chat-prompt-send-button" id="send-slot">
+          <button type="button" class="send-button" aria-label="${sendAria}" disabled><span class="icon-send">↑</span></button>
+        </div>
       </div>
     </div>
 
@@ -255,6 +264,8 @@ function buildQwenLayoutFixtureHtml({
     trapClicks: 0,
     domForceClicks: 0,
     sendCount: 0,
+    stopClickCount: 0,
+    stopRevertedToSendCount: 0,
     lastFocusedId: null
   };
   window.__metrics = metrics;
@@ -295,7 +306,51 @@ function buildQwenLayoutFixtureHtml({
   const modePopup = document.getElementById('mode-menu-popup');
   const toolsSwitch = document.querySelector('.mode-select-tools-right button[role="switch"]');
   const chatTextarea = document.getElementById('real-chat-textarea');
-  const sendBtn = document.querySelector('button.send-button');
+  const sendSlot = document.getElementById('send-slot');
+  let sendBtn = sendSlot.querySelector('button.send-button');
+  let activeFetchController = null;
+  let isStreamingNow = false;
+  let stopMoveCount = 0;
+  const revertStopAfterMoves = ${JSON.stringify(revertStopToSendAfterMoves)};
+
+  function mountSendButton(forceEnable = false) {
+    isStreamingNow = false;
+    sendSlot.innerHTML = '<button type="button" class="send-button" aria-label="' + ${JSON.stringify(sendAria)} + '"><span class="icon-send">↑</span></button>';
+    sendBtn = sendSlot.querySelector('button.send-button');
+    sendBtn.disabled = forceEnable ? false : (chatTextarea.value.trim().length === 0);
+    sendBtn.addEventListener('click', () => { submitChat(); });
+  }
+
+  function mountStopButton() {
+    isStreamingNow = true;
+    stopMoveCount = 0;
+    sendSlot.innerHTML = '<button type="button" class="stop-button" aria-label="' + ${JSON.stringify(isZh ? '停止生成' : 'Stop')} + '"><span class="icon-stop">■</span></button>';
+    const stopBtn = sendSlot.querySelector('button.stop-button');
+    stopBtn.addEventListener('click', () => {
+      metrics.stopClickCount += 1;
+      if (activeFetchController) {
+        try { activeFetchController.abort(); } catch {}
+        activeFetchController = null;
+      }
+      mountSendButton(false);
+    });
+  }
+
+  document.addEventListener('mousemove', () => {
+    if (isStreamingNow && revertStopAfterMoves > 0) {
+      stopMoveCount += 1;
+      if (stopMoveCount === revertStopAfterMoves) {
+        metrics.stopRevertedToSendCount += 1;
+        // 模拟流式恰好在鼠标移向 Stop 途中自然结束并切回可点击 Send 按钮（若误点将导致 sendCount 异常递增）
+        if (activeFetchController) {
+          try { activeFetchController.abort(); } catch {}
+          activeFetchController = null;
+        }
+        chatTextarea.value = 'Draft that must NOT be accidentally sent';
+        mountSendButton(true);
+      }
+    }
+  }, true);
 
   let selectedModel = ${JSON.stringify(initialModel)};
   let selectedThinking = ${JSON.stringify(initialThinkingMode)};
@@ -459,37 +514,51 @@ function buildQwenLayoutFixtureHtml({
   });
 
   chatTextarea.addEventListener('input', () => {
-    sendBtn.disabled = chatTextarea.value.trim().length === 0;
+    if (!isStreamingNow && sendBtn) {
+      sendBtn.disabled = chatTextarea.value.trim().length === 0;
+    }
   });
 
   async function submitChat() {
-    if (sendBtn.disabled) return;
+    if (isStreamingNow || !sendBtn || sendBtn.disabled) return;
     metrics.sendCount += 1;
     const isThinking = selectedThinking.toLowerCase() === 'thinking';
     const modelId = selectedModel.toLowerCase();
-    await fetch('/api/v2/chat/completions?chat_id=local-layout-test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        stream: true,
-        model: modelId,
-        chat_type: 't2t',
-        messages: [{
-          role: 'user',
-          content: chatTextarea.value,
-          models: [modelId],
+    const textToSend = chatTextarea.value;
+    mountStopButton();
+    activeFetchController = new AbortController();
+    try {
+      await fetch('/api/v2/chat/completions?chat_id=local-layout-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: activeFetchController.signal,
+        body: JSON.stringify({
+          stream: true,
+          model: modelId,
           chat_type: 't2t',
-          sub_chat_type: 't2t',
-          feature_config: {
-            thinking_enabled: isThinking,
-            thinking_mode: isThinking ? 'Thinking' : 'Fast',
-            auto_thinking: true,
-            auto_search: true,
-            output_schema: 'phase'
-          }
-        }]
-      })
-    });
+          messages: [{
+            role: 'user',
+            content: textToSend,
+            models: [modelId],
+            chat_type: 't2t',
+            sub_chat_type: 't2t',
+            feature_config: {
+              thinking_enabled: isThinking,
+              thinking_mode: isThinking ? 'Thinking' : 'Fast',
+              auto_thinking: true,
+              auto_search: true,
+              output_schema: 'phase'
+            }
+          }]
+        })
+      });
+    } catch {}
+    finally {
+      activeFetchController = null;
+      if (isStreamingNow) {
+        mountSendButton(false);
+      }
+    }
   }
 
   sendBtn.addEventListener('click', () => { submitChat(); });
@@ -1069,6 +1138,264 @@ test('Qwen 真实 Chromium 悬停更多模型二级菜单走廊与中途关闭�
         assert.equal(preOpenedCorridorBlocked.domCheck.metrics.sendCount, 0);
         assert.equal(preOpenedCorridorBlocked.capturedPayloads.length, 0);
     } finally {
+        await browser.close();
+    }
+});
+
+test('Qwen 真实 Chromium 客户端取消、停止生成、Stop 切回 Send 竞态防误发与同页复用回归（3 轮竞争复验）', async () => {
+    assert.ok(fs.existsSync(CHROMIUM_PATH), `本地缺少 ${CHROMIUM_PATH}，不得静默跳过 Qwen 取消回归`);
+
+    const browser = await chromium.launch({
+        executablePath: CHROMIUM_PATH,
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage']
+    });
+
+    const scopeKey = 'qwen-cancel-regression';
+    await registry.loadAll();
+    registry.setAdapterModels('qwen_text', [
+        { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max', type: 'text', imagePolicy: 'forbidden', thinking: false }
+    ], { scopeKey, source: 'page-auth:fixture' });
+
+    const runCancelContext = async ({ revertStopToSendAfterMoves = 0, scenario }) => {
+        const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1100, height: 640 } });
+        const page = await context.newPage();
+        page._humanizeCursorMode = true;
+        page.cursor = createCursor(page);
+
+        let holdNextStream = false;
+        let onStreamObserved = null;
+        let pendingTimers = [];
+
+        await context.route('https://chat.qwen.ai/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://chat.qwen.ai/' || url === 'https://chat.qwen.ai') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: buildQwenLayoutFixtureHtml({
+                        locale: 'en',
+                        initialModel: 'Qwen4-Max',
+                        initialThinkingMode: 'Fast',
+                        initialToolsChecked: false,
+                        revertStopToSendAfterMoves
+                    })
+                });
+                return;
+            }
+            if (url.includes('/api/v2/configs/setting-config')) {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'application/json',
+                    body: JSON.stringify({ data: { tools_enabled: Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map((k) => [k, false])) } })
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async () => {
+                                if (holdNextStream) {
+                                    if (onStreamObserved) {
+                                        const cb = onStreamObserved;
+                                        onStreamObserved = null;
+                                        cb();
+                                    }
+                                    await new Promise((resolve) => {
+                                        const t = setTimeout(resolve, 15000);
+                                        pendingTimers.push({ timer: t, resolve });
+                                    });
+                                    await target.fulfill({
+                                        status: 200,
+                                        contentType: 'text/event-stream; charset=utf-8',
+                                        body: 'data: {"choices":[{"delta":{"role":"assistant","content":"SHOULD_NOT_FINISH","phase":"answer","status":"finished"}}]}\n'
+                                    }).catch(() => { });
+                                    return;
+                                }
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: [
+                                        'data: {"choices":[{"delta":{"role":"assistant","content":"QWEN_AFTER_CANCEL_OK","phase":"answer","status":"typing"}}],"response_id":"resp-ok"}',
+                                        'data: {"choices":[{"delta":{"role":"assistant","content":"","phase":"answer","status":"finished"}}],"response_id":"resp-ok"}'
+                                    ].join('\n') + '\n'
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            return await scenario({
+                page,
+                wrappedHandlers,
+                setHoldNextStream: (v) => { holdNextStream = v; },
+                waitStreamObserved: () => new Promise((resolve) => { onStreamObserved = resolve; }),
+                clearPendingTimers: () => {
+                    for (const item of pendingTimers) {
+                        clearTimeout(item.timer);
+                        item.resolve();
+                    }
+                    pendingTimers = [];
+                }
+            });
+        } finally {
+            for (const item of pendingTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            await context.close();
+        }
+    };
+
+    try {
+        // 1. 发送前取消：在输入阶段取消 -> 零发送、零 Stop、零 DOM 强点、零残留路由
+        await runCancelContext({
+            scenario: async ({ page, wrappedHandlers }) => {
+                const acPre = new AbortController();
+                const origType = page.keyboard.type.bind(page.keyboard);
+                let didAbort = false;
+                page.keyboard.type = async (...args) => {
+                    if (!didAbort) {
+                        didAbort = true;
+                        acPre.abort();
+                    }
+                    return await origType(...args);
+                };
+
+                const res = await manifest.generate(
+                    { page, config: { backend: { pool: { waitTimeout: 15000 } } }, modelScopeKey: scopeKey },
+                    'short qwen pre-send abort',
+                    [],
+                    'qwen4-max',
+                    { disableWebTools: true, skipDomFallbackDelay: true, signal: acPre.signal }
+                );
+                page.keyboard.type = origType;
+
+                assert.equal(res.aborted, true);
+                assert.equal(res.code, 'CLIENT_ABORTED');
+                assert.equal(wrappedHandlers.size, 0);
+                const m = await page.evaluate(() => window.__metrics);
+                assert.equal(m.sendCount, 0, '发送前取消必须零发送');
+                assert.equal(m.stopClickCount, 0, '发送前取消必须零 Stop');
+                assert.equal(m.domForceClicks, 0);
+            }
+        });
+
+        // 2. 连续 3 轮：长流式生成中取消 -> 精确点 Stop 一次、远早于 15s 超时退出、零残留监听、同页下一请求成功
+        await runCancelContext({
+            scenario: async ({ page, wrappedHandlers, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+                for (let round = 1; round <= 3; round++) {
+                    const baselineListeners = page.listenerCount('response');
+                    setHoldNextStream(true);
+                    const acMid = new AbortController();
+                    const observed = waitStreamObserved();
+
+                    const genP = manifest.generate(
+                        { page, config: { backend: { pool: { waitTimeout: 15000 } } }, modelScopeKey: scopeKey },
+                        `Qwen long streaming round ${round} (> 50 chars) verifying client cancel clicks stop-button once.`,
+                        [],
+                        'qwen4-max',
+                        { disableWebTools: true, skipDomFallbackDelay: true, signal: acMid.signal }
+                    );
+
+                    await observed;
+                    const t0 = Date.now();
+                    acMid.abort();
+                    const cancelRes = await genP;
+                    const elapsed = Date.now() - t0;
+                    clearPendingTimers();
+
+                    assert.equal(cancelRes.aborted, true, `Round ${round}: 必须返回 aborted=true`);
+                    assert.equal(cancelRes.code, 'CLIENT_ABORTED');
+                    assert.ok(elapsed < 5000, `Round ${round}: 不得等待 15s SSE 超时，实际 ${elapsed}ms`);
+                    assert.equal(wrappedHandlers.size, 0);
+                    assert.equal(page.listenerCount('response'), baselineListeners);
+
+                    const domState = await page.evaluate(() => ({
+                        metrics: window.__metrics,
+                        stopStillPresent: Boolean(document.querySelector('button.stop-button'))
+                    }));
+                    assert.equal(domState.metrics.sendCount, 1, `Round ${round}: 仅发送 1 次`);
+                    assert.equal(domState.metrics.stopClickCount, 1, `Round ${round}: 精确点击 Stop 1 次`);
+                    assert.equal(domState.stopStillPresent, false, `Round ${round}: 点击 Stop 后必须恢复为非生成态`);
+                    assert.equal(domState.metrics.sidebarClicks, 0);
+                    assert.equal(domState.metrics.domForceClicks, 0);
+
+                    // 同页下一正常请求必须成功
+                    setHoldNextStream(false);
+                    const nextRes = await manifest.generate(
+                        { page, config: { backend: { pool: { waitTimeout: 10000 } } }, modelScopeKey: scopeKey },
+                        `Qwen follow-up normal round ${round} (> 50 chars) after client cancel must succeed.`,
+                        [],
+                        'qwen4-max',
+                        { disableWebTools: true, skipDomFallbackDelay: true }
+                    );
+                    assert.equal(nextRes.error, undefined, `Round ${round} 取消后下一请求不应报错: ${nextRes.error}`);
+                    assert.equal(nextRes.text, 'QWEN_AFTER_CANCEL_OK');
+                    assert.equal(wrappedHandlers.size, 0);
+                }
+            }
+        });
+
+        // 3. 连续 3 轮 Stop -> Send 竞态：鼠标移向 Stop 途中页面恰好切回可点击 Send 按钮 -> 绝不误点 Send！
+        for (let raceRound = 1; raceRound <= 3; raceRound++) {
+            await runCancelContext({
+                revertStopToSendAfterMoves: 4,
+                scenario: async ({ page, wrappedHandlers, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+                    setHoldNextStream(true);
+                    const acRace = new AbortController();
+                    const observed = waitStreamObserved();
+
+                    const genP = manifest.generate(
+                        { page, config: { backend: { pool: { waitTimeout: 15000 } } }, modelScopeKey: scopeKey },
+                        `Qwen Stop->Send race round ${raceRound} (> 50 chars) must block accidental Send click.`,
+                        [],
+                        'qwen4-max',
+                        { disableWebTools: true, skipDomFallbackDelay: true, signal: acRace.signal }
+                    );
+
+                    await observed;
+                    // 将指针基准重置回左上角，确保 stopQwenGeneration 产生完整多步拟人轨迹并在第 4 步精确触发 Stop->Send 竞态
+                    resetPageInteractionState(page);
+                    acRace.abort();
+                    const raceRes = await genP;
+                    clearPendingTimers();
+
+                    assert.equal(raceRes.aborted, true);
+                    assert.equal(raceRes.code, 'CLIENT_ABORTED');
+                    assert.equal(wrappedHandlers.size, 0);
+
+                    const m = await page.evaluate(() => window.__metrics);
+                    assert.ok(m.stopRevertedToSendCount >= 1, `Race ${raceRound}: 必须实际触发 Stop 切回 Send 竞态`);
+                    assert.equal(m.sendCount, 1, `Race ${raceRound}: Stop 切回 Send 瞬间绝不得误触发第 2 次 Send！`);
+                    assert.equal(m.domForceClicks, 0);
+                    assert.equal(m.sidebarClicks, 0);
+                }
+            });
+        }
+    } finally {
+        registry.resetDynamicModels('qwen_text', scopeKey);
         await browser.close();
     }
 });

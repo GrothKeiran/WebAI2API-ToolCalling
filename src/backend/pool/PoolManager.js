@@ -8,6 +8,7 @@ import { registry } from '../registry.js';
 import { createStrategySelector } from '../strategies/index.js';
 import { executeWithFailover } from '../strategies/failover.js';
 import { normalizeError } from '../utils/error.js';
+import { createClientAbortResult, isClientAbortError, isClientAbortResult } from '../../utils/abort.js';
 import { Worker } from './Worker.js';
 
 /**
@@ -167,6 +168,9 @@ export class PoolManager {
      * 分发生图任务（支持故障转移）
      */
     async generate(ctx, prompt, paths, modelId, meta) {
+        if (meta?.signal?.aborted) {
+            return createClientAbortResult();
+        }
         const failoverConfig = this.config.backend?.pool?.failover || {};
         const failoverEnabled = failoverConfig.enabled !== false;
         const maxRetries = failoverConfig.maxRetries || 2;
@@ -222,9 +226,21 @@ export class PoolManager {
      * @private
      */
     async _safeExecuteWorker(worker, ctx, prompt, paths, modelId, meta) {
+        const signal = meta?.signal || null;
+        if (signal?.aborted) {
+            return createClientAbortResult();
+        }
         try {
-            return await worker.generate(ctx, prompt, paths, modelId, meta);
+            const res = await worker.generate(ctx, prompt, paths, modelId, meta);
+            if (isClientAbortResult(res, signal) || signal?.aborted) {
+                return createClientAbortResult();
+            }
+            return res;
         } catch (err) {
+            if (isClientAbortError(err, signal) || signal?.aborted) {
+                logger.info('工作池', `[${worker.name}] 任务已响应客户端取消`, meta);
+                return createClientAbortResult();
+            }
             logger.error('工作池', `[${worker.name}] 执行异常`, { error: err.message, ...meta });
             return normalizeError(err.message || '执行异常');
         }

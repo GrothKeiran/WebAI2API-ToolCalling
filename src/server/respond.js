@@ -7,15 +7,31 @@ import { getErrorDetails } from './errors.js';
 import { createToolStreamFilter } from './tools/xmlParser.js';
 
 /**
+ * 检查 HTTP 响应流是否仍处于安全可写状态（排除已结束、已销毁或底层 socket 已断开的情况）
+ * @param {import('http').ServerResponse} res
+ * @returns {boolean}
+ */
+export function isResponseWritable(res) {
+    if (!res) return false;
+    if (res.writableEnded || res.destroyed || res.writableFinished) return false;
+    if (res.socket && res.socket.destroyed) return false;
+    return true;
+}
+
+/**
  * 发送 JSON 响应
  * @param {import('http').ServerResponse} res - HTTP 响应对象
  * @param {number} status - HTTP 状态码
  * @param {object} payload - 响应数据
  */
 export function sendJson(res, status, payload) {
-    if (res.writableEnded) return;
-    res.writeHead(status, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(payload));
+    if (!isResponseWritable(res)) return;
+    try {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+    } catch {
+        // 客户端已断开连接，静默忽略写入异常
+    }
 }
 
 /**
@@ -24,8 +40,12 @@ export function sendJson(res, status, payload) {
  * @param {object} payload - 事件数据
  */
 export function sendSse(res, payload) {
-    if (res.writableEnded) return;
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (!isResponseWritable(res)) return;
+    try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+        // 客户端已断开连接，静默忽略写入异常
+    }
 }
 
 /**
@@ -33,9 +53,13 @@ export function sendSse(res, payload) {
  * @param {import('http').ServerResponse} res - HTTP 响应对象
  */
 export function sendSseDone(res) {
-    if (res.writableEnded) return;
-    res.write(`data: [DONE]\n\n`);
-    res.end();
+    if (!isResponseWritable(res)) return;
+    try {
+        res.write(`data: [DONE]\n\n`);
+        res.end();
+    } catch {
+        // 客户端已断开连接，静默忽略写入异常
+    }
 }
 
 /**
@@ -45,24 +69,28 @@ export function sendSseDone(res) {
  * @param {string} [modelName] - 模型名称（content 模式需要）
  */
 export function sendHeartbeat(res, mode, modelName) {
-    if (res.writableEnded) return;
+    if (!isResponseWritable(res)) return;
 
-    if (mode === 'comment') {
-        res.write(`:keepalive\n\n`);
-    } else {
-        // content 模式：发送空 delta
-        const chunk = {
-            id: 'chatcmpl-' + Date.now(),
-            object: 'chat.completion.chunk',
-            created: Math.floor(Date.now() / 1000),
-            model: modelName || 'default-model',
-            choices: [{
-                index: 0,
-                delta: { content: '' },
-                finish_reason: null
-            }]
-        };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    try {
+        if (mode === 'comment') {
+            res.write(`:keepalive\n\n`);
+        } else {
+            // content 模式：发送空 delta
+            const chunk = {
+                id: 'chatcmpl-' + Date.now(),
+                object: 'chat.completion.chunk',
+                created: Math.floor(Date.now() / 1000),
+                model: modelName || 'default-model',
+                choices: [{
+                    index: 0,
+                    delta: { content: '' },
+                    finish_reason: null
+                }]
+            };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        }
+    } catch {
+        // 客户端已断开连接，静默忽略写入异常
     }
 }
 
@@ -76,6 +104,7 @@ export function sendHeartbeat(res, mode, modelName) {
  * @param {boolean} [options.isStreaming=false] - 是否为流式响应
  */
 export function sendApiError(res, options) {
+    if (!isResponseWritable(res)) return;
     const { code, message, status, isStreaming = false } = options;
 
     // 获取错误详情
@@ -200,6 +229,7 @@ export function sendToolCallSse(res, {
     skipContent = false,
     skipReasoning = false
 }) {
+    if (!isResponseWritable(res)) return;
     const chunkId = id || ('chatcmpl-' + Date.now());
     const chunkCreated = created || Math.floor(Date.now() / 1000);
     let roleSent = skipRoleChunk;
@@ -287,8 +317,8 @@ export function sendToolCallSse(res, {
 
 /**
  * 创建带流式防泄漏/防抢答状态机的 SSE 输出控制器（仅工具调用流水线使用）
- * - 支持逐块真流式适配器：正文实时透传，检测到 `<tool_call>` 前缀立即暂停并缓冲，
- *   闭合 `</tool_call>` 后检测到伪造 `<tool_result>` 或多余复读立即截断；
+ * - 支持逐块真流式适配器：正文实时透传，检测到 `<bridge_call>` / `<tool_call>` 前缀立即暂停并缓冲，
+ *   闭合后检测到伪造 `<bridge_result>` / `<tool_result>` 或多余复读立即截断；
  * - 支持非流式整段返回适配器：在整段校验/清洗完毕后统一按 OpenAI 标准 SSE 输出。
  *
  * @param {import('http').ServerResponse} res
@@ -297,14 +327,18 @@ export function sendToolCallSse(res, {
  * @param {{mode: string, name?: string}} [options.toolChoice]
  * @param {Function} [options.onFirstChunk] - 首次写出业务 SSE 数据块时回调（用于停止心跳）
  * @param {Function} [options.onAbortStream] - 防抢答截断回调
+ * @param {AbortSignal|null} [options.signal] - 客户端取消信号
  */
 export function createToolSseStreamController(res, options = {}) {
     const {
         modelName,
         toolChoice = { mode: 'auto' },
         onFirstChunk = null,
-        onAbortStream = null
+        onAbortStream = null,
+        signal = null
     } = options;
+
+    const canWrite = () => isResponseWritable(res) && !signal?.aborted;
 
     const streamId = 'chatcmpl-' + Date.now();
     const created = Math.floor(Date.now() / 1000);
@@ -326,7 +360,7 @@ export function createToolSseStreamController(res, options = {}) {
     const filter = createToolStreamFilter({
         toolChoice,
         onTextDelta: (safeText) => {
-            if (!safeText || res.writableEnded) return;
+            if (!safeText || !canWrite()) return;
             notifyFirstChunk();
             const chunkOpts = {
                 id: streamId,
@@ -348,7 +382,7 @@ export function createToolSseStreamController(res, options = {}) {
          * @param {string} chunk
          */
         pushReasoningDelta(chunk) {
-            if (!chunk || typeof chunk !== 'string' || res.writableEnded) return;
+            if (!chunk || typeof chunk !== 'string' || !canWrite()) return;
             receivedAnyDelta = true;
             emittedReasoning += chunk;
             notifyFirstChunk();
@@ -399,6 +433,7 @@ export function createToolSseStreamController(res, options = {}) {
          * 以标准 OpenAI tool_calls SSE 完成响应
          */
         completeWithToolCalls({ content = null, reasoningContent = null, toolCalls = [] }) {
+            if (!canWrite()) return;
             notifyFirstChunk();
             const alreadyEmittedText = filter.getEmittedText();
             // 如果流式阶段已经透传了引导正文，不再重复发送 content
@@ -422,6 +457,7 @@ export function createToolSseStreamController(res, options = {}) {
          * 以纯文本（或安全降级正文）SSE 完成响应
          */
         completeWithPlainText({ content = '', reasoningContent = null }) {
+            if (!canWrite()) return;
             notifyFirstChunk();
             const alreadyEmittedText = filter.getEmittedText();
             const skipReasoning = emittedReasoning.length > 0;

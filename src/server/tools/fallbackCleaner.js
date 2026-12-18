@@ -13,6 +13,13 @@
 
 import { logger } from '../../utils/logger.js';
 import {
+    CLIENT_ABORTED_CODE,
+    CLIENT_ABORTED_MESSAGE,
+    createClientAbortError,
+    isClientAbortError,
+    throwIfAborted
+} from '../../utils/abort.js';
+import {
     formatToolsAsTypeScript,
     parseJsonWithRepair,
     normalizeSchemaTypeValue,
@@ -151,11 +158,32 @@ function buildRuntimeCleanerUserPrompt(rawOutput, failureReasons) {
 }
 
 /**
- * 执行单次带超时控制的 HTTP 请求
+ * 执行单次带超时控制且响应父级客户端取消信号的 HTTP 请求
+ * - 严格区分客户端取消（抛出 CLIENT_ABORTED）与小模型自身超时（保留原有超时失败语义）。
  */
-async function postCleanerRequest(url, apiKey, payload, timeoutMs, fetchImpl) {
+async function postCleanerRequest(url, apiKey, payload, timeoutMs, fetchImpl, signal = null) {
+    throwIfAborted(signal);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+    let timedOut = false;
+
+    const onParentAbort = () => {
+        if (!controller.signal.aborted) {
+            controller.abort(createClientAbortError());
+        }
+    };
+    if (signal) {
+        if (signal.aborted) {
+            throw createClientAbortError();
+        }
+        signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+        timedOut = true;
+        if (!controller.signal.aborted) {
+            controller.abort(new Error('CLEANER_TIMEOUT'));
+        }
+    }, Math.max(100, timeoutMs));
 
     try {
         const response = await fetchImpl(url, {
@@ -169,9 +197,23 @@ async function postCleanerRequest(url, apiKey, payload, timeoutMs, fetchImpl) {
         });
 
         const text = await response.text();
+        throwIfAborted(signal);
         return { ok: response.ok, status: response.status, text };
+    } catch (err) {
+        if (signal?.aborted || isClientAbortError(err, signal)) {
+            throw createClientAbortError();
+        }
+        if (timedOut) {
+            const timeoutErr = new Error('CLEANER_TIMEOUT');
+            timeoutErr.name = 'AbortError';
+            throw timeoutErr;
+        }
+        throw err;
     } finally {
         clearTimeout(timer);
+        if (signal) {
+            signal.removeEventListener('abort', onParentAbort);
+        }
     }
 }
 
@@ -673,8 +715,12 @@ export async function repairToolDefinitionsWithSmallModel({
     rawInput,
     config,
     meta = {},
-    fetchImpl = globalThis.fetch
+    fetchImpl = globalThis.fetch,
+    signal = null
 }) {
+    if (signal?.aborted) {
+        return { attempted: false, aborted: true, ok: false, code: CLIENT_ABORTED_CODE, error: CLIENT_ABORTED_MESSAGE };
+    }
     const conn = resolveCleanerConnectionConfig(config);
     if (!conn.ready) {
         if (conn.reason === 'incomplete_config') {
@@ -704,15 +750,18 @@ export async function repairToolDefinitionsWithSmallModel({
     let responseFormatMode = isRootArray ? 'none' : 'json_object';
 
     try {
+        throwIfAborted(signal);
         let resp = await postCleanerRequest(
             conn.endpoint,
             conn.apiKey,
             buildRuntimeCleanerPayload({ model: conn.model, messages, responseFormatMode, enableThinking: currentThinking }),
             deadline - Date.now(),
-            fetchImpl
+            fetchImpl,
+            signal
         );
 
         for (let step = 0; step < 2 && !resp.ok && (resp.status === 400 || resp.status === 422); step++) {
+            throwIfAborted(signal);
             const remaining = deadline - Date.now();
             if (remaining <= 300) break;
 
@@ -732,7 +781,8 @@ export async function repairToolDefinitionsWithSmallModel({
                 conn.apiKey,
                 buildRuntimeCleanerPayload({ model: conn.model, messages, responseFormatMode, enableThinking: currentThinking }),
                 remaining,
-                fetchImpl
+                fetchImpl,
+                signal
             );
         }
 
@@ -788,7 +838,17 @@ export async function repairToolDefinitionsWithSmallModel({
             enableThinkingSent: currentThinking
         };
     } catch (err) {
-        const isAbort = err?.name === 'AbortError' || /abort/i.test(err?.message || '');
+        if (signal?.aborted || isClientAbortError(err, signal)) {
+            return {
+                attempted: true,
+                aborted: true,
+                ok: false,
+                code: CLIENT_ABORTED_CODE,
+                enableThinkingSent: currentThinking,
+                error: CLIENT_ABORTED_MESSAGE
+            };
+        }
+        const isAbort = err?.name === 'AbortError' || /abort|CLEANER_TIMEOUT/i.test(err?.message || '');
         return {
             attempted: true,
             ok: false,
@@ -830,8 +890,12 @@ export async function cleanToolCallsWithSmallModel({
     failureReasons = [],
     config,
     meta = {},
-    fetchImpl = globalThis.fetch
+    fetchImpl = globalThis.fetch,
+    signal = null
 }) {
+    if (signal?.aborted) {
+        return { attempted: false, aborted: true, code: CLIENT_ABORTED_CODE, error: CLIENT_ABORTED_MESSAGE };
+    }
     const conn = resolveCleanerConnectionConfig(config);
     if (!conn.ready) {
         if (conn.reason === 'incomplete_config') {
@@ -855,16 +919,19 @@ export async function cleanToolCallsWithSmallModel({
     let usedJsonObjectFallback = false;
 
     try {
+        throwIfAborted(signal);
         let resp = await postCleanerRequest(
             conn.endpoint,
             conn.apiKey,
             buildRuntimeCleanerPayload({ model: conn.model, messages, responseFormatMode, enableThinking: currentThinking }),
             deadline - Date.now(),
-            fetchImpl
+            fetchImpl,
+            signal
         );
 
         // 严格受控兼容降级：只对明确不支持 enable_thinking 或明确不支持 json_schema/response_format 的 400/422 做定向调整
         for (let fallbackStep = 0; fallbackStep < 2 && !resp.ok && (resp.status === 400 || resp.status === 422); fallbackStep++) {
+            throwIfAborted(signal);
             const remaining = deadline - Date.now();
             if (remaining <= 300) break;
 
@@ -885,7 +952,8 @@ export async function cleanToolCallsWithSmallModel({
                 conn.apiKey,
                 buildRuntimeCleanerPayload({ model: conn.model, messages, responseFormatMode, enableThinking: currentThinking }),
                 remaining,
-                fetchImpl
+                fetchImpl,
+                signal
             );
         }
 
@@ -926,7 +994,17 @@ export async function cleanToolCallsWithSmallModel({
             enableThinkingSent: currentThinking
         };
     } catch (err) {
-        const isAbort = err?.name === 'AbortError' || /abort/i.test(err?.message || '');
+        if (signal?.aborted || isClientAbortError(err, signal)) {
+            return {
+                attempted: true,
+                aborted: true,
+                code: CLIENT_ABORTED_CODE,
+                usedJsonObjectFallback,
+                enableThinkingSent: currentThinking,
+                error: CLIENT_ABORTED_MESSAGE
+            };
+        }
+        const isAbort = err?.name === 'AbortError' || /abort|CLEANER_TIMEOUT/i.test(err?.message || '');
         return {
             attempted: true,
             usedJsonObjectFallback,

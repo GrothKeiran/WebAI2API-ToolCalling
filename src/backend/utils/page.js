@@ -6,6 +6,12 @@
 import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random, resetPageInteractionState } from '../engine/utils.js';
 import { TIMEOUTS } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
+import {
+    createClientAbortError,
+    isClientAbortError,
+    throwIfAborted,
+    waitWithSignal
+} from '../../utils/abort.js';
 
 // ==========================================
 // 页面认证锁
@@ -15,9 +21,10 @@ import { logger } from '../../utils/logger.js';
  * 等待页面认证完成
  * @param {import('playwright-core').Page} page - 页面对象
  */
-export async function waitForPageAuth(page) {
+export async function waitForPageAuth(page, signal = null) {
     while (page.authState?.isHandlingAuth) {
-        await sleep(500, 1000);
+        throwIfAborted(signal);
+        await sleep(500, 1000, signal);
     }
 }
 
@@ -60,7 +67,8 @@ export function isPageAuthLocked(page) {
  * @returns {Promise<void>}
  */
 export async function waitForInput(page, selectorOrLocator, options = {}) {
-    const { timeout = TIMEOUTS.INPUT_WAIT, click = true } = options;
+    const { timeout = TIMEOUTS.INPUT_WAIT, click = true, signal = null } = options;
+    throwIfAborted(signal);
 
     const isLocator = typeof selectorOrLocator !== 'string';
     const displayName = isLocator ? 'Locator' : selectorOrLocator;
@@ -68,9 +76,12 @@ export async function waitForInput(page, selectorOrLocator, options = {}) {
 
     // 等待认证完成
     while (isPageAuthLocked(page)) {
+        throwIfAborted(signal);
         if (Date.now() - startTime >= timeout) break;
-        await sleep(500, 1000);
+        await sleep(500, 1000, signal);
     }
+
+    throwIfAborted(signal);
 
     // 计算剩余超时时间
     const elapsed = Date.now() - startTime;
@@ -78,18 +89,26 @@ export async function waitForInput(page, selectorOrLocator, options = {}) {
 
     // 等待输入框出现
     if (isLocator) {
-        await selectorOrLocator.first().waitFor({ state: 'visible', timeout: remainingTimeout }).catch(() => {
+        await waitWithSignal(
+            selectorOrLocator.first().waitFor({ state: 'visible', timeout: remainingTimeout }),
+            signal
+        ).catch((err) => {
+            if (isClientAbortError(err, signal)) throw createClientAbortError();
             throw new Error(`未找到输入框 (${displayName})`);
         });
     } else {
-        await page.waitForSelector(selectorOrLocator, { timeout: remainingTimeout }).catch(() => {
+        await waitWithSignal(
+            page.waitForSelector(selectorOrLocator, { timeout: remainingTimeout }),
+            signal
+        ).catch((err) => {
+            if (isClientAbortError(err, signal)) throw createClientAbortError();
             throw new Error(`未找到输入框 (${displayName})`);
         });
     }
 
     if (click) {
-        await safeClick(page, selectorOrLocator, { bias: 'input' });
-        await sleep(500, 1000);
+        await safeClick(page, selectorOrLocator, { bias: 'input', signal });
+        await sleep(500, 1000, signal);
     }
 }
 
@@ -98,20 +117,26 @@ export async function waitForInput(page, selectorOrLocator, options = {}) {
 // ==========================================
 
 /**
- * 导航到指定 URL 并检测 HTTP 错误
+ * 导航到指定 URL 并检测 HTTP 错误（支持 AbortSignal 立即中止等待）
  * @param {import('playwright-core').Page} page - 页面对象
  * @param {string} url - 目标 URL
  * @param {object} [options={}] - 选项
  * @param {number} [options.timeout=30000] - 超时时间（毫秒）
+ * @param {AbortSignal|null} [options.signal=null] - 客户端取消信号
  * @throws {Error} 导航失败时抛出错误
  */
 export async function gotoWithCheck(page, url, options = {}) {
-    const { timeout = TIMEOUTS.NAVIGATION } = options;
+    const { timeout = TIMEOUTS.NAVIGATION, signal = null } = options;
+    throwIfAborted(signal);
     try {
-        const response = await page.goto(url, {
-            waitUntil: 'load',
-            timeout
-        });
+        const response = await waitWithSignal(
+            page.goto(url, {
+                waitUntil: 'load',
+                timeout
+            }),
+            signal
+        );
+        throwIfAborted(signal);
         if (!response) {
             throw new Error('页面加载失败: 无响应');
         }
@@ -122,6 +147,9 @@ export async function gotoWithCheck(page, url, options = {}) {
         // 页面导航完成后重置 cursor 状态与 generation，避免跨会话/切模型后坐标状态污染
         resetPageInteractionState(page);
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         if (e.message.includes('Timeout')) {
             throw new Error('页面加载超时');
         }

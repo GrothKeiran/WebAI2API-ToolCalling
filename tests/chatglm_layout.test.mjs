@@ -69,6 +69,7 @@ function buildChatglmFixtureHtml({
   .think-mode-button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 14px; border: 1px solid #dce1eb; background: #fff; cursor: pointer; font-size: 12px; white-space: nowrap; }
   .send-button { width: 34px; height: 34px; border-radius: 50%; border: none; background: #1677ff; color: #fff; cursor: pointer; font-size: 14px; }
   .send-button--disabled { background: #c9d2e3; cursor: not-allowed; }
+  .send-button--stop { background: #1f2329; color: #fff; cursor: pointer; }
   .el-popper { position: fixed; z-index: 2000; background: #fff; border: 1px solid #dce1eb; border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); padding: 6px; display: none; }
   .el-popper.open { display: block; }
   .chat-sender-think-popover { right: 56px; bottom: 84px; width: 220px; }
@@ -170,7 +171,8 @@ window.__PROBE__ = {
   trapClicks: 0,
   submenuHoverClosedCount: 0,
   nanEvents: 0,
-  sendCount: 0
+  sendCount: 0,
+  stopClickCount: 0
 };
 function rec(arr, e) {
   if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) window.__PROBE__.nanEvents += 1;
@@ -225,7 +227,17 @@ function renderState() {
   netBadge.classList.toggle('visible', !state.isNetworking);
   netBadge.classList.toggle('network-status-button--active', state.isNetworking);
   const empty = textarea.value.trim().length === 0;
-  sendBtn.classList.toggle('send-button--disabled', empty);
+  if (state.isGenerating) {
+    sendBtn.classList.remove('send-button--disabled');
+    sendBtn.classList.add('send-button--stop');
+    sendBtn.setAttribute('aria-label', '停止生成');
+    sendBtn.textContent = '■';
+  } else {
+    sendBtn.classList.remove('send-button--stop');
+    sendBtn.setAttribute('aria-label', '发送');
+    sendBtn.textContent = '↑';
+    sendBtn.classList.toggle('send-button--disabled', empty);
+  }
 }
 
 textarea.addEventListener('input', renderState);
@@ -363,21 +375,36 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeAllPopovers();
 });
 
+let activeStreamAbortController = null;
+
 sendBtn.addEventListener('click', async () => {
+  if (sendBtn.classList.contains('send-button--stop')) {
+    window.__PROBE__.stopClickCount += 1;
+    state.isGenerating = false;
+    if (activeStreamAbortController) {
+      try { activeStreamAbortController.abort(); } catch {}
+      activeStreamAbortController = null;
+    }
+    renderState();
+    return;
+  }
   if (sendBtn.classList.contains('send-button--disabled')) return;
   window.__PROBE__.sendCount += 1;
   const text = textarea.value;
   textarea.value = '';
+  state.isGenerating = true;
   renderState();
 
   const endpoint = state.forceTaskStreamBug || state.mode === 'task'
     ? '/chatglm/mainchat-api/engine/stream'
     : '/chatglm/agent-api/chat/stream';
 
+  activeStreamAbortController = new AbortController();
   try {
     await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: activeStreamAbortController.signal,
       body: JSON.stringify({
         conversation_id: '',
         meta_data: {
@@ -391,6 +418,11 @@ sendBtn.addEventListener('click', async () => {
       })
     });
   } catch {}
+  finally {
+    activeStreamAbortController = null;
+    state.isGenerating = false;
+    renderState();
+  }
 });
 
 renderState();
@@ -765,6 +797,186 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
         assert.equal(s4.probe.trapClicks, 0, '走廊测量失败恢复期间绝不得误点底层按钮');
         assert.equal(s4.probe.sendCount, 1);
         assert.equal(s4.capturedPayloads[0].meta_data.is_networking, false);
+    } finally {
+        await browser.close();
+    }
+});
+
+test('ChatGLM 真实 Chromium 客户端取消、停止生成与同页复用回归（发送前取消零 Stop/零发送 + 3 轮长流式取消精确点 Stop 一次并恢复下一请求）', async () => {
+    const browser = await chromium.launch({
+        executablePath: '/usr/bin/chromium',
+        headless: true,
+        args: ['--no-sandbox']
+    });
+
+    try {
+        const context = await browser.newContext({ viewport: { width: 1100, height: 640 } });
+        const page = await context.newPage();
+        page._humanizeCursorMode = true;
+        page.cursor = { getLocation: () => ({ x: 10, y: 10 }) };
+
+        let holdNextStream = false;
+        let onStreamObserved = null;
+        let pendingFulfillTimers = [];
+
+        await context.route(`${CHATGLM_ORIGIN}/**`, async (route) => {
+            const req = route.request();
+            if (req.url() === `${CHATGLM_ORIGIN}/` && req.method() === 'GET') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: buildChatglmFixtureHtml({ initialMode: 'chat', initialNetworkOn: false })
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async () => {
+                                if (holdNextStream) {
+                                    if (onStreamObserved) {
+                                        const cb = onStreamObserved;
+                                        onStreamObserved = null;
+                                        cb();
+                                    }
+                                    // 模拟长时间流式生成（15s），等待页面点击 Stop 主动中止 fetch，绝不卡满 15s
+                                    await new Promise((resolve) => {
+                                        const t = setTimeout(resolve, 15000);
+                                        pendingFulfillTimers.push({ timer: t, resolve });
+                                    });
+                                    await target.fulfill({
+                                        status: 200,
+                                        contentType: 'text/event-stream; charset=utf-8',
+                                        body: makeMockSseBody('SHOULD_HAVE_ABORTED')
+                                    }).catch(() => { });
+                                    return;
+                                }
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: makeMockSseBody('AFTER_CANCEL_OK')
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            // 1. 发送前取消：刚进入输入阶段立即取消 -> 零发送、零 Stop 点击、零残留路由
+            {
+                const acPre = new AbortController();
+                const origType = page.keyboard.type.bind(page.keyboard);
+                let abortedPre = false;
+                page.keyboard.type = async (...args) => {
+                    if (!abortedPre) {
+                        abortedPre = true;
+                        acPre.abort();
+                    }
+                    return await origType(...args);
+                };
+
+                const preRes = await chatglmManifest.generate(
+                    { page, config: { backend: { pool: { waitTimeout: 15000 } } } },
+                    'short pre-send abort prompt',
+                    [],
+                    'glm-5.3-flash',
+                    { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000, signal: acPre.signal }
+                );
+                page.keyboard.type = origType;
+
+                assert.equal(preRes.aborted, true);
+                assert.equal(preRes.code, 'CLIENT_ABORTED');
+                assert.equal(wrappedHandlers.size, 0, '发送前取消不得残留路由');
+
+                const preProbe = await page.evaluate(() => window.__PROBE__);
+                assert.equal(preProbe.sendCount, 0, '发送前取消必须零发送');
+                assert.equal(preProbe.stopClickCount, 0, '发送前取消必须零 Stop 点击');
+            }
+
+            // 2. 连续 3 轮：长流式生成中主动取消 -> 精确点击 Stop 一次 + 毫秒/秒级退出（远小于 15s 超时）+ 同页下一正常请求成功
+            for (let round = 1; round <= 3; round++) {
+                const baselineListeners = page.listenerCount('response');
+                holdNextStream = true;
+                const acMid = new AbortController();
+                const streamObserved = new Promise((resolve) => { onStreamObserved = resolve; });
+
+                const genPromise = chatglmManifest.generate(
+                    { page, config: { backend: { pool: { waitTimeout: 15000 } } } },
+                    `Long streaming round ${round} (> 50 chars) verifying client cancel clicks ChatGLM stop button once.`,
+                    [],
+                    'glm-5.3-flash',
+                    { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000, signal: acMid.signal }
+                );
+
+                await streamObserved;
+                const tCancel = Date.now();
+                acMid.abort();
+                const cancelRes = await genPromise;
+                const cancelElapsed = Date.now() - tCancel;
+
+                // 清理挂起的模拟服务端定时器
+                for (const item of pendingFulfillTimers) {
+                    clearTimeout(item.timer);
+                    item.resolve();
+                }
+                pendingFulfillTimers = [];
+
+                assert.equal(cancelRes.aborted, true, `Round ${round}: 取消必须返回 aborted=true`);
+                assert.equal(cancelRes.code, 'CLIENT_ABORTED', `Round ${round}: 必须返回 CLIENT_ABORTED`);
+                assert.ok(cancelElapsed < 5000, `Round ${round}: 取消后不得等待 15s SSE 超时，实际耗时 ${cancelElapsed}ms`);
+                assert.equal(wrappedHandlers.size, 0, `Round ${round}: 取消后必须精准解绑路由`);
+                assert.equal(page.listenerCount('response'), baselineListeners, `Round ${round}: 取消后不得残留 response 监听`);
+
+                const cancelProbe = await page.evaluate(() => ({
+                    ...window.__PROBE__,
+                    stopStillActive: Boolean(document.querySelector('button.send-button--stop'))
+                }));
+                assert.equal(cancelProbe.sendCount, 1, `Round ${round}: 取消前仅发送 1 次`);
+                assert.equal(cancelProbe.stopClickCount, 1, `Round ${round}: 必须精确点击 ChatGLM 停止按钮 1 次`);
+                assert.equal(cancelProbe.stopStillActive, false, `Round ${round}: 点击停止后页面必须退出生成态`);
+                assert.equal(cancelProbe.trapClicks, 0, `Round ${round}: 零底层误点`);
+                assert.equal(cancelProbe.sidebarClicks, 0, `Round ${round}: 零侧栏误点`);
+
+                // 紧接着在同一页面发起正常请求，验证完全可复用
+                holdNextStream = false;
+                const nextRes = await chatglmManifest.generate(
+                    { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+                    `Follow-up normal request after cancel round ${round} (> 50 chars) must succeed cleanly.`,
+                    [],
+                    'glm-5.3-flash',
+                    { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000 }
+                );
+                assert.equal(nextRes.error, undefined, `Round ${round} 取消后下一请求不应报错: ${nextRes.error}`);
+                assert.equal(nextRes.text, 'AFTER_CANCEL_OK');
+                assert.equal(wrappedHandlers.size, 0);
+            }
+        } finally {
+            for (const item of pendingFulfillTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            await context.close();
+        }
     } finally {
         await browser.close();
     }

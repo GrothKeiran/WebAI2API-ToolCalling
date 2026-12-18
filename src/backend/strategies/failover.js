@@ -13,6 +13,11 @@
 import { logger } from '../../utils/logger.js';
 import { RETRY } from '../../utils/constants.js';
 import { isRetryableError, normalizeError } from '../utils/error.js';
+import {
+    createClientAbortResult,
+    isClientAbortError,
+    isClientAbortResult
+} from '../../utils/abort.js';
 
 // 重新导出错误分类函数以保持兼容性
 export { isRetryableError, normalizeError };
@@ -41,6 +46,10 @@ export function createFailoverExecutor(options = {}) {
          * @returns {Promise<object>} 执行结果
          */
         async execute(candidates, execute, meta = {}) {
+            const signal = meta?.signal || null;
+            if (signal?.aborted) {
+                return createClientAbortResult();
+            }
             if (candidates.length === 0) {
                 return { error: '没有可用的候选' };
             }
@@ -53,10 +62,18 @@ export function createFailoverExecutor(options = {}) {
             let lastError = null;
 
             for (let i = 0; i < maxAttempts; i++) {
+                if (signal?.aborted) {
+                    return createClientAbortResult();
+                }
+
                 const candidate = candidates[i];
 
                 try {
                     const result = await execute(candidate);
+
+                    if (signal?.aborted || isClientAbortResult(result, signal)) {
+                        return createClientAbortResult();
+                    }
 
                     // 成功返回
                     if (!result.error) {
@@ -79,12 +96,21 @@ export function createFailoverExecutor(options = {}) {
 
                     // 触发重试回调
                     if (i < maxAttempts - 1) {
+                        if (signal?.aborted) {
+                            return createClientAbortResult();
+                        }
                         onRetry(candidate, lastError, i + 1);
                     }
 
                 } catch (err) {
+                    if (signal?.aborted || isClientAbortError(err, signal)) {
+                        return createClientAbortResult();
+                    }
                     lastError = err.message || String(err);
                     if (i < maxAttempts - 1) {
+                        if (signal?.aborted) {
+                            return createClientAbortResult();
+                        }
                         onRetry(candidate, lastError, i + 1);
                     }
                 }
@@ -113,5 +139,8 @@ export function createFailoverExecutor(options = {}) {
  */
 export async function executeWithFailover(candidates, execute, options = {}) {
     const executor = createFailoverExecutor(options);
-    return executor.execute(candidates, execute, options.meta);
+    const meta = options.signal && !options.meta?.signal
+        ? { ...(options.meta || {}), signal: options.signal }
+        : options.meta;
+    return executor.execute(candidates, execute, meta);
 }

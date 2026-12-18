@@ -117,6 +117,7 @@ const FRONT_META_KEYS = ['id', 'adapter', 'model'];
 const SENSITIVE_META_KEY_RE = /^(?:authorization|cookie|set-cookie|token|access_?token|refresh_?token|api_?key|password|passwd|secret)$/i;
 const MAX_LOG_META_DEPTH = 4;
 const SKIP_META_VALUE = Symbol('SKIP_LOG_META');
+const INTERNAL_META_KEYS = new Set(['signal', 'abortController', 'pageOperationToken', 'isPageOwner']);
 
 /**
  * 将字符串中的任意换行符归一化为单行 ` ↵ `
@@ -140,6 +141,12 @@ function sanitizeLogString(text) {
  */
 export function sanitizeLogMeta(value, depth = 0, seen = new WeakSet()) {
     if (value === undefined || typeof value === 'function') {
+        return SKIP_META_VALUE;
+    }
+    if (
+        (typeof AbortSignal === 'function' && value instanceof AbortSignal)
+        || (typeof AbortController === 'function' && value instanceof AbortController)
+    ) {
         return SKIP_META_VALUE;
     }
     if (value === null || typeof value === 'number' || typeof value === 'boolean') {
@@ -210,7 +217,7 @@ export function formatLogMeta(meta = {}) {
     const parts = [];
 
     for (const [k, v] of Object.entries(meta)) {
-        if (FRONT_META_KEYS.includes(k)) continue;
+        if (FRONT_META_KEYS.includes(k) || INTERNAL_META_KEYS.has(k)) continue;
         if (v === undefined || typeof v === 'function') continue;
 
         if (SENSITIVE_META_KEY_RE.test(k)) {

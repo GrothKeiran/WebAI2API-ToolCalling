@@ -9,6 +9,12 @@
  */
 
 import { logger } from '../../utils/logger.js';
+import {
+    CLIENT_ABORTED_CODE,
+    CLIENT_ABORTED_MESSAGE,
+    isClientAbortError,
+    isClientAbortResult
+} from '../../utils/abort.js';
 import { validateToolCalls } from './schema.js';
 import { parseXmlToolCalls, stripThinkingBlocks, truncateFabricatedToolOutput } from './xmlParser.js';
 import { ANY_CALL_OPEN_RE, BRIDGE_CALL_TAG, createParamBlockRegex } from './xmlProtocol.js';
@@ -91,8 +97,8 @@ function unwrapXmlParam(raw) {
 }
 
 /**
- * 从原文中提取所有显式出现的 `<name>...</name>` 与 `<param name="...">...</param>`
- * （即使外层 `</tool_call>` 缺失，仍可用于防止小模型替换工具名或改写已有参数值）
+ * 从原文中提取所有显式出现的 `<name>...</name>` 与 `<bridge_param name="...">` / `<param name="...">`
+ * （即使外层闭合标签缺失，仍可用于防止小模型替换工具名或改写已有参数值）
  * @param {string} rawText
  * @returns {{explicitNames: string[], explicitParams: Map<string, string[]>}}
  */
@@ -135,7 +141,7 @@ function extractExplicitXmlFragments(rawText) {
 export function verifyCleanedCallsAgainstRawOutput(cleanedCalls, rawOutput) {
     const errors = [];
     const fullRawStr = String(rawOutput || '');
-    // 若原文已包含 <tool_call 块，则将溯源范围收紧到 <tool_call 区域内，防止前置闲聊中的偶然词（如 true/false/path）为幻觉补参背书
+    // 若原文已包含 <bridge_call / <tool_call 块，则将溯源范围收紧到调用块区域内，防止前置闲聊中的偶然词（如 true/false/path）为幻觉补参背书
     const firstToolCallIdx = fullRawStr.search(ANY_CALL_OPEN_RE);
     const rawStr = firstToolCallIdx !== -1 ? fullRawStr.slice(firstToolCallIdx) : fullRawStr;
     const unescapedRaw = decodeCommonEscapes(rawStr);
@@ -340,8 +346,12 @@ async function evaluateSingleAttempt({
     toolContext,
     toolConfig,
     meta,
-    fetchImpl
+    fetchImpl,
+    signal = null
 }) {
+    if (signal?.aborted) {
+        return { resolved: true, aborted: true, mode: 'aborted', path: 'client_aborted', cleanedText: '' };
+    }
     const { tools, toolChoice, parallelToolCalls } = toolContext;
     const knownToolNames = tools.map(t => t.name);
     const rawText = typeof result?.text === 'string' ? result.text : '';
@@ -440,7 +450,7 @@ async function evaluateSingleAttempt({
             } else if (toolChoice?.mode === 'specific' && toolChoice.name) {
                 failureReasons.push(`当前要求必须调用工具 "${toolChoice.name}"，但回复中未检测到合法的 <${BRIDGE_CALL_TAG}> 标签`);
             } else if (toolChoice?.mode === 'required') {
-                failureReasons.push('当前 tool_choice 为 required，必须调用至少一个工具，但回复中未检测到 <tool_call> 标签');
+                failureReasons.push(`当前 tool_choice 为 required，必须调用至少一个工具，但回复中未检测到 <${BRIDGE_CALL_TAG}> 标签`);
             } else {
                 failureReasons.push('工具调用格式不合法');
             }
@@ -473,6 +483,10 @@ async function evaluateSingleAttempt({
         reasons: failureReasons
     });
 
+    if (signal?.aborted) {
+        return { resolved: true, aborted: true, mode: 'aborted', path: 'client_aborted', cleanedText: parsed.cleanedText };
+    }
+
     // 3. 慢通道：外部小模型受限解码清洗
     const cleanerResult = await cleanToolCallsWithSmallModel({
         rawOutput: parsed.cleanedText,
@@ -481,8 +495,13 @@ async function evaluateSingleAttempt({
         failureReasons,
         config: toolConfig?.fallback_cleaner,
         meta,
-        fetchImpl
+        fetchImpl,
+        signal
     });
+
+    if (signal?.aborted || cleanerResult?.aborted) {
+        return { resolved: true, aborted: true, mode: 'aborted', path: 'client_aborted', cleanedText: parsed.cleanedText };
+    }
 
     if (cleanerResult.attempted) {
         if (cleanerResult.error) {
@@ -596,15 +615,30 @@ export async function runToolCallingPipeline({
     toolConfig,
     retryGenerate,
     meta = {},
-    fetchImpl
+    fetchImpl,
+    signal = null
 }) {
+    const abortedReturn = () => ({
+        mode: 'aborted',
+        code: CLIENT_ABORTED_CODE,
+        error: CLIENT_ABORTED_MESSAGE,
+        content: null,
+        reasoning: null,
+        path: 'client_aborted',
+        degraded: false
+    });
+
+    if (signal?.aborted) {
+        return abortedReturn();
+    }
+
     const silentRetryCfg = toolConfig?.silent_retry || { enabled: true, max_retries: 1 };
     const silentRetryEnabled = silentRetryCfg.enabled !== false;
     const maxRetries = silentRetryEnabled && Number.isInteger(silentRetryCfg.max_retries) && silentRetryCfg.max_retries > 0
         ? silentRetryCfg.max_retries
         : 0;
 
-    // 保留首次主模型原始正文（剥离思考块与伪造 tool_result），确保重试彻底失败时安全降级、不被临时纠错污染
+    // 保留首次主模型安全正文（剥离思考块与伪造桥接结果），确保重试彻底失败时安全降级、不被临时纠错污染
     const initialRawText = typeof initialResult?.text === 'string' ? initialResult.text : '';
     const initialCleanText = truncateFabricatedToolOutput(stripThinkingBlocks(initialRawText)).text;
     const initialReasoning = initialResult?.reasoning || null;
@@ -613,14 +647,23 @@ export async function runToolCallingPipeline({
     let lastFailureReasons = [];
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (signal?.aborted) {
+            return abortedReturn();
+        }
+
         const evalRes = await evaluateSingleAttempt({
             result: currentResult,
             attempt,
             toolContext,
             toolConfig,
             meta,
-            fetchImpl
+            fetchImpl,
+            signal
         });
+
+        if (signal?.aborted || evalRes.aborted || evalRes.mode === 'aborted') {
+            return abortedReturn();
+        }
 
         if (evalRes.resolved) {
             return {
@@ -638,6 +681,10 @@ export async function runToolCallingPipeline({
         // 若已达到最大重试次数或未开启/无回调，跳出并安全降级
         if (attempt >= maxRetries || typeof retryGenerate !== 'function') {
             break;
+        }
+
+        if (signal?.aborted) {
+            return abortedReturn();
         }
 
         const nextAttempt = attempt + 1;
@@ -661,6 +708,9 @@ export async function runToolCallingPipeline({
 
         try {
             const retryResult = await retryGenerate(retryPrompt, nextAttempt);
+            if (signal?.aborted || isClientAbortResult(retryResult, signal)) {
+                return abortedReturn();
+            }
             const hasRetryText = typeof retryResult?.text === 'string' && retryResult.text.trim().length > 0;
             const allowEmptyNativeRecovery = retryResult?.nativeToolAttempted === true && !retryResult?.error;
             if (!retryResult || retryResult.error || (!hasRetryText && !allowEmptyNativeRecovery)) {
@@ -673,6 +723,9 @@ export async function runToolCallingPipeline({
             }
             currentResult = retryResult;
         } catch (err) {
+            if (signal?.aborted || isClientAbortError(err, signal)) {
+                return abortedReturn();
+            }
             logger.warn('工具调用', `[ToolCall] silent_retry_${nextAttempt}_error`, {
                 ...meta,
                 attempt: nextAttempt,
@@ -682,8 +735,12 @@ export async function runToolCallingPipeline({
         }
     }
 
-    // 达到上限仍失败：仅在剥离思考块与伪造 tool_result 后的首次安全正文非空时降级透传（绝不回退未清洗原文，也不让临时纠错污染客户端响应）；
-    // 若清洗后无有效正文（如纯原生误调、仅有思考块或伪造 tool_result），明确返回错误避免向客户端吐出空成功或泄漏内部草稿。
+    if (signal?.aborted) {
+        return abortedReturn();
+    }
+
+    // 达到上限仍失败：仅在剥离思考块与伪造桥接结果后的首次安全正文非空时降级透传（绝不回退未清洗原文，也不让临时纠错污染客户端响应）；
+    // 若清洗后无有效正文（如纯原生误调、仅有思考块或伪造桥接结果），明确返回错误避免向客户端吐出空成功或泄漏内部草稿。
     const fallbackContent = (initialCleanText || '').trim();
     if (!fallbackContent) {
         logger.warn('工具调用', '[ToolCall] degraded_empty_failed', {
