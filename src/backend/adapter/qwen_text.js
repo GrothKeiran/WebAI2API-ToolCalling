@@ -90,12 +90,53 @@ export function isQwenSettingsUpdateUrl(url) {
 }
 
 /**
- * 归一化模型显示文本用于精确相等比对（避免 Max / Plus 子串误匹配）
+ * 模型触发器候选选择器（兼容桌面端与中英文窄视口按钮）
+ */
+export const QWEN_MODEL_TRIGGER_SELECTORS = Object.freeze([
+    'div.wms-trigger[role="button"]',
+    'div.wms-trigger',
+    'button[aria-label*="Select Model" i]',
+    'button[aria-label*="模型"]'
+]);
+
+const QWEN_MODE_OPEN_SELECTORS = Object.freeze([
+    '.mode-select-open',
+    '[aria-label="选择模式"]',
+    '[aria-label="Select mode"]'
+]);
+
+const QWEN_CONTROL_CLICK_TIMEOUT_MS = 5000;
+const QWEN_MODEL_TRIGGER_WAIT_MS = 4500;
+
+/**
+ * 归一化模型显示文本用于精确主名称比对（避免 Max / Plus 子串误匹配）
+ * - 优先提取非空主行（若首行仅为"模型"/"Select Model"等界面前缀则取下一行）；
+ * - 去除界面前缀（如"模型 "、"Select Model:"）与尾部空格分隔角标（如 New / Beta / Preview / 免费 / ▾）；
+ * - 禁止宽泛子串匹配，保留完整模型名边界（例如 Qwen3.8-Max 绝不误命中 Qwen4-Max）。
  * @param {string} raw
  * @returns {string}
  */
-function normalizeModelLabel(raw) {
-    return String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+export function normalizeModelLabel(raw) {
+    const lines = String(raw || '')
+        .split(/\r?\n/)
+        .map(line => line.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+    if (lines.length === 0) return '';
+
+    let primary = lines[0];
+    if (/^(?:模型|select\s+model|model)\s*[:：]?$/i.test(primary) && lines.length > 1) {
+        primary = lines[1];
+    }
+
+    primary = primary.replace(/^(?:模型|select\s+model|model)\s*[:：]?\s*/i, '');
+    // 仅剥离尾部以空白分隔的界面角标/下拉符号，不破坏连字符模型名本身
+    let prev = '';
+    while (primary !== prev) {
+        prev = primary;
+        primary = primary.replace(/\s+(?:new|beta|preview|alpha|free|新|推荐|限免|免费|▾|▼|⌄|v)$/i, '').trim();
+    }
+
+    return primary.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 /**
@@ -431,6 +472,208 @@ async function isLocatorVisibleSafe(loc) {
 }
 
 /**
+ * 判断元素是否真正可见且具备有效点击盒模型（严格排除 display:none / 0x0 隐藏节点）
+ * @param {import('playwright-core').Locator} loc
+ * @returns {Promise<boolean>}
+ */
+async function isLocatorClickableVisible(loc) {
+    if (!loc) return false;
+    if (typeof loc.isVisible === 'function') {
+        const visible = await loc.isVisible().catch(() => false);
+        if (!visible) return false;
+    }
+    if (typeof loc.boundingBox === 'function') {
+        const box = await loc.boundingBox({ timeout: 1000 }).catch(() => null);
+        if (!box || !(box.width > 0 && box.height > 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * 枚举某 locator 对应的全部候选节点（兼容轻量 mock 的 .first() 与真实 Playwright 的 .count()/.nth()）
+ * @param {import('playwright-core').Locator} group
+ * @param {number} [maxItems=12]
+ * @returns {Promise<Array<import('playwright-core').Locator>>}
+ */
+async function enumerateLocatorCandidates(group, maxItems = 12) {
+    if (!group) return [];
+    if (typeof group.count === 'function' && typeof group.nth === 'function') {
+        const total = await group.count().catch(() => 0);
+        const items = [];
+        for (let i = 0; i < Math.min(total, maxItems); i++) {
+            items.push(group.nth(i));
+        }
+        return items;
+    }
+    if (typeof group.first === 'function') {
+        const first = group.first();
+        if (first && (await first.count?.().catch(() => 0)) > 0) {
+            return [first];
+        }
+    }
+    return [];
+}
+
+/**
+ * 在候选选择器列表中定位第一个真正可见且可点击的节点（严禁不经可见性过滤直接 .first()）
+ * @param {import('playwright-core').Page} page
+ * @param {readonly string[]} selectors
+ * @returns {Promise<import('playwright-core').Locator|null>}
+ */
+async function findFirstVisibleLocator(page, selectors) {
+    if (!page || typeof page.locator !== 'function') return null;
+    for (const sel of selectors) {
+        const group = page.locator(sel);
+        const candidates = await enumerateLocatorCandidates(group);
+        for (const cand of candidates) {
+            if (await isLocatorClickableVisible(cand)) {
+                return cand;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * 在短轮询窗口内等待真正可见的 Qwen 模型触发器挂载完成（避免页面刚渲染出输入框时误判未找到或命中隐藏元素）
+ * @param {import('playwright-core').Page} page
+ * @param {number} [timeoutMs=4500]
+ * @returns {Promise<import('playwright-core').Locator|null>}
+ */
+export async function waitForVisibleQwenModelTrigger(page, timeoutMs = QWEN_MODEL_TRIGGER_WAIT_MS) {
+    const budget = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : QWEN_MODEL_TRIGGER_WAIT_MS;
+    const deadline = Date.now() + budget;
+
+    while (true) {
+        const visibleTrigger = await findFirstVisibleLocator(page, QWEN_MODEL_TRIGGER_SELECTORS);
+        if (visibleTrigger) {
+            return visibleTrigger;
+        }
+        if (Date.now() >= deadline) {
+            return null;
+        }
+        await sleep(120, 180);
+    }
+}
+
+/**
+ * 校验模型触发器当前显示的主模型名是否与目标模型集合精确匹配
+ * @param {import('playwright-core').Locator} trigger
+ * @param {Set<string>|string[]} targetNames
+ * @returns {Promise<boolean>}
+ */
+export async function isQwenModelTriggerMatched(trigger, targetNames) {
+    if (!trigger) return false;
+    const targetSet = targetNames instanceof Set
+        ? targetNames
+        : new Set((Array.isArray(targetNames) ? targetNames : [targetNames]).map(normalizeModelLabel).filter(Boolean));
+    if (targetSet.size === 0) return false;
+
+    const rawText = await trigger.innerText?.().catch(() => '');
+    const normalizedText = normalizeModelLabel(rawText);
+    if (normalizedText && targetSet.has(normalizedText)) {
+        return true;
+    }
+
+    // 窄视口图标/按钮回退读取 aria-label（如 "模型 Qwen4-Max"）
+    if (typeof trigger.getAttribute === 'function') {
+        const ariaLabel = await trigger.getAttribute('aria-label').catch(() => '');
+        const normalizedAria = normalizeModelLabel(ariaLabel);
+        if (normalizedAria && targetSet.has(normalizedAria)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Qwen 专用短超时稳健点击：
+ * 1) 优先使用 safeClick({ waitStable: false, timeout }) 避免无 GPU/Xvfb 动画等稳与 ghost-cursor 25s 卡死；
+ * 2) 失败时回退 Playwright 原生 locator.click({ force: true, timeout })；
+ * 3) 最后在确认元素可见的前提下触发 DOM click()；
+ * 4) 失败时返回包含明确阶段名称的脱敏错误（绝不输出 locator 文本或凭据）。
+ * @param {import('playwright-core').Page} page
+ * @param {import('playwright-core').Locator} locator
+ * @param {object} [options={}]
+ * @param {string} [options.stage='点击 Qwen 控件']
+ * @param {string} [options.bias='button']
+ * @param {number} [options.timeout=5000]
+ * @param {object} [options.meta={}]
+ */
+export async function clickQwenControl(page, locator, options = {}) {
+    const {
+        stage = '点击 Qwen 控件',
+        bias = 'button',
+        timeout = QWEN_CONTROL_CLICK_TIMEOUT_MS,
+        meta = {}
+    } = options;
+
+    if (!locator) {
+        throw new Error(`[${stage}] 目标控件不存在`);
+    }
+
+    const errors = [];
+
+    // 1. 短超时 safeClick（关闭 waitStable 避免弹窗/顶栏动画等待卡死）
+    try {
+        await safeClick(page, locator, { bias, waitStable: false, timeout });
+        return { method: 'safeClick' };
+    } catch (e) {
+        const msg = String(e?.message || 'safeClick_failed').replace(/\r?\n/g, ' ').slice(0, 120);
+        errors.push(`safeClick(${msg})`);
+        logger.debug('适配器', `[${stage}] safeClick 未命中或超时，尝试原生点击回退`, { ...meta, stage });
+    }
+
+    // 2. Playwright 原生 locator.click({ force: true, timeout })
+    if (typeof locator.click === 'function') {
+        try {
+            await locator.click({ force: true, timeout });
+            return { method: 'locatorClick' };
+        } catch (e) {
+            const msg = String(e?.message || 'locator_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
+            errors.push(`locatorClick(${msg})`);
+            logger.debug('适配器', `[${stage}] 原生点击失败，尝试可见元素 DOM click 回退`, { ...meta, stage });
+        }
+    }
+
+    // 3. 确认元素可见后的 DOM click() 兜底
+    const visibleForDomClick = await isLocatorClickableVisible(locator);
+    if (visibleForDomClick) {
+        if (typeof locator.evaluate === 'function') {
+            try {
+                await locator.evaluate((el) => {
+                    if (el && typeof el.click === 'function') {
+                        el.click();
+                    }
+                });
+                return { method: 'domClick' };
+            } catch (e) {
+                const msg = String(e?.message || 'dom_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
+                errors.push(`domClick(${msg})`);
+            }
+        } else if (typeof locator.elementHandle === 'function') {
+            try {
+                const handle = await locator.elementHandle({ timeout: Math.min(timeout, 2000) });
+                if (handle && typeof handle.click === 'function') {
+                    await handle.click({ force: true, timeout: Math.min(timeout, 3000) });
+                    return { method: 'handleClick' };
+                }
+            } catch (e) {
+                const msg = String(e?.message || 'handle_click_failed').replace(/\r?\n/g, ' ').slice(0, 120);
+                errors.push(`handleClick(${msg})`);
+            }
+        }
+    } else {
+        errors.push('element_not_visible');
+    }
+
+    throw new Error(`[${stage}] 点击失败: ${errors.join(' -> ')}`);
+}
+
+/**
  * 在指定选项列表中按完整模型名精确查找可见匹配项
  * @param {import('playwright-core').Locator} optionsLocator
  * @param {Set<string>} normalizedTargetSet
@@ -451,8 +694,9 @@ async function findExactVisibleModelOption(optionsLocator, normalizedTargetSet) 
 
 /**
  * 通过页面模型选择器切换目标模型
- * 流程：检查当前模型 -> 打开 .wms-trigger -> 主菜单精确匹配 -> 未命中时 hover .wms-more-entry（未展开再 click）
- *      -> 等待可见 .wms-popup--secondary -> 二级菜单精确匹配并点击 -> 重读 .wms-trigger 确认切换成功
+ * 流程：等待可见触发器 -> 检查当前模型 -> 短超时点击打开下拉菜单 -> 主菜单精确匹配
+ *      -> 未命中时展开 .wms-more-entry 二级菜单（已展开不重复点击）-> 等待可见 .wms-popup--secondary
+ *      -> 二级菜单精确匹配并点击 -> 重读可见触发器确认切换成功（fail-closed，绝不误用默认模型）
  * @param {import('playwright-core').Page} page
  * @param {object} modelConfig
  * @param {object} meta
@@ -465,53 +709,75 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
     const normalizedTargetSet = new Set(
         [normalizeModelLabel(targetName), normalizeModelLabel(targetCode)].filter(Boolean)
     );
-
-    const isTriggerMatched = async (trigger) => {
-        const currentText = normalizeModelLabel(await trigger.innerText().catch(() => ''));
-        return Boolean(currentText) && normalizedTargetSet.has(currentText);
-    };
+    const triggerWaitMs = Number.isFinite(meta?.modelTriggerTimeoutMs)
+        ? meta.modelTriggerTimeoutMs
+        : QWEN_MODEL_TRIGGER_WAIT_MS;
+    const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
+        ? meta.controlClickTimeoutMs
+        : QWEN_CONTROL_CLICK_TIMEOUT_MS;
 
     try {
-        const trigger = page.locator('div.wms-trigger[role="button"], button[aria-label*="Select Model" i], div.wms-trigger').first();
-        if (await trigger.count() === 0) {
-            return { ok: false, error: `未找到 Qwen 模型选择器，无法确认目标模型: ${targetName}` };
+        // 1. 短窗口轮询等待真正可见的模型触发器（跳过隐藏元素，兼容中英文/窄屏按钮）
+        const trigger = await waitForVisibleQwenModelTrigger(page, triggerWaitMs);
+        if (!trigger) {
+            return { ok: false, error: `[定位模型选择器] 未找到可见的 Qwen 模型选择器，无法确认目标模型: ${targetName}` };
         }
 
-        if (await isTriggerMatched(trigger)) {
+        // 2. 当前模型已匹配时直接跳过点击
+        if (await isQwenModelTriggerMatched(trigger, normalizedTargetSet)) {
             logger.debug('适配器', `Qwen 当前已选中目标模型: ${targetName}`, meta);
             return { ok: true };
         }
 
-        await safeClick(page, trigger, { bias: 'button' });
-        await sleep(250, 400);
+        // 3. 点击打开模型下拉菜单并短暂等待选项渲染
+        await clickQwenControl(page, trigger, {
+            stage: '打开模型下拉菜单',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            meta
+        });
 
-        // 1. 先在主下拉菜单中精确查找可见选项
         const primaryOptions = page.locator('div.wms-list__item[role="option"]');
+        const menuWaitDeadline = Date.now() + 1800;
+        while ((await primaryOptions.count().catch(() => 0)) === 0 && Date.now() < menuWaitDeadline) {
+            await sleep(100, 160);
+        }
+
+        // 4. 仅从主菜单可见项中精确匹配
         let matchedOpt = await findExactVisibleModelOption(primaryOptions, normalizedTargetSet);
 
-        // 2. 主菜单未命中时，展开「展开更多模型」(.wms-more-entry) 二级菜单
+        // 5. 主菜单未命中时，展开「展开更多模型」(.wms-more-entry) 二级菜单
         if (!matchedOpt) {
             const moreEntry = page.locator('.wms-more-entry').first();
             if (await moreEntry.count().catch(() => 0) > 0 && await isLocatorVisibleSafe(moreEntry)) {
                 const secondaryPopup = page.locator('.wms-popup--secondary').first();
-
-                // 先 hover，仅在二级菜单未展开时再 click（避免 hover 已展开后 click 反而收起）
-                if (typeof moreEntry.hover === 'function') {
-                    await moreEntry.hover().catch(() => { });
-                    await sleep(250, 400);
-                }
-
                 let secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
                     && await isLocatorVisibleSafe(secondaryPopup);
 
+                // 已展开则不重复点击；未展开时先 hover，仍未展开再 click
                 if (!secondaryVisible) {
-                    await safeClick(page, moreEntry, { bias: 'button' });
-                    await sleep(250, 400);
-                    if (typeof secondaryPopup.waitFor === 'function') {
-                        await secondaryPopup.waitFor({ state: 'visible', timeout: 2500 }).catch(() => { });
+                    if (typeof moreEntry.hover === 'function') {
+                        await moreEntry.hover({ timeout: Math.min(clickTimeoutMs, 3000) }).catch(() => { });
+                        await sleep(220, 350);
                     }
+
                     secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
                         && await isLocatorVisibleSafe(secondaryPopup);
+
+                    if (!secondaryVisible) {
+                        await clickQwenControl(page, moreEntry, {
+                            stage: '展开更多模型',
+                            bias: 'button',
+                            timeout: clickTimeoutMs,
+                            meta
+                        });
+                        await sleep(220, 350);
+                        if (typeof secondaryPopup.waitFor === 'function') {
+                            await secondaryPopup.waitFor({ state: 'visible', timeout: 2500 }).catch(() => { });
+                        }
+                        secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
+                            && await isLocatorVisibleSafe(secondaryPopup);
+                    }
                 }
 
                 if (secondaryVisible) {
@@ -528,27 +794,43 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
 
         if (!matchedOpt) {
             await page.keyboard.press('Escape').catch(() => { });
-            return { ok: false, error: `Qwen 页面模型列表中未找到目标模型: ${targetName}` };
+            return { ok: false, error: `[查找目标模型项] Qwen 页面模型列表中未找到目标模型: ${targetName}` };
         }
 
         logger.info('适配器', `切换 Qwen 模型 -> ${targetName}`, meta);
-        await safeClick(page, matchedOpt, { bias: 'button' });
-        await sleep(250, 400);
+        await clickQwenControl(page, matchedOpt, {
+            stage: '点击目标模型项',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            meta
+        });
+        await sleep(200, 320);
 
-        // 3. 重新读取当前模型确认切换确实生效，绝不静默退回默认模型
-        if (await isTriggerMatched(trigger)) {
+        // 6. 重新读取当前可见 trigger 确认切换确实生效（允许短暂 React 状态更新后二次核验，绝不静默退回默认模型）
+        const checkSelected = async () => {
+            if (await isQwenModelTriggerMatched(trigger, normalizedTargetSet)) {
+                return true;
+            }
+            const refreshed = await findFirstVisibleLocator(page, QWEN_MODEL_TRIGGER_SELECTORS);
+            if (refreshed && refreshed !== trigger) {
+                return await isQwenModelTriggerMatched(refreshed, normalizedTargetSet);
+            }
+            return false;
+        };
+
+        if (await checkSelected()) {
             return { ok: true };
         }
 
-        // 某些情况下 React 状态更新稍有延迟，短暂再核验一次
-        await sleep(200, 350);
-        if (await isTriggerMatched(trigger)) {
+        await sleep(220, 360);
+        if (await checkSelected()) {
             return { ok: true };
         }
 
-        const actualAfter = ((await trigger.innerText().catch(() => '')) || '').trim() || 'unknown';
+        const refreshedForDiag = (await findFirstVisibleLocator(page, QWEN_MODEL_TRIGGER_SELECTORS)) || trigger;
+        const actualAfter = normalizeModelLabel(await refreshedForDiag.innerText?.().catch(() => '')) || 'unknown';
         await page.keyboard.press('Escape').catch(() => { });
-        return { ok: false, error: `切换 Qwen 模型后校验不匹配: 期望 ${targetName}，实际为 ${actualAfter}` };
+        return { ok: false, error: `[确认模型切换结果] 切换 Qwen 模型后校验不匹配: 期望 ${targetName}，实际为 ${actualAfter}` };
     } catch (e) {
         await page.keyboard.press('Escape').catch(() => { });
         return { ok: false, error: `切换 Qwen 模型失败: ${e.message}` };
@@ -561,13 +843,16 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
  * @param {boolean} thinking
  * @param {object} meta
  */
-async function configureQwenThinkingMode(page, thinking, meta = {}) {
+export async function configureQwenThinkingMode(page, thinking, meta = {}) {
     const desiredMode = thinking ? 'thinking' : 'fast';
     const labelRegex = thinking ? /思考|Thinking/i : /快速|Fast/i;
+    const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
+        ? meta.controlClickTimeoutMs
+        : QWEN_CONTROL_CLICK_TIMEOUT_MS;
 
     try {
-        const selector = page.locator('.qwen-thinking-selector').first();
-        if (await selector.count() === 0) return;
+        const selector = await findFirstVisibleLocator(page, ['.qwen-thinking-selector']);
+        if (!selector) return;
 
         const currentMode = ((await selector.getAttribute('data-mode').catch(() => '')) || '').trim().toLowerCase();
         if (currentMode === desiredMode) {
@@ -575,16 +860,30 @@ async function configureQwenThinkingMode(page, thinking, meta = {}) {
             return;
         }
 
-        const trigger = selector.locator('.qwen-chat-v2-dropdown-menu-select').first();
-        const clickTarget = (await trigger.count()) > 0 ? trigger : selector;
-        await safeClick(page, clickTarget, { bias: 'button' });
-        await sleep(200, 350);
+        const innerTrigger = typeof selector.locator === 'function'
+            ? selector.locator('.qwen-chat-v2-dropdown-menu-select').first()
+            : null;
+        const clickTarget = innerTrigger && (await innerTrigger.count().catch(() => 0)) > 0
+            ? innerTrigger
+            : selector;
+        await clickQwenControl(page, clickTarget, {
+            stage: '打开思考模式菜单',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            meta
+        });
+        await sleep(180, 300);
 
         const menuItem = page.locator('[role="menuitem"].qwen-chat-v2-dropdown-menu-item').filter({ hasText: labelRegex }).first();
-        if (await menuItem.count() > 0) {
+        if (await menuItem.count().catch(() => 0) > 0 && await isLocatorVisibleSafe(menuItem)) {
             logger.info('适配器', `切换 Qwen 思考模式: ${currentMode || 'unknown'} -> ${desiredMode}`, meta);
-            await safeClick(page, menuItem, { bias: 'button' });
-            await sleep(200, 350);
+            await clickQwenControl(page, menuItem, {
+                stage: '选择思考模式项',
+                bias: 'button',
+                timeout: clickTimeoutMs,
+                meta
+            });
+            await sleep(180, 300);
         } else {
             await page.keyboard.press('Escape').catch(() => { });
         }
@@ -602,14 +901,22 @@ async function configureQwenThinkingMode(page, thinking, meta = {}) {
  */
 export async function clearQwenSelectedModes(page, meta = {}) {
     let closedCount = 0;
+    const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
+        ? meta.controlClickTimeoutMs
+        : 4000;
     try {
         const closeBtns = page.locator('div.mode-select-current-mode span.mode-select-current-mode-close');
         const count = await closeBtns.count();
         for (let i = 0; i < count; i++) {
             logger.info('适配器', '关闭 Qwen 输入栏已选网页模式胶囊（如网页搜索/工具）', meta);
-            await safeClick(page, closeBtns.first(), { bias: 'button' });
+            await clickQwenControl(page, closeBtns.first(), {
+                stage: '关闭已选网页模式胶囊',
+                bias: 'button',
+                timeout: clickTimeoutMs,
+                meta
+            });
             closedCount += 1;
-            await sleep(150, 300);
+            await sleep(150, 260);
         }
     } catch (e) {
         logger.debug('适配器', `关闭 Qwen 模式胶囊失败: ${e.message}`, meta);
@@ -707,27 +1014,34 @@ export function verifyQwenToolsUpdatePayload(requestBody, expectedKeys = QWEN_KN
  * @returns {Promise<{ ok: boolean, alreadyDisabled?: boolean, guestDisabled?: boolean, updated?: boolean, error?: string }>}
  */
 export async function ensureQwenToolsDisabled(page, meta = {}) {
+    const clickTimeoutMs = Number.isFinite(meta?.controlClickTimeoutMs)
+        ? meta.controlClickTimeoutMs
+        : QWEN_CONTROL_CLICK_TIMEOUT_MS;
     const closeMenuSafely = async () => {
         await page.keyboard?.press?.('Escape').catch(() => { });
         await sleep(120, 220);
     };
 
     try {
-        const modeBtn = page.locator('.mode-select-open, [aria-label="选择模式"], [aria-label="Select mode"]').first();
-        const modeBtnCount = await modeBtn.count().catch(() => 0);
+        const modeBtn = await findFirstVisibleLocator(page, QWEN_MODE_OPEN_SELECTORS);
 
-        if (modeBtnCount === 0) {
-            // 仅当页面已处于登录态却缺失模式菜单时 fail-closed；未登录/极简测试页面允许交由请求级强拦截保护
+        if (!modeBtn) {
+            // 仅当页面已处于登录态却缺失可见模式菜单时 fail-closed；未登录/极简测试页面允许交由请求级强拦截保护
             const authed = await isQwenPageAuthenticated(page);
             if (authed) {
-                return { ok: false, error: '未找到 Qwen 模式选择菜单，无法确认内置工具已关闭' };
+                return { ok: false, error: '[打开模式选择菜单] 未找到可见的 Qwen 模式选择菜单，无法确认内置工具已关闭' };
             }
             return { ok: true, guestDisabled: true };
         }
 
-        // 1. 打开 `+` 模式菜单
-        await safeClick(page, modeBtn, { bias: 'button' });
-        await sleep(220, 360);
+        // 1. 打开 `+` 模式菜单（短超时 + 原生点击回退）
+        await clickQwenControl(page, modeBtn, {
+            stage: '打开模式选择菜单',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            meta
+        });
+        await sleep(200, 340);
 
         const switchLoc = page.locator(
             '.mode-select-tools-right button[role="switch"], [role="menuitem"].mode-select-common-item--control button[role="switch"]'
@@ -816,7 +1130,12 @@ export async function ensureQwenToolsDisabled(page, meta = {}) {
         settingsRespPromise.catch(() => { });
 
         logger.info('适配器', '关闭 Qwen 账号级内置「工具」总开关...', meta);
-        await safeClick(page, switchLoc, { bias: 'center' });
+        await clickQwenControl(page, switchLoc, {
+            stage: '关闭 Qwen 工具总开关',
+            bias: 'center',
+            timeout: clickTimeoutMs,
+            meta
+        });
 
         try {
             await settingsRespPromise;

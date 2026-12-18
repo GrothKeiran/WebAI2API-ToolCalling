@@ -12,8 +12,13 @@ import {
     verifyQwenRequestSafeForSend,
     verifyQwenToolsUpdatePayload,
     isQwenChatCompletionUrl,
+    normalizeModelLabel,
+    waitForVisibleQwenModelTrigger,
+    isQwenModelTriggerMatched,
+    clickQwenControl,
     expandQwenAdapterModels,
     selectQwenModel,
+    configureQwenThinkingMode,
     ensureQwenToolsDisabled,
     captureQwenDomBaseline,
     extractQwenReplyFromDom,
@@ -1124,4 +1129,471 @@ test('14. 真实脱敏 Fast/Thinking Payload 强制禁搜（即使 UI 关工具�
     assert.ok(abortRes.error.includes('强制禁搜拦截阶段已安全中止'));
     assert.equal(page.unrouteCalls.length, 1);
     assert.equal(page.unrouteCalls[0].handler, page.routeCalls[0].handler);
+});
+
+// ==================== 新增：可见触发器轮询、短超时点击回退与阶段错误测试 ====================
+
+test('15. 模型触发器延迟挂载、跳过隐藏候选、兼容中文窄屏按钮、主名归一化防误匹配与已选中免点击', async () => {
+    // 15a. normalizeModelLabel：支持前缀、换行、角标，且严防 Qwen3.8-Max 误命中 Qwen4-Max
+    assert.equal(normalizeModelLabel('Qwen4-Max'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('模型 Qwen4-Max'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('模型\nQwen4-Max'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('Select Model: Qwen4-Max'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('Qwen4-Max\nNew'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('Qwen4-Max Beta ▾'), 'qwen4-max');
+    assert.equal(normalizeModelLabel('Qwen3.8-Max'), 'qwen3.8-max');
+    assert.notEqual(normalizeModelLabel('Qwen3.8-Max'), normalizeModelLabel('Qwen4-Max'));
+
+    // 15b. 第 1 个 .wms-trigger 隐藏（0x0），第 2 个延迟 2 轮后出现为中文窄屏 button[aria-label*="模型"]
+    let pollRound = 0;
+    let triggerClicked = 0;
+    const delayedPage = {
+        _humanizeCursorMode: false,
+        keyboard: { async press() {} },
+        locator(sel) {
+            if (sel.includes('wms-trigger')) {
+                // 始终返回 2 个候选：第 0 个隐藏，第 1 个 0x0 不可点
+                const hiddenNodes = [
+                    {
+                        async isVisible() { return false; },
+                        async boundingBox() { return null; },
+                        async innerText() { return 'Hidden-Model'; }
+                    },
+                    {
+                        async isVisible() { return true; },
+                        async boundingBox() { return { x: 0, y: 0, width: 0, height: 0 }; },
+                        async innerText() { return 'ZeroBox-Model'; }
+                    }
+                ];
+                return {
+                    async count() { return hiddenNodes.length; },
+                    nth(i) { return hiddenNodes[i]; }
+                };
+            }
+            if (sel === 'button[aria-label*="模型"]') {
+                pollRound += 1;
+                const ready = pollRound >= 2;
+                return {
+                    async count() { return ready ? 1 : 0; },
+                    nth() {
+                        return {
+                            async isVisible() { return ready; },
+                            async boundingBox() { return ready ? { x: 20, y: 12, width: 140, height: 32 } : null; },
+                            async innerText() { return '模型 Qwen4-Max\nNew'; },
+                            async getAttribute(name) { return name === 'aria-label' ? '模型 Qwen4-Max' : null; },
+                            async click() { triggerClicked += 1; }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, nth() { return null; } };
+        }
+    };
+
+    const foundTrigger = await waitForVisibleQwenModelTrigger(delayedPage, 1200);
+    assert.ok(foundTrigger, '应在轮询窗口内跳过隐藏节点并命中延迟出现的中文窄屏触发器');
+    assert.equal(await isQwenModelTriggerMatched(foundTrigger, ['Qwen4-Max', 'qwen4-max']), true);
+    assert.equal(await isQwenModelTriggerMatched(foundTrigger, ['Qwen3.8-Max', 'qwen3.8-max']), false);
+
+    // 15c. selectQwenModel 识别到当前已选中（含"模型"前缀与角标）时直接成功，绝不重复点击
+    const resAlready = await selectQwenModel(
+        delayedPage,
+        { id: 'qwen4-max-thinking', codeName: 'qwen4-max', displayName: 'Qwen4-Max', thinking: true },
+        { modelTriggerTimeoutMs: 1000, controlClickTimeoutMs: 500 }
+    );
+    assert.equal(resAlready.ok, true);
+    assert.equal(triggerClicked, 0);
+
+    // 15d. 超时仍无可见触发器 -> 返回明确阶段错误，不卡死 25s
+    const emptyPage = {
+        keyboard: { async press() {} },
+        locator() { return { async count() { return 0; }, nth() { return null; } }; }
+    };
+    const resMissingTrigger = await selectQwenModel(
+        emptyPage,
+        { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max' },
+        { modelTriggerTimeoutMs: 120, controlClickTimeoutMs: 200 }
+    );
+    assert.equal(resMissingTrigger.ok, false);
+    assert.ok(resMissingTrigger.error.includes('定位模型选择器'));
+});
+
+test('16. clickQwenControl 在 safeClick CLICK_TIMEOUT 时自动回退原生 click / 可见 DOM click，且选模阶段报错清晰', async () => {
+    // 16a. safeClick 抛出 CLICK_TIMEOUT -> 回退 Playwright 原生 locator.click({ force: true }) 并成功切换模型
+    let currentLabel = 'Qwen3.7-Plus';
+    let menuOpen = false;
+    let nativeTriggerClickCount = 0;
+    let nativeOptionClickCount = 0;
+
+    const fallbackPage = {
+        _humanizeCursorMode: false,
+        keyboard: { async press() { menuOpen = false; } },
+        locator(sel) {
+            if (sel === 'div.wms-trigger[role="button"]') {
+                return {
+                    async count() { return 1; },
+                    nth() {
+                        return {
+                            async isVisible() { return true; },
+                            async boundingBox() { return { x: 100, y: 16, width: 120, height: 32 }; },
+                            async innerText() { return currentLabel; },
+                            // 模拟 safeClick 调用 elementHandle().click() 抛出 CLICK_TIMEOUT
+                            async elementHandle() {
+                                return {
+                                    async scrollIntoViewIfNeeded() {},
+                                    async boundingBox() { return { x: 100, y: 16, width: 120, height: 32 }; },
+                                    async click() { throw new Error('CLICK_TIMEOUT'); },
+                                    asElement() { return this; }
+                                };
+                            },
+                            // 原生 locator.click({ force: true }) 成功展开菜单
+                            async click(opts) {
+                                assert.equal(opts.force, true);
+                                nativeTriggerClickCount += 1;
+                                menuOpen = true;
+                            }
+                        };
+                    }
+                };
+            }
+            if (sel.includes('wms-list__item')) {
+                const items = menuOpen ? ['Qwen3.7-Plus', 'Qwen4-Max', 'Qwen3.8-Max'] : [];
+                return {
+                    async count() { return items.length; },
+                    nth(idx) {
+                        const name = items[idx];
+                        return {
+                            async isVisible() { return menuOpen; },
+                            async boundingBox() { return menuOpen ? { x: 100, y: 80 + idx * 40, width: 200, height: 36 } : null; },
+                            async innerText() { return name; },
+                            async elementHandle() {
+                                return {
+                                    async scrollIntoViewIfNeeded() {},
+                                    async boundingBox() { return { x: 100, y: 80, width: 200, height: 36 }; },
+                                    async click() { throw new Error('CLICK_TIMEOUT'); },
+                                    asElement() { return this; }
+                                };
+                            },
+                            async click(opts) {
+                                assert.equal(opts.force, true);
+                                nativeOptionClickCount += 1;
+                                currentLabel = name;
+                                menuOpen = false;
+                            }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, nth() { return null; }, first() { return { async count() { return 0; } }; } };
+        }
+    };
+
+    const resFallback = await selectQwenModel(
+        fallbackPage,
+        { id: 'qwen4-max-thinking', codeName: 'qwen4-max', displayName: 'Qwen4-Max', thinking: true },
+        { modelTriggerTimeoutMs: 500, controlClickTimeoutMs: 400 }
+    );
+    assert.equal(resFallback.ok, true);
+    assert.equal(currentLabel, 'Qwen4-Max');
+    assert.equal(nativeTriggerClickCount, 1);
+    assert.equal(nativeOptionClickCount, 1);
+
+    // 16b. safeClick 与原生 click 均失败 -> 对确认可见元素执行 DOM click() 回退
+    let domClicked = false;
+    const domFallbackLoc = {
+        async isVisible() { return true; },
+        async boundingBox() { return { x: 10, y: 10, width: 50, height: 24 }; },
+        async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+        async click() { throw new Error('intercepted'); },
+        async evaluate(fn) {
+            fn({ click() { domClicked = true; } });
+        }
+    };
+    const domRes = await clickQwenControl(fallbackPage, domFallbackLoc, { stage: '点击测试控件', timeout: 200 });
+    assert.equal(domRes.method, 'domClick');
+    assert.equal(domClicked, true);
+
+    // 16c. 隐藏元素绝不执行盲目 DOM click，且报错必须包含阶段名
+    const hiddenFailLoc = {
+        async isVisible() { return false; },
+        async boundingBox() { return null; },
+        async elementHandle() { throw new Error('detached'); },
+        async click() { throw new Error('not visible'); }
+    };
+    await assert.rejects(
+        () => clickQwenControl(fallbackPage, hiddenFailLoc, { stage: '打开模型下拉菜单', timeout: 200 }),
+        (err) => err.message.includes('[打开模型下拉菜单]') && err.message.includes('element_not_visible')
+    );
+
+    // 16d. 二级菜单已展开时不二次点击 .wms-more-entry（直接从二级菜单选中 qwen3.5-omni-plus）
+    let secLabel = 'Qwen3.7-Plus';
+    let moreClickCount = 0;
+    const alreadyExpandedSecPage = {
+        _humanizeCursorMode: false,
+        keyboard: { async press() {} },
+        locator(sel) {
+            if (sel === 'div.wms-trigger[role="button"]') {
+                return {
+                    async count() { return 1; },
+                    nth() {
+                        return {
+                            async isVisible() { return true; },
+                            async boundingBox() { return { x: 10, y: 10, width: 100, height: 30 }; },
+                            async innerText() { return secLabel; },
+                            async click() {}
+                        };
+                    }
+                };
+            }
+            if (sel === '.wms-more-entry') {
+                return {
+                    first() {
+                        return {
+                            async count() { return 1; },
+                            async isVisible() { return true; },
+                            async click() { moreClickCount += 1; }
+                        };
+                    }
+                };
+            }
+            if (sel === '.wms-popup--secondary') {
+                return {
+                    first() {
+                        return {
+                            async count() { return 1; },
+                            async isVisible() { return true; }
+                        };
+                    }
+                };
+            }
+            if (sel.includes('.wms-popup--secondary') && sel.includes('wms-list__item')) {
+                return {
+                    async count() { return 1; },
+                    nth() {
+                        return {
+                            async isVisible() { return true; },
+                            async innerText() { return 'Qwen3.5-Omni-Plus'; },
+                            async click() { secLabel = 'Qwen3.5-Omni-Plus'; }
+                        };
+                    }
+                };
+            }
+            if (sel.includes('wms-list__item')) {
+                return {
+                    async count() { return 1; },
+                    nth() {
+                        return {
+                            async isVisible() { return true; },
+                            async innerText() { return 'Qwen3.7-Plus'; }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, nth() { return null; }, first() { return { async count() { return 0; } }; } };
+        }
+    };
+    const resSec = await selectQwenModel(
+        alreadyExpandedSecPage,
+        { id: 'qwen3.5-omni-plus', codeName: 'qwen3.5-omni-plus', displayName: 'Qwen3.5-Omni-Plus', thinking: false },
+        { modelTriggerTimeoutMs: 400, controlClickTimeoutMs: 300 }
+    );
+    assert.equal(resSec.ok, true);
+    assert.equal(secLabel, 'Qwen3.5-Omni-Plus');
+    assert.equal(moreClickCount, 0, '二级菜单已可见时不得再次点击 .wms-more-entry 导致收起');
+});
+
+test('17. 思考模式与工具总开关均采用短超时原生点击回退，且开关点击/校验失败时严禁发送聊天请求', async () => {
+    // 17a. 思考模式：跳过隐藏 selector，safeClick 失败后回退原生 click 完成 Fast -> Thinking 切换
+    let thinkingMode = 'Fast';
+    let menuOpened = false;
+    let nativeItemClicks = 0;
+    const thinkingPage = {
+        _humanizeCursorMode: false,
+        keyboard: { async press() { menuOpened = false; } },
+        locator(sel) {
+            if (sel === '.qwen-thinking-selector') {
+                const items = [
+                    {
+                        async isVisible() { return false; },
+                        async boundingBox() { return null; }
+                    },
+                    {
+                        async isVisible() { return true; },
+                        async boundingBox() { return { x: 400, y: 500, width: 80, height: 32 }; },
+                        async getAttribute(k) { return k === 'data-mode' ? thinkingMode : null; },
+                        locator() {
+                            return {
+                                first() {
+                                    return {
+                                        async count() { return 1; },
+                                        async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+                                        async click(opts) {
+                                            assert.equal(opts.force, true);
+                                            menuOpened = true;
+                                        }
+                                    };
+                                }
+                            };
+                        }
+                    }
+                ];
+                return {
+                    async count() { return items.length; },
+                    nth(i) { return items[i]; }
+                };
+            }
+            if (sel.includes('qwen-chat-v2-dropdown-menu-item')) {
+                return {
+                    filter() {
+                        return {
+                            first() {
+                                return {
+                                    async count() { return menuOpened ? 1 : 0; },
+                                    async isVisible() { return menuOpened; },
+                                    async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+                                    async click() {
+                                        nativeItemClicks += 1;
+                                        thinkingMode = 'Thinking';
+                                        menuOpened = false;
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, nth() { return null; } };
+        }
+    };
+    await configureQwenThinkingMode(thinkingPage, true, { controlClickTimeoutMs: 300 });
+    assert.equal(thinkingMode, 'Thinking');
+    assert.equal(nativeItemClicks, 1);
+
+    // 17b. 工具总开关：safeClick 失败 -> 原生 click 回退成功触发 settings/update 且 aria-checked 变为 false
+    let ariaChecked = 'true';
+    let modeOpen = false;
+    let pendingResp = null;
+    const allDisabled = Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map(k => [k, false]));
+    const toolsFallbackPage = {
+        _humanizeCursorMode: false,
+        url: () => 'https://chat.qwen.ai/',
+        isClosed: () => false,
+        keyboard: { async press() { modeOpen = false; } },
+        async evaluate() { return null; },
+        waitForResponse(predicate, { timeout = 500 } = {}) {
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`Timeout ${timeout}ms`)), Math.min(timeout, 300));
+                pendingResp = async () => {
+                    const resp = {
+                        url: () => 'https://chat.qwen.ai/api/v2/users/user/settings/update',
+                        status: () => 200,
+                        request: () => ({ method: () => 'POST', postDataJSON: () => ({ tools_enabled: allDisabled }) }),
+                        json: async () => ({ success: true })
+                    };
+                    if (await predicate(resp)) {
+                        clearTimeout(timer);
+                        resolve(resp);
+                    }
+                };
+            });
+        },
+        locator(sel) {
+            if (sel === '.mode-select-open') {
+                return {
+                    async count() { return 1; },
+                    nth() {
+                        return {
+                            async isVisible() { return true; },
+                            async boundingBox() { return { x: 20, y: 500, width: 32, height: 32 }; },
+                            async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+                            async click() { modeOpen = true; }
+                        };
+                    }
+                };
+            }
+            if (sel.includes('role="switch"')) {
+                return {
+                    first() {
+                        return {
+                            async count() { return modeOpen ? 1 : 0; },
+                            async getAttribute(k) { return k === 'aria-checked' ? ariaChecked : null; },
+                            async isDisabled() { return false; },
+                            async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+                            async click() {
+                                ariaChecked = 'false';
+                                if (pendingResp) setTimeout(() => pendingResp(), 10);
+                            }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, nth() { return null; }, first() { return { async count() { return 0; } }; } };
+        }
+    };
+    const rTools = await ensureQwenToolsDisabled(toolsFallbackPage, { controlClickTimeoutMs: 300, settingsTimeoutMs: 400 });
+    assert.equal(rTools.ok, true);
+    assert.equal(rTools.updated, true);
+    assert.equal(ariaChecked, 'false');
+
+    // 17c. 工具开关无法关闭（点击和校验失败）时，generate() 必须直接中止，绝不点击发送按钮
+    let sendClicked = false;
+    const blockedSendPage = createMockQwenPage({ sseResponses: [] });
+    const baseLocator = blockedSendPage.locator.bind(blockedSendPage);
+    blockedSendPage.locator = (sel) => {
+        if (sel === '.mode-select-open') {
+            return {
+                async count() { return 1; },
+                nth() {
+                    return {
+                        async isVisible() { return true; },
+                        async boundingBox() { return { x: 20, y: 500, width: 32, height: 32 }; },
+                        async click() {}
+                    };
+                }
+            };
+        }
+        if (sel.includes('role="switch"')) {
+            return {
+                first() {
+                    return {
+                        async count() { return 1; },
+                        async getAttribute(k) { return k === 'aria-checked' ? 'true' : null; },
+                        async isDisabled() { return false; },
+                        async isVisible() { return false; },
+                        async boundingBox() { return null; },
+                        async elementHandle() { throw new Error('CLICK_TIMEOUT'); },
+                        async click() { throw new Error('not interactable'); }
+                    };
+                }
+            };
+        }
+        if (sel.includes('send-button')) {
+            return {
+                first() {
+                    return {
+                        async count() { return 1; },
+                        async elementHandle() {
+                            return {
+                                async scrollIntoViewIfNeeded() {},
+                                async boundingBox() { return { x: 1, y: 1, width: 20, height: 20 }; },
+                                async click() { sendClicked = true; },
+                                asElement() { return this; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+        return baseLocator(sel);
+    };
+    const blockedRes = await manifest.generate(
+        { page: blockedSendPage, config: {} },
+        '不应被发出的消息',
+        [],
+        'qwen3.7-plus',
+        { controlClickTimeoutMs: 200, settingsTimeoutMs: 200 }
+    );
+    assert.equal(sendClicked, false, '关闭工具总开关失败时绝不得发送聊天请求');
+    assert.equal(blockedRes.retryable, false);
+    assert.ok(blockedRes.error.includes('关闭 Qwen 工具总开关'));
 });

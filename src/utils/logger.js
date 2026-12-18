@@ -114,6 +114,131 @@ function shouldLog(level) {
 
 // 需要提取到前面用方括号显示的 meta 字段
 const FRONT_META_KEYS = ['id', 'adapter', 'model'];
+const SENSITIVE_META_KEY_RE = /^(?:authorization|cookie|set-cookie|token|access_?token|refresh_?token|api_?key|password|passwd|secret)$/i;
+const MAX_LOG_META_DEPTH = 4;
+const SKIP_META_VALUE = Symbol('SKIP_LOG_META');
+
+/**
+ * 将字符串中的任意换行符归一化为单行 ` ↵ `
+ * @param {any} text
+ * @returns {string}
+ */
+function sanitizeLogString(text) {
+    return String(text ?? '').replace(/\r\n|\r|\n/g, ' ↵ ');
+}
+
+/**
+ * 递归清洗日志 meta 值：
+ * - 跳过 function 与 undefined（绝不将回调序列化为函数源码）；
+ * - 对字符串归一化换行，防止多行伪日志切碎 system.log；
+ * - 对敏感键名自动脱敏；
+ * - 安全处理 Error、有限深度嵌套对象/数组及循环引用。
+ * @param {any} value
+ * @param {number} [depth=0]
+ * @param {WeakSet<object>} [seen]
+ * @returns {any}
+ */
+export function sanitizeLogMeta(value, depth = 0, seen = new WeakSet()) {
+    if (value === undefined || typeof value === 'function') {
+        return SKIP_META_VALUE;
+    }
+    if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+        return value;
+    }
+    if (typeof value === 'bigint') {
+        return value.toString();
+    }
+    if (typeof value === 'symbol') {
+        return sanitizeLogString(value.toString());
+    }
+    if (typeof value === 'string') {
+        return sanitizeLogString(value);
+    }
+    if (value instanceof Error) {
+        return {
+            name: sanitizeLogString(value.name || 'Error'),
+            message: sanitizeLogString(value.message || '')
+        };
+    }
+    if (typeof value === 'object') {
+        if (seen.has(value)) {
+            return '[Circular]';
+        }
+        if (depth >= MAX_LOG_META_DEPTH) {
+            return '[MaxDepth]';
+        }
+        seen.add(value);
+        try {
+            if (Array.isArray(value)) {
+                const out = [];
+                for (const item of value) {
+                    const cleaned = sanitizeLogMeta(item, depth + 1, seen);
+                    if (cleaned !== SKIP_META_VALUE) {
+                        out.push(cleaned);
+                    }
+                }
+                return out;
+            }
+
+            const out = {};
+            for (const [k, v] of Object.entries(value)) {
+                if (v === undefined || typeof v === 'function') continue;
+                if (SENSITIVE_META_KEY_RE.test(k)) {
+                    out[k] = '[REDACTED]';
+                    continue;
+                }
+                const cleaned = sanitizeLogMeta(v, depth + 1, seen);
+                if (cleaned !== SKIP_META_VALUE) {
+                    out[k] = cleaned;
+                }
+            }
+            return out;
+        } finally {
+            seen.delete(value);
+        }
+    }
+    return sanitizeLogString(value);
+}
+
+/**
+ * 将日志 meta 格式化为严格单行的 ` | k=v ...` 后缀（不含前置关键键与函数源码）
+ * @param {object} meta
+ * @returns {string}
+ */
+export function formatLogMeta(meta = {}) {
+    if (!meta || typeof meta !== 'object') return '';
+    const parts = [];
+
+    for (const [k, v] of Object.entries(meta)) {
+        if (FRONT_META_KEYS.includes(k)) continue;
+        if (v === undefined || typeof v === 'function') continue;
+
+        if (SENSITIVE_META_KEY_RE.test(k)) {
+            parts.push(`${k}=[REDACTED]`);
+            continue;
+        }
+
+        if (v instanceof Error) {
+            parts.push(`${k}=${sanitizeLogString(v.message || v.name || 'Error')}`);
+            continue;
+        }
+
+        const sanitized = sanitizeLogMeta(v, 0, new WeakSet());
+        if (sanitized === SKIP_META_VALUE) continue;
+
+        if (typeof sanitized === 'object' && sanitized !== null) {
+            try {
+                parts.push(`${k}=${sanitizeLogString(JSON.stringify(sanitized))}`);
+            } catch {
+                parts.push(`${k}=[Unserializable]`);
+            }
+        } else {
+            parts.push(`${k}=${sanitizeLogString(sanitized)}`);
+        }
+    }
+
+    return parts.length > 0 ? ` | ${parts.join(' ')}` : '';
+}
 
 export function log(level, mod, msg, meta = {}) {
     if (!shouldLog(level)) return;
@@ -123,39 +248,23 @@ export function log(level, mod, msg, meta = {}) {
     const levelTag = levelMap[level.toLowerCase()] || level.toUpperCase().slice(0, 4);
 
     // 将消息中的换行符替换为 ↵ 符号，保持日志为单行
-    const sanitizedMsg = msg.replace(/\r?\n/g, ' ↵ ');
+    const sanitizedMsg = sanitizeLogString(msg);
 
     // 提取关键字段放在前面用方括号显示
     const frontParts = [];
-    const remainingMeta = {};
-    for (const [k, v] of Object.entries(meta)) {
-        if (FRONT_META_KEYS.includes(k) && v !== undefined && v !== null) {
-            frontParts.push(`[${v}]`);
-        } else {
-            remainingMeta[k] = v;
+    if (meta && typeof meta === 'object') {
+        for (const [k, v] of Object.entries(meta)) {
+            if (FRONT_META_KEYS.includes(k) && v !== undefined && v !== null && typeof v !== 'function') {
+                frontParts.push(`[${sanitizeLogString(v)}]`);
+            }
         }
     }
     const frontStr = frontParts.length ? ' ' + frontParts.join(' ') : '';
 
-    const base = `${ts} [${levelTag}] [${mod}]${frontStr} ${sanitizedMsg}`;
+    const base = `${ts} [${levelTag}] [${sanitizeLogString(mod)}]${frontStr} ${sanitizedMsg}`;
+    const metaStr = formatLogMeta(meta);
 
-    const metaStr = Object.keys(remainingMeta).length
-        ? ' | ' + Object.entries(remainingMeta).map(([k, v]) => {
-            if (v instanceof Error) {
-                return `${k}=${v.message}`;
-            }
-            if (typeof v === 'object' && v !== null) {
-                try {
-                    return `${k}=${JSON.stringify(v)}`;
-                } catch (e) {
-                    return `${k}=[Circular]`;
-                }
-            }
-            return `${k}=${v}`;
-        }).join(' ')
-        : '';
-
-    const line = base + metaStr;
+    const line = sanitizeLogString(base + metaStr);
     const color = getColor(level);
     const coloredLine = `${color}${line}${COLORS.reset}`;
 
