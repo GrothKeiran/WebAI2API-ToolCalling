@@ -88,8 +88,66 @@ async function configureModel(page, modelConfig, meta = {}) {
 const THINK_FRAGMENT_TYPES = new Set(['THINK', 'THINKING', 'REASONING']);
 const RESPONSE_FRAGMENT_TYPES = new Set(['RESPONSE', 'TEXT', 'ANSWER', 'OUTPUT']);
 const NON_TEXT_FRAGMENT_TYPES = new Set(['SEARCH', 'READ_LINK', 'TOOL', 'TIP', 'CITATION', 'REFERENCE', 'STATUS', 'SYSTEM']);
-const TERMINAL_STATUSES = new Set(['FINISHED', 'INCOMPLETE', 'CONTENT_FILTER']);
+const VALID_FINISH_STATUSES = new Set(['FINISHED']);
+const ERROR_TERMINAL_STATUSES = new Set(['INCOMPLETE', 'CONTENT_FILTER', 'FAILED']);
 const KNOWN_STATUSES = new Set(['WIP', 'GENERATING', 'PENDING', 'FINISHED', 'INCOMPLETE', 'CONTENT_FILTER', 'FAILED']);
+
+/**
+ * 将 fragment 类型归一化为脱敏诊断枚举（防止任意业务字符串进入诊断日志）
+ * @param {string} type
+ * @returns {string}
+ */
+function sanitizeFragmentTypeForDiag(type) {
+    const upper = typeof type === 'string' ? type.trim().toUpperCase() : '';
+    if (!upper) return 'UNKNOWN';
+    if (RESPONSE_FRAGMENT_TYPES.has(upper) || THINK_FRAGMENT_TYPES.has(upper) || NON_TEXT_FRAGMENT_TYPES.has(upper)) {
+        return upper;
+    }
+    return 'UNKNOWN';
+}
+
+/**
+ * 记录操作类型计数（用于结构化诊断）
+ * @param {object} state
+ * @param {string} rawOp
+ */
+function recordOpCount(state, rawOp) {
+    if (!rawOp) {
+        state.opCounts.IMPLICIT += 1;
+    } else if (rawOp === 'SET') {
+        state.opCounts.SET += 1;
+    } else if (rawOp === 'APPEND') {
+        state.opCounts.APPEND += 1;
+    } else if (rawOp === 'BATCH') {
+        state.opCounts.BATCH += 1;
+    } else {
+        state.opCounts.OTHER += 1;
+    }
+}
+
+/**
+ * 归一化状态值并更新完成/异常状态机
+ * @param {object} state
+ * @param {string} rawStatus
+ */
+function applyStatusValue(state, rawStatus) {
+    if (typeof rawStatus !== 'string') return;
+    const upper = rawStatus.trim().toUpperCase();
+    if (!upper) return;
+    if (VALID_FINISH_STATUSES.has(upper)) {
+        state.hasFinishedStatus = true;
+        if (!state.isTerminalError) {
+            state.finishStatus = upper;
+        }
+    } else if (ERROR_TERMINAL_STATUSES.has(upper)) {
+        state.isTerminalError = true;
+        state.finishStatus = upper;
+    } else if (KNOWN_STATUSES.has(upper)) {
+        if (!state.hasFinishedStatus && !state.isTerminalError) {
+            state.finishStatus = upper;
+        }
+    }
+}
 
 /**
  * 归一化路径（去除首尾斜杠）
@@ -135,10 +193,10 @@ function normalizeFragment(raw) {
  * 解析并确保 fragments 索引存在（支持负数下标如 -1）
  * @param {object} state
  * @param {number} rawIndex
- * @param {string} [defaultType='RESPONSE']
+ * @param {string} [defaultType='']
  * @returns {number}
  */
-function resolveFragmentIndex(state, rawIndex, defaultType = 'RESPONSE') {
+function resolveFragmentIndex(state, rawIndex, defaultType = '') {
     if (rawIndex < 0) {
         if (state.fragments.length === 0) {
             state.fragments.push({ id: null, type: defaultType, content: '' });
@@ -192,7 +250,6 @@ function applyFragmentsList(state, incomingRawList, op) {
     if (op === 'APPEND') {
         for (const frag of incoming) {
             state.fragments.push(frag);
-            if (frag.type) state.seenFragmentTypes.add(frag.type);
         }
         state.activeFragmentIndex = state.fragments.length - 1;
         return;
@@ -224,7 +281,6 @@ function applyFragmentsList(state, incomingRawList, op) {
         }
         if (frag.type) {
             incomingTypes.add(frag.type);
-            state.seenFragmentTypes.add(frag.type);
         }
         nextFragments.push(frag);
     }
@@ -259,12 +315,8 @@ function applyResponseSnapshot(state, respObj) {
     if (typeof respObj.thinking_content === 'string' && respObj.thinking_content) {
         state.flatThinkingContent = respObj.thinking_content;
     }
-    for (const statusField of [respObj.status, respObj.quasi_status]) {
-        if (typeof statusField === 'string' && TERMINAL_STATUSES.has(statusField.toUpperCase())) {
-            state.isComplete = true;
-            state.finishStatus = statusField.toUpperCase();
-        }
-    }
+    applyStatusValue(state, respObj.status);
+    applyStatusValue(state, respObj.quasi_status);
 }
 
 /**
@@ -280,7 +332,7 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
     const hasExplicitPath = typeof patch.p === 'string' && patch.p.trim() !== '';
     const hasExplicitOp = typeof patch.o === 'string' && patch.o.trim() !== '';
     const rawOp = hasExplicitOp ? patch.o.trim().toUpperCase() : '';
-    if (rawOp) state.seenOps.add(rawOp);
+    recordOpCount(state, rawOp);
 
     // 兼容 OpenAI 风格 choices[0].delta（防御性支持）
     if (Array.isArray(patch.choices) && patch.choices.length > 0) {
@@ -292,8 +344,14 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
             state.flatThinkingContent += choice.delta.reasoning_content;
         }
         if (choice?.finish_reason) {
-            state.isComplete = true;
-            state.finishStatus = String(choice.finish_reason).toUpperCase();
+            const reasonUpper = String(choice.finish_reason).trim().toUpperCase();
+            if (reasonUpper === 'STOP') {
+                state.sawExplicitFinish = true;
+                if (!state.isTerminalError) state.finishStatus = 'FINISHED';
+            } else {
+                state.isTerminalError = true;
+                state.finishStatus = reasonUpper === 'CONTENT_FILTER' ? 'CONTENT_FILTER' : 'INCOMPLETE';
+            }
         }
     }
 
@@ -312,16 +370,15 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
         ? joinPatchPath(basePath, patch.p)
         : (inBatch ? normalizePatchPath(basePath) : state.stickyPath);
 
-    if (hasExplicitPath) {
-        state.seenPaths.add(currentPath);
-    }
-
     // 3. BATCH 递归处理（支持显式 o="BATCH" 及省略 p/o 的粘性 patch 数组）
     const isImplicitBatchArray = !hasExplicitPath && !rawOp && Array.isArray(patch.v) && patch.v.length > 0
         && typeof patch.v[0] === 'object' && patch.v[0] !== null
         && ('p' in patch.v[0] || 'o' in patch.v[0] || ('v' in patch.v[0] && !('type' in patch.v[0])));
 
     if ((rawOp === 'BATCH' || isImplicitBatchArray) && Array.isArray(patch.v)) {
+        if (isImplicitBatchArray) {
+            state.opCounts.BATCH += 1;
+        }
         const batchBase = hasExplicitPath
             ? currentPath
             : (inBatch ? normalizePatchPath(basePath) : (isImplicitBatchArray ? state.stickyBatchPath : ''));
@@ -344,19 +401,13 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
         return;
     }
 
-    // 5. 处理 status / quasi_status 完成信号
+    // 5. 处理 status / quasi_status 完成与异常信号
     if (/^(?:response\/)?(?:status|quasi_status)$/.test(currentPath)) {
         if (!inBatch && hasExplicitPath) {
             state.stickyPath = currentPath;
             state.stickyOp = rawOp || 'SET';
         }
-        if (typeof patch.v === 'string') {
-            const upper = patch.v.trim().toUpperCase();
-            if (TERMINAL_STATUSES.has(upper)) {
-                state.isComplete = true;
-                state.finishStatus = upper;
-            }
-        }
+        applyStatusValue(state, patch.v);
         return;
     }
 
@@ -374,10 +425,9 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
         }
         // 紧跟在 response/fragments 初始化后的裸字符串续传 {"v": "..."}
         if (!hasExplicitPath && typeof patch.v === 'string') {
-            const idx = state.activeFragmentIndex >= 0
-                ? state.activeFragmentIndex
-                : resolveFragmentIndex(state, -1, 'RESPONSE');
-            state.fragments[idx].content += patch.v;
+            if (state.activeFragmentIndex >= 0 && state.fragments[state.activeFragmentIndex]) {
+                state.fragments[state.activeFragmentIndex].content += patch.v;
+            }
             return;
         }
     }
@@ -389,14 +439,13 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
         if (patch.v && typeof patch.v === 'object' && !Array.isArray(patch.v)) {
             const frag = normalizeFragment(patch.v);
             if (frag) {
-                const idx = resolveFragmentIndex(state, rawIdx, frag.type || 'RESPONSE');
+                const idx = resolveFragmentIndex(state, rawIdx, frag.type || '');
                 const prev = state.fragments[idx];
                 if (prev) {
                     if (!frag.type && prev.type) frag.type = prev.type;
                     if (!frag.content && prev.content && frag.id === prev.id) frag.content = prev.content;
                 }
                 state.fragments[idx] = frag;
-                if (frag.type) state.seenFragmentTypes.add(frag.type);
                 state.activeFragmentIndex = idx;
                 state.stickyPath = `response/fragments/${idx}/content`;
                 state.stickyOp = rawOp || 'APPEND';
@@ -404,7 +453,7 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
             return;
         }
         if (!hasExplicitPath && typeof patch.v === 'string') {
-            const idx = resolveFragmentIndex(state, rawIdx, 'RESPONSE');
+            const idx = resolveFragmentIndex(state, rawIdx, '');
             state.fragments[idx].content += patch.v;
             state.activeFragmentIndex = idx;
             return;
@@ -414,10 +463,8 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
     // 8. 处理 fragment 类型字段修改（response/fragments/<idx>/type）
     const fragTypeMatch = currentPath.match(/^(?:response\/)?fragments\/(-?\d+)\/type$/);
     if (fragTypeMatch && typeof patch.v === 'string') {
-        const idx = resolveFragmentIndex(state, Number(fragTypeMatch[1]), 'RESPONSE');
-        const upperType = patch.v.trim().toUpperCase();
-        state.fragments[idx].type = upperType;
-        if (upperType) state.seenFragmentTypes.add(upperType);
+        const idx = resolveFragmentIndex(state, Number(fragTypeMatch[1]), '');
+        state.fragments[idx].type = patch.v.trim().toUpperCase();
         state.activeFragmentIndex = idx;
         if (!inBatch && hasExplicitPath) {
             state.stickyPath = currentPath;
@@ -429,7 +476,7 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
     // 9. 处理 fragment 文本内容路径（response/fragments/<idx>/content）
     const fragContentMatch = currentPath.match(/^(?:response\/)?fragments\/(-?\d+)\/content$/);
     if (fragContentMatch && typeof patch.v === 'string') {
-        const idx = resolveFragmentIndex(state, Number(fragContentMatch[1]), 'RESPONSE');
+        const idx = resolveFragmentIndex(state, Number(fragContentMatch[1]), '');
         // 裸续传（无 p）一律追加；显式 SET 覆盖；APPEND 或省略 o 追加
         if (hasExplicitPath && rawOp === 'SET') {
             state.fragments[idx].content = patch.v;
@@ -476,10 +523,7 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
     if (!hasExplicitPath && typeof patch.v === 'string' && (!rawOp || rawOp === 'APPEND')) {
         // 如果粘性路径是 status 且值是状态枚举，绝不拼进正文
         if (/status$/i.test(state.stickyPath) && KNOWN_STATUSES.has(patch.v.trim().toUpperCase())) {
-            if (TERMINAL_STATUSES.has(patch.v.trim().toUpperCase())) {
-                state.isComplete = true;
-                state.finishStatus = patch.v.trim().toUpperCase();
-            }
+            applyStatusValue(state, patch.v);
             return;
         }
         // 仅当存在活跃 fragment 且粘性路径不是明确的元数据字段时追加
@@ -494,21 +538,31 @@ function applyDeepSeekPatch(state, patch, basePath = '', inBatch = false) {
 
 /**
  * 解析 DeepSeek chat/completion 完整 SSE 响应体（纯函数，便于单元测试）
+ * - 严格白名单：仅 RESPONSE_FRAGMENT_TYPES 归入正文、THINK_FRAGMENT_TYPES 归入思考；未知 fragment 类型仅计入诊断，绝不混入正文。
+ * - 严格完成判定：仅确认有效完成信号（FINISHED / event: finish / data: [DONE] / finish_reason: stop）且无终态错误时 isComplete=true。
  * @param {string} body - 原始 SSE 文本
  * @returns {{
  *   text: string,
  *   reasoning: string,
  *   isComplete: boolean,
+ *   isTerminalError: boolean,
  *   finishStatus: string,
  *   diagnostics: {
  *     lineCount: number,
  *     dataEventCount: number,
+ *     opCounts: { SET: number, APPEND: number, BATCH: number, IMPLICIT: number, OTHER: number },
+ *     isComplete: boolean,
+ *     isTerminalError: boolean,
+ *     finishStatus: string,
  *     fragmentCount: number,
  *     fragmentTypes: string[],
- *     paths: string[],
- *     ops: string[],
- *     sawFinishEvent: boolean,
- *     usedUnknownFragmentFallback: boolean
+ *     fragmentTypeCounts: Record<string, number>,
+ *     unknownFragmentCount: number,
+ *     textLength: number,
+ *     reasoningLength: number,
+ *     domAttempted: boolean,
+ *     domSucceeded: boolean,
+ *     domTextLength: number
  *   }
  * }}
  */
@@ -522,12 +576,18 @@ export function parseDeepSeekSseBody(body) {
         stickyBatchPath: 'response',
         flatTextContent: '',
         flatThinkingContent: '',
-        isComplete: false,
+        hasFinishedStatus: false,
+        sawExplicitFinish: false,
+        sawCloseEvent: false,
+        isTerminalError: false,
         finishStatus: '',
-        sawFinishEvent: false,
-        seenPaths: new Set(),
-        seenOps: new Set(),
-        seenFragmentTypes: new Set()
+        opCounts: {
+            SET: 0,
+            APPEND: 0,
+            BATCH: 0,
+            IMPLICIT: 0,
+            OTHER: 0
+        }
     };
 
     const lines = String(body || '').split(/\r?\n/);
@@ -543,8 +603,13 @@ export function parseDeepSeekSseBody(body) {
 
         if (line.startsWith('event:')) {
             currentEvent = line.slice(6).trim().toLowerCase();
-            if (currentEvent === 'close' || currentEvent === 'finish' || currentEvent === 'done') {
-                state.sawFinishEvent = true;
+            if (currentEvent === 'finish' || currentEvent === 'done') {
+                state.sawExplicitFinish = true;
+            } else if (currentEvent === 'close') {
+                state.sawCloseEvent = true;
+            } else if (currentEvent === 'error') {
+                state.isTerminalError = true;
+                state.finishStatus = 'ERROR_EVENT';
             }
             continue;
         }
@@ -554,7 +619,7 @@ export function parseDeepSeekSseBody(body) {
         const dataStr = line.slice(5).trim();
         if (!dataStr || dataStr === '{}') continue;
         if (dataStr === '[DONE]') {
-            state.sawFinishEvent = true;
+            state.sawExplicitFinish = true;
             continue;
         }
 
@@ -562,6 +627,11 @@ export function parseDeepSeekSseBody(body) {
 
         try {
             const data = JSON.parse(dataStr);
+            if (currentEvent === 'error') {
+                state.isTerminalError = true;
+                state.finishStatus = 'ERROR_EVENT';
+                continue;
+            }
             // event: title / event: ready / event: update_session 等辅助事件不参与正文 patch
             if (currentEvent === 'title' || currentEvent === 'ready' || currentEvent === 'update_session') {
                 continue;
@@ -585,117 +655,257 @@ export function parseDeepSeekSseBody(body) {
 
     const responseParts = [];
     const thinkingParts = [];
-    const unknownParts = [];
+    const fragmentTypeCounts = {};
+    let unknownFragmentCount = 0;
 
     for (const frag of orderedFragments) {
-        if (!frag.content) continue;
+        const diagType = sanitizeFragmentTypeForDiag(frag.type);
+        fragmentTypeCounts[diagType] = (fragmentTypeCounts[diagType] || 0) + 1;
+
         if (RESPONSE_FRAGMENT_TYPES.has(frag.type)) {
-            responseParts.push(frag.content);
+            if (frag.content) responseParts.push(frag.content);
         } else if (THINK_FRAGMENT_TYPES.has(frag.type)) {
-            thinkingParts.push(frag.content);
+            if (frag.content) thinkingParts.push(frag.content);
         } else if (!NON_TEXT_FRAGMENT_TYPES.has(frag.type)) {
-            unknownParts.push(frag.content);
+            // 未知 fragment 仅计入诊断，严禁拼入正文
+            unknownFragmentCount += 1;
         }
     }
 
-    let usedUnknownFragmentFallback = false;
-    let text = responseParts.join('') || state.flatTextContent;
-    if (!text && unknownParts.length > 0) {
-        text = unknownParts.join('');
-        usedUnknownFragmentFallback = true;
-    }
-    const reasoning = thinkingParts.join('') || state.flatThinkingContent;
+    const trimmedText = (responseParts.join('') || state.flatTextContent).trim();
+    const trimmedReasoning = (thinkingParts.join('') || state.flatThinkingContent).trim();
 
-    const isComplete = state.isComplete || state.sawFinishEvent || text.trim().length > 0;
+    // 严格完成判定：不得仅凭正文非空、dataEventCount 或未完成的 event: close 判定完成
+    const isComplete = !state.isTerminalError && (state.hasFinishedStatus || state.sawExplicitFinish);
+    const normalizedFinishStatus = state.finishStatus || (state.sawExplicitFinish ? 'FINISHED' : 'NONE');
 
     return {
-        text: text.trim(),
-        reasoning: reasoning.trim(),
+        text: trimmedText,
+        reasoning: trimmedReasoning,
         isComplete,
-        finishStatus: state.finishStatus,
+        isTerminalError: state.isTerminalError,
+        finishStatus: normalizedFinishStatus,
         diagnostics: {
             lineCount: lines.length,
             dataEventCount,
+            opCounts: { ...state.opCounts },
+            isComplete,
+            isTerminalError: state.isTerminalError,
+            finishStatus: normalizedFinishStatus,
             fragmentCount: orderedFragments.length,
-            fragmentTypes: Array.from(state.seenFragmentTypes),
-            paths: Array.from(state.seenPaths).slice(0, 20),
-            ops: Array.from(state.seenOps),
-            sawFinishEvent: state.sawFinishEvent,
-            usedUnknownFragmentFallback
+            fragmentTypes: Object.keys(fragmentTypeCounts),
+            fragmentTypeCounts,
+            unknownFragmentCount,
+            textLength: trimmedText.length,
+            reasoningLength: trimmedReasoning.length,
+            domAttempted: false,
+            domSucceeded: false,
+            domTextLength: 0
         }
     };
 }
 
 /**
- * 页面 DOM 兜底提取（仅当 SSE 解析结果为空时触发，排除思考/搜索区块）
+ * 采集发送前的页面 DOM 基线（用于隔离历史消息与本次请求的最新助手回复）
  * @param {import('playwright-core').Page} page
- * @param {string} knownThinking
- * @param {object} meta
+ * @returns {Promise<{ assistantTurnCount: number, markdownCount: number }>}
+ */
+export async function captureDomBaseline(page) {
+    try {
+        const snapshot = await collectDomSnapshot(page);
+        const assistantTurns = snapshot.turns.filter(
+            t => !t.isInput && !t.isChromeOrHistory && !t.isUser && (t.isAssistant || t.blocks.length > 0)
+        );
+        const nonChromeBlocks = snapshot.flatBlocks.filter(b => !b.isInput && !b.isChromeOrHistory);
+        return {
+            assistantTurnCount: assistantTurns.length,
+            markdownCount: nonChromeBlocks.length
+        };
+    } catch {
+        return { assistantTurnCount: 0, markdownCount: 0 };
+    }
+}
+
+/**
+ * 从浏览器页面采集用于兜底判断的轻量 DOM 结构快照
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<{ turns: Array<object>, flatBlocks: Array<object> }>}
+ */
+export async function collectDomSnapshot(page) {
+    if (!page || typeof page.evaluate !== 'function') {
+        return { turns: [], flatBlocks: [] };
+    }
+    return await page.evaluate(() => {
+        const INPUT_RE = /(?:^|[-_\s])(input|editor|composer|prompt-box|textarea)(?:$|[-_\s])/i;
+        const CHROME_RE = /(?:^|[-_\s])(sidebar|side-bar|chat-list|session-list|conversation-list|history-list|nav-menu)(?:$|[-_\s])/i;
+        const USER_RE = /(?:^|[-_\s])(user-message|message-user|human-message|chat-user|ds-user)(?:$|[-_\s])/i;
+        const ASSISTANT_RE = /(?:^|[-_\s])(assistant|bot-message|ai-message|ds-assistant)(?:$|[-_\s])/i;
+        const THINK_OR_SEARCH_RE = /think|reason|thought|search-result|web-search|ds-search|citation|reference-list|tool-call|tool-use/i;
+
+        const classifyElement = (el) => {
+            let isInput = false;
+            let isChromeOrHistory = false;
+            let isUser = false;
+            let isAssistant = false;
+            let isThinkingOrSearch = false;
+
+            let cur = el;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const tag = (cur.tagName || '').toUpperCase();
+                const cls = typeof cur.className === 'string' ? cur.className : '';
+                const role = cur.getAttribute ? (cur.getAttribute('role') || '') : '';
+                const authorRole = cur.getAttribute
+                    ? (cur.getAttribute('data-message-author-role') || cur.getAttribute('data-role') || cur.getAttribute('data-author') || '')
+                    : '';
+                const testId = cur.getAttribute ? (cur.getAttribute('data-testid') || '') : '';
+                const ariaLabel = cur.getAttribute ? (cur.getAttribute('aria-label') || '') : '';
+                const contentEditable = cur.getAttribute ? (cur.getAttribute('contenteditable') || '') : '';
+                const combined = `${cls} ${testId}`;
+
+                if (
+                    tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'FORM' || tag === 'SELECT' || tag === 'BUTTON' ||
+                    contentEditable === 'true' || role.toLowerCase() === 'textbox' || INPUT_RE.test(combined)
+                ) {
+                    isInput = true;
+                }
+                if (
+                    tag === 'ASIDE' || tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' ||
+                    role.toLowerCase() === 'navigation' || CHROME_RE.test(combined)
+                ) {
+                    isChromeOrHistory = true;
+                }
+                if (authorRole.toLowerCase() === 'user' || USER_RE.test(combined)) {
+                    isUser = true;
+                }
+                if (authorRole.toLowerCase() === 'assistant' || ASSISTANT_RE.test(combined)) {
+                    isAssistant = true;
+                }
+                if (THINK_OR_SEARCH_RE.test(`${combined} ${ariaLabel}`)) {
+                    isThinkingOrSearch = true;
+                }
+
+                cur = cur.parentElement;
+            }
+            return { isInput, isChromeOrHistory, isUser, isAssistant, isThinkingOrSearch };
+        };
+
+        const BLOCK_SELECTORS = '.ds-markdown, [class*="ds-markdown"], [data-testid="chat-message-text"]';
+        const TURN_SELECTORS = '[data-message-author-role="assistant"], [data-role="assistant"], .ds-message, [class*="ds-message"]';
+
+        const readBlock = (node) => {
+            const text = (node.innerText || node.textContent || '').trim();
+            const flags = classifyElement(node);
+            return { text, ...flags };
+        };
+
+        const rawTurns = Array.from(document.querySelectorAll(TURN_SELECTORS));
+        // 过滤嵌套的重复容器，仅保留最外层或包含 markdown 的消息轮次节点
+        const topTurns = rawTurns.filter(node => !rawTurns.some(other => other !== node && other.contains(node)));
+        const turns = topTurns.map((turnEl) => {
+            const flags = classifyElement(turnEl);
+            const blockNodes = Array.from(turnEl.querySelectorAll(BLOCK_SELECTORS));
+            const outerBlocks = blockNodes.filter(n => !blockNodes.some(o => o !== n && o.contains(n)));
+            return {
+                ...flags,
+                blocks: outerBlocks.map(readBlock).filter(b => b.text.length > 0)
+            };
+        });
+
+        const rawFlatBlocks = Array.from(document.querySelectorAll(BLOCK_SELECTORS));
+        const outerFlatBlocks = rawFlatBlocks.filter(n => !rawFlatBlocks.some(o => o !== n && o.contains(n)));
+        const flatBlocks = outerFlatBlocks.map(readBlock).filter(b => b.text.length > 0);
+
+        return { turns, flatBlocks };
+    });
+}
+
+/**
+ * 纯函数：从 DOM 快照中严格筛选本次请求的最新助手正文（绝不返回用户、历史、思考、搜索或输入节点）
+ * @param {{ turns?: Array<object>, flatBlocks?: Array<object> }} snapshot
+ * @param {object} [options={}]
+ * @param {{ assistantTurnCount?: number, markdownCount?: number }} [options.baseline]
+ * @param {string} [options.prompt]
+ * @param {string} [options.knownThinking]
+ * @returns {string}
+ */
+export function selectAnswerFromDomSnapshot(snapshot, options = {}) {
+    if (!snapshot || typeof snapshot !== 'object') return '';
+    const baseline = options.baseline || { assistantTurnCount: 0, markdownCount: 0 };
+    const normalizedPrompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
+    const normalizedThinking = typeof options.knownThinking === 'string' ? options.knownThinking.trim() : '';
+
+    const isValidAnswerBlock = (block) => {
+        if (!block || typeof block.text !== 'string') return false;
+        const text = block.text.trim();
+        if (!text) return false;
+        if (block.isInput || block.isChromeOrHistory || block.isUser || block.isThinkingOrSearch) {
+            return false;
+        }
+        if (normalizedPrompt && text === normalizedPrompt) {
+            return false;
+        }
+        if (normalizedThinking && text === normalizedThinking) {
+            return false;
+        }
+        return true;
+    };
+
+    const turns = Array.isArray(snapshot.turns) ? snapshot.turns : [];
+    const assistantTurns = turns.filter(
+        t => !t.isInput && !t.isChromeOrHistory && !t.isUser && (t.isAssistant || (Array.isArray(t.blocks) && t.blocks.length > 0))
+    );
+
+    if (assistantTurns.length > 0) {
+        // 严格限定：必须出现晚于发送前基线的新助手消息轮次，否则拒绝返回历史消息
+        const baselineTurns = Number.isInteger(baseline.assistantTurnCount) ? baseline.assistantTurnCount : 0;
+        if (assistantTurns.length <= baselineTurns) {
+            return '';
+        }
+        const latestTurn = assistantTurns[assistantTurns.length - 1];
+        const validBlocks = (Array.isArray(latestTurn.blocks) ? latestTurn.blocks : []).filter(isValidAnswerBlock);
+        // 所有候选均被排除时必须返回空字符串，绝不回退返回被排除节点
+        if (validBlocks.length === 0) {
+            return '';
+        }
+        return validBlocks[validBlocks.length - 1].text.trim();
+    }
+
+    // 无消息轮次容器时，退回到发送后新增的 markdown 块，同样严格受基线与排除规则约束
+    const flatBlocks = Array.isArray(snapshot.flatBlocks) ? snapshot.flatBlocks : [];
+    const nonChromeBlocks = flatBlocks.filter(b => !b.isInput && !b.isChromeOrHistory);
+    const baselineMarkdown = Number.isInteger(baseline.markdownCount) ? baseline.markdownCount : 0;
+    if (nonChromeBlocks.length <= baselineMarkdown) {
+        return '';
+    }
+    const newBlocks = nonChromeBlocks.slice(baselineMarkdown);
+    const validNewBlocks = newBlocks.filter(isValidAnswerBlock);
+    if (validNewBlocks.length === 0) {
+        return '';
+    }
+    return validNewBlocks[validNewBlocks.length - 1].text.trim();
+}
+
+/**
+ * 页面 DOM 兜底提取（仅在确认 SSE 有效完成信号且正文为空时触发，严格隔离用户/历史/思考/搜索/输入节点）
+ * @param {import('playwright-core').Page} page
+ * @param {object} [options={}]
  * @returns {Promise<string>}
  */
-async function extractReplyFromDom(page, knownThinking = '', meta = {}) {
+export async function extractReplyFromDom(page, options = {}) {
+    const {
+        baseline = { assistantTurnCount: 0, markdownCount: 0 },
+        prompt = '',
+        knownThinking = '',
+        skipDelay = false,
+        meta = {}
+    } = options;
+
     try {
-        await sleep(350, 600);
-        const extracted = await page.evaluate((thinkingText) => {
-            const isInsideNonAnswerBlock = (el) => {
-                let cur = el.parentElement;
-                while (cur) {
-                    const cls = typeof cur.className === 'string' ? cur.className : '';
-                    const testId = cur.getAttribute ? (cur.getAttribute('data-testid') || '') : '';
-                    const combined = `${cls} ${testId}`.toLowerCase();
-                    if (
-                        combined.includes('think') ||
-                        combined.includes('reason') ||
-                        combined.includes('search')
-                    ) {
-                        return true;
-                    }
-                    cur = cur.parentElement;
-                }
-                return false;
-            };
-
-            const selectors = [
-                '.ds-markdown',
-                '[class*="ds-markdown"]',
-                '[data-testid="chat-message-text"]'
-            ];
-
-            const candidates = [];
-            for (const sel of selectors) {
-                const nodes = Array.from(document.querySelectorAll(sel));
-                for (const node of nodes) {
-                    const text = (node.innerText || node.textContent || '').trim();
-                    if (!text) continue;
-                    candidates.push({
-                        text,
-                        inNonAnswer: isInsideNonAnswerBlock(node)
-                    });
-                }
-                if (candidates.length > 0) break;
-            }
-
-            if (candidates.length === 0) return '';
-
-            // 优先取最后一条不在思考/搜索容器内的正文块
-            const answerCandidates = candidates.filter(c => !c.inNonAnswer);
-            if (answerCandidates.length > 0) {
-                return answerCandidates[answerCandidates.length - 1].text;
-            }
-
-            // 兜底：避免把已知思考内容误当成正文
-            const last = candidates[candidates.length - 1].text;
-            if (thinkingText && last === thinkingText.trim()) {
-                return '';
-            }
-            return last;
-        }, knownThinking || '');
-
-        if (extracted && extracted.trim()) {
-            logger.warn('适配器', `DeepSeek SSE 正文为空，已通过页面 DOM 兜底提取 (${extracted.trim().length} 字符)`, meta);
-            return extracted.trim();
+        if (!skipDelay) {
+            await sleep(350, 600);
         }
-        return '';
+        const snapshot = await collectDomSnapshot(page);
+        return selectAnswerFromDomSnapshot(snapshot, { baseline, prompt, knownThinking });
     } catch (e) {
         logger.debug('适配器', `DeepSeek DOM 兜底提取失败: ${e.message}`, meta);
         return '';
@@ -749,6 +959,9 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         await humanType(page, INPUT_SELECTOR, prompt);
         await sleep(300, 500);
 
+        // 3.5 发送前采集 DOM 基线，用于兜底时严格隔离历史消息
+        const domBaseline = await captureDomBaseline(page);
+
         // 4. 先启动 API 监听
         logger.debug('适配器', '启动 API 监听...', meta);
 
@@ -763,7 +976,8 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             try {
                 const body = await response.text();
                 const parsed = parseDeepSeekSseBody(body);
-                if (parsed.isComplete || parsed.diagnostics.dataEventCount > 0) {
+                // 仅在收到有效完成信号或明确终态错误时结束等待；绝不因存在 data 事件或半截正文提前放行
+                if (parsed.isComplete || parsed.isTerminalError) {
                     parsedResult = parsed;
                     return true;
                 }
@@ -789,21 +1003,64 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             throw e;
         }
 
-        let textContent = parsedResult?.text || '';
-        const thinkingContent = parsedResult?.reasoning || '';
+        const diagnostics = parsedResult?.diagnostics
+            ? {
+                ...parsedResult.diagnostics,
+                opCounts: { ...parsedResult.diagnostics.opCounts },
+                fragmentTypeCounts: { ...parsedResult.diagnostics.fragmentTypeCounts }
+            }
+            : {
+                lineCount: 0,
+                dataEventCount: 0,
+                opCounts: { SET: 0, APPEND: 0, BATCH: 0, IMPLICIT: 0, OTHER: 0 },
+                isComplete: false,
+                isTerminalError: false,
+                finishStatus: 'NONE',
+                fragmentCount: 0,
+                fragmentTypes: [],
+                fragmentTypeCounts: {},
+                unknownFragmentCount: 0,
+                textLength: 0,
+                reasoningLength: 0,
+                domAttempted: false,
+                domSucceeded: false,
+                domTextLength: 0
+            };
 
-        if (parsedResult?.diagnostics?.usedUnknownFragmentFallback) {
-            logger.warn('适配器', `DeepSeek 出现未识别 fragment 类型，已启用未知段回退: ${JSON.stringify(parsedResult.diagnostics)}`, meta);
+        // 仅在确认有效完成信号且无终态错误时允许进入正文/DOM 兜底返回
+        if (!parsedResult || parsedResult.isTerminalError || !parsedResult.isComplete) {
+            logger.warn('适配器', `DeepSeek 响应未正常完成 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
+            return { error: `回复未完成 (${diagnostics.finishStatus})` };
         }
 
-        // 若 SSE 未提取出正文，记录脱敏结构诊断并尝试从页面 DOM 兜底提取
+        let textContent = parsedResult.text || '';
+        const thinkingContent = parsedResult.reasoning || '';
+
+        if (diagnostics.unknownFragmentCount > 0) {
+            logger.warn('适配器', `DeepSeek 存在未识别 fragment 类型（已忽略不拼入正文） | 诊断: ${JSON.stringify(diagnostics)}`, meta);
+        }
+
+        // 仅在确认有效完成信号且 SSE 正文为空时，尝试从本次最新助手消息 DOM 兜底提取
         if (!textContent) {
-            logger.warn('适配器', `DeepSeek SSE 未提取到正文，诊断摘要: ${JSON.stringify(parsedResult?.diagnostics || {})}`, meta);
-            textContent = await extractReplyFromDom(page, thinkingContent, meta);
+            diagnostics.domAttempted = true;
+            const domText = await extractReplyFromDom(page, {
+                baseline: domBaseline,
+                prompt,
+                knownThinking: thinkingContent,
+                skipDelay: meta?.skipDomFallbackDelay === true,
+                meta
+            });
+            if (domText) {
+                textContent = domText;
+                diagnostics.domSucceeded = true;
+                diagnostics.domTextLength = domText.length;
+                diagnostics.textLength = domText.length;
+                logger.warn('适配器', `DeepSeek SSE 正文为空，已通过页面 DOM 兜底提取 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
+            }
         }
 
         if (!textContent || textContent.trim() === '') {
-            logger.warn('适配器', '回复内容为空', meta);
+            logger.warn('适配器', `回复内容为空 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
             return { error: '回复内容为空' };
         }
 
