@@ -9,7 +9,9 @@ import {
     QWEN_FALLBACK_MODELS
 } from '../src/backend/catalog/qwen.js';
 import { createOpenAIRouter } from '../src/server/api/openai/routes.js';
+import { createGlobalRouter } from '../src/server/api/index.js';
 import { parseRequest } from '../src/server/api/openai/parse.js';
+import { expandQwenAdapterModels, isQwenPageAuthenticated } from '../src/backend/adapter/qwen_text.js';
 import { logger } from '../src/utils/logger.js';
 
 const TEST_ADAPTER_ID = 'test_qwen_catalog';
@@ -26,6 +28,7 @@ function makeQwenV2Response(entries, extra = {}) {
 function makeQwenEntry(id, {
     name = id,
     isActive = true,
+    isVisitorActive = undefined,
     modality = ['text'],
     thinking = true,
     search = true,
@@ -42,6 +45,7 @@ function makeQwenEntry(id, {
             id,
             name,
             is_active: isActive,
+            ...(isVisitorActive !== undefined ? { is_visitor_active: isVisitorActive } : {}),
             meta: {
                 capabilities: {
                     vision: modality.includes('image'),
@@ -554,4 +558,304 @@ test('8. fetchQwenModels 回退链与真实适配器注册表无未核验占位�
     await registry.loadAll();
     assert.equal(registry.hasAdapter('qwen_text'), true);
     assert.equal(registry.getAdapterIds().length, 20);
+});
+
+/**
+ * 构造已登录 6 模型脱敏 fixture（与 2026-12-18 实测一致）
+ */
+function makeAuthenticatedSixModelsPayload() {
+    return makeQwenV2Response([
+        makeQwenEntry('qwen3.7-plus', { name: 'Qwen3.7-Plus', isVisitorActive: true, thinking: true, autoThinking: true }),
+        makeQwenEntry('qwen4-max', { name: 'Qwen4-Max', isVisitorActive: false, thinking: true, autoThinking: true }),
+        makeQwenEntry('qwen3.8-max', { name: 'Qwen3.8-Max', isVisitorActive: true, thinking: true, autoThinking: true }),
+        makeQwenEntry('qwen3.8-omni-flash', { name: 'Qwen3.8-Omni-Flash', isVisitorActive: false, thinking: true, autoThinking: false }),
+        makeQwenEntry('qwen3.7-max', { name: 'Qwen3.7-Max', isVisitorActive: true, thinking: true, autoThinking: false }),
+        makeQwenEntry('qwen3.5-omni-plus', { name: 'Qwen3.5-Omni-Plus', isVisitorActive: false, thinking: false, autoThinking: true })
+    ]);
+}
+
+function makeVisitorTwoModelsPayload() {
+    return makeQwenV2Response([
+        makeQwenEntry('qwen3.7-plus', { name: 'Qwen3.7-Plus', isVisitorActive: true, thinking: true, autoThinking: true }),
+        makeQwenEntry('qwen3.8-max', { name: 'Qwen3.8-Max', isVisitorActive: true, thinking: true, autoThinking: true })
+    ]);
+}
+
+/**
+ * 模拟同源浏览器页面执行 page.evaluate（含隔离的 localStorage 与页内 fetch，绝不外泄 token）
+ */
+function createSimulatedQwenBrowserPage({
+    token = '',
+    remoteVersion = '0.4.4',
+    onModelFetch = null
+} = {}) {
+    let currentToken = token;
+    const seenRequests = [];
+
+    return {
+        seenRequests,
+        setToken(nextToken) { currentToken = nextToken; },
+        url: () => 'https://chat.qwen.ai/',
+        isClosed: () => false,
+        async evaluate(fn, arg) {
+            const prevWindow = globalThis.window;
+            const prevFetch = globalThis.fetch;
+            globalThis.window = {
+                location: { origin: 'https://chat.qwen.ai' },
+                localStorage: {
+                    getItem(key) {
+                        if (key === 'token') return currentToken || null;
+                        return null;
+                    }
+                }
+            };
+            globalThis.fetch = async (url, init = {}) => {
+                const headers = init.headers || {};
+                seenRequests.push({
+                    url,
+                    credentials: init.credentials,
+                    hasAuth: typeof headers.Authorization === 'string' && headers.Authorization.startsWith('Bearer '),
+                    source: headers.source || null,
+                    version: headers.version || null
+                });
+                if (url === '/api/v2/configs/') {
+                    return {
+                        ok: true,
+                        status: 200,
+                        async json() { return { success: true, data: { version: remoteVersion } }; }
+                    };
+                }
+                if (url === '/api/v2/models') {
+                    if (typeof onModelFetch === 'function') {
+                        return await onModelFetch(headers);
+                    }
+                    const fullAllowed = Boolean(
+                        typeof headers.Authorization === 'string' &&
+                        headers.Authorization.startsWith('Bearer ') &&
+                        headers.source === 'web' &&
+                        headers.version === remoteVersion
+                    );
+                    return {
+                        ok: true,
+                        status: 200,
+                        async json() {
+                            return fullAllowed
+                                ? makeAuthenticatedSixModelsPayload()
+                                : makeVisitorTwoModelsPayload();
+                        }
+                    };
+                }
+                return { ok: false, status: 404, async json() { return {}; } };
+            };
+            try {
+                return await fn(arg);
+            } finally {
+                if (prevWindow === undefined) delete globalThis.window;
+                else globalThis.window = prevWindow;
+                if (prevFetch === undefined) delete globalThis.fetch;
+                else globalThis.fetch = prevFetch;
+            }
+        }
+    };
+}
+
+test('9. Qwen 登录态六模型页内协商同步、显式 capabilities.thinking=false 不派生、不泄漏凭据', async () => {
+    const fakeSecret = 'TEST_ONLY_SYNTHETIC_SESSION_VALUE_DO_NOT_LOG';
+    const simPage = createSimulatedQwenBrowserPage({ token: fakeSecret, remoteVersion: '0.4.4' });
+
+    const capturedLogs = [];
+    const origDebug = logger.debug.bind(logger);
+    const origInfo = logger.info.bind(logger);
+    const origWarn = logger.warn.bind(logger);
+    logger.debug = (t, m) => capturedLogs.push(`${t}:${m}`);
+    logger.info = (t, m) => capturedLogs.push(`${t}:${m}`);
+    logger.warn = (t, m) => capturedLogs.push(`${t}:${m}`);
+
+    try {
+        const res = await fetchQwenModels({ page: simPage });
+        assert.equal(res.ok, true);
+        assert.equal(res.source, 'page-auth:/api/v2/models');
+        assert.deepEqual(
+            res.models.map(m => m.id),
+            ['qwen3.7-plus', 'qwen4-max', 'qwen3.8-max', 'qwen3.8-omni-flash', 'qwen3.7-max', 'qwen3.5-omni-plus']
+        );
+        // 验证页内动态版本协商与三头齐备
+        const modelReq = simPage.seenRequests.find(r => r.url === '/api/v2/models');
+        assert.ok(modelReq);
+        assert.equal(modelReq.credentials, 'include');
+        assert.equal(modelReq.hasAuth, true);
+        assert.equal(modelReq.source, 'web');
+        assert.equal(modelReq.version, '0.4.4');
+
+        // 显式 capabilities.thinking=false（即使 auto_thinking=true）保留为 false 且不派生 -thinking
+        const omniPlus = res.models.find(m => m.id === 'qwen3.5-omni-plus');
+        assert.equal(omniPlus.thinking, false);
+        assert.equal(omniPlus.capabilities.thinking, false);
+
+        const expanded = expandQwenAdapterModels(res.models);
+        assert.ok(expanded.some(m => m.id === 'qwen4-max'));
+        assert.ok(expanded.some(m => m.id === 'qwen4-max-thinking'));
+        assert.ok(expanded.some(m => m.id === 'qwen3.5-omni-plus'));
+        assert.equal(expanded.some(m => m.id === 'qwen3.5-omni-plus-thinking'), false);
+        assert.equal(expanded.length, 11);
+
+        // 严禁任何日志或返回对象泄漏凭据
+        const serializedAll = JSON.stringify(res) + capturedLogs.join('\n');
+        assert.equal(serializedAll.includes(fakeSecret), false);
+    } finally {
+        logger.debug = origDebug;
+        logger.info = origInfo;
+        logger.warn = origWarn;
+    }
+
+    // 访客页面（无 token）仅返回 2 个访客模型且标记为 page-guest
+    const guestPage = createSimulatedQwenBrowserPage({ token: '', remoteVersion: '0.4.4' });
+    const guestRes = await fetchQwenModels({ page: guestPage });
+    assert.equal(guestRes.ok, true);
+    assert.equal(guestRes.source, 'page-guest:/api/v2/models');
+    assert.deepEqual(guestRes.models.map(m => m.id), ['qwen3.7-plus', 'qwen3.8-max']);
+});
+
+test('10. 登录后即时绕过旧访客 TTL 刷新、HTTP 200 访客静默降级防护、专属模型下线移除与忙碌 Worker 跳过刷新', async () => {
+    await withTestDynamicAdapter(async () => {
+        const wCfg = createMockWorkerConfig('qwen_upgrade');
+        const cfg = createBaseConfig([wCfg]);
+        const worker = new Worker(cfg, wCfg);
+
+        let forceDowngrade200 = false;
+        let removeOmniFlash = false;
+        const simPage = createSimulatedQwenBrowserPage({
+            token: '',
+            remoteVersion: '0.4.4',
+            onModelFetch: async (headers) => {
+                const authed = typeof headers.Authorization === 'string' && headers.Authorization.startsWith('Bearer ');
+                if (!authed || forceDowngrade200) {
+                    return { ok: true, status: 200, async json() { return makeVisitorTwoModelsPayload(); } };
+                }
+                const payload = makeAuthenticatedSixModelsPayload();
+                if (removeOmniFlash) {
+                    payload.data.data = payload.data.data.filter(e => e.id !== 'qwen3.8-omni-flash');
+                }
+                return { ok: true, status: 200, async json() { return payload; } };
+            }
+        });
+        worker.page = simPage;
+
+        // 1. 首次启动处于访客态 -> 仅拿到 2 个访客模型
+        const rGuest = await worker.syncModels({ force: true });
+        assert.equal(rGuest[TEST_ADAPTER_ID].ok, true);
+        assert.equal(worker.supports('qwen3.7-plus'), true);
+        assert.equal(worker.supports('qwen4-max'), false);
+
+        // 2. 用户在 VNC 完成登录（仍在 60s TTL 内）-> 自动感知登录态升级，无需等待 TTL 立即拉回 qwen4-max 等全部 6 模型
+        simPage.setToken('SYNTHETIC_LOGGED_IN_TOKEN');
+        const rUpgraded = await worker.syncModels({ force: false, minIntervalMs: 60000 });
+        assert.equal(rUpgraded[TEST_ADAPTER_ID].ok, true);
+        assert.equal(rUpgraded[TEST_ADAPTER_ID].updated, true);
+        assert.equal(worker.supports('qwen4-max'), true);
+        assert.equal(worker.supports('qwen3.8-omni-flash'), true);
+        assert.equal(worker.supports('qwen3.5-omni-plus'), true);
+
+        // 3. 模拟服务端 HTTP 200 静默降级返回 2 个访客模型 -> 严格拒绝覆盖，保留 qwen4-max
+        forceDowngrade200 = true;
+        const rDowngraded = await worker.syncModels({ force: true });
+        assert.equal(rDowngraded[TEST_ADAPTER_ID].ok, false);
+        assert.equal(rDowngraded[TEST_ADAPTER_ID].reason, 'visitor_downgrade_detected');
+        assert.equal(worker.supports('qwen4-max'), true);
+        assert.equal(worker.supports('qwen3.8-omni-flash'), true);
+
+        // 4. 恢复正常后，若仅下线其中 1 个专属模型（仍保留其他专属模型 qwen4-max）-> 正常同步并移除下线模型
+        forceDowngrade200 = false;
+        removeOmniFlash = true;
+        const rDelistOne = await worker.syncModels({ force: true });
+        assert.equal(rDelistOne[TEST_ADAPTER_ID].ok, true);
+        assert.equal(worker.supports('qwen4-max'), true);
+        assert.equal(worker.supports('qwen3.8-omni-flash'), false);
+
+        // 5. Worker 正在生成任务（busyCount > 0）时刷新直接跳过，绝不打断正在生成的页面
+        const reqCountBeforeBusy = simPage.seenRequests.length;
+        worker.busyCount = 1;
+        const rBusy = await worker.syncModels({ force: true });
+        worker.busyCount = 0;
+        assert.equal(rBusy[TEST_ADAPTER_ID].skipped, true);
+        assert.equal(rBusy[TEST_ADAPTER_ID].reason, 'worker_busy');
+        assert.equal(simPage.seenRequests.length, reqCountBeforeBusy);
+    }, {
+        isPageAuthenticated: isQwenPageAuthenticated
+    });
+});
+
+test('11. createGlobalRouter 透传 refreshModels 到 Admin /admin/adapters（含 ?refresh=1 与异常降级 200）', async () => {
+    await withTestDynamicAdapter(async () => {
+        const wCfg = createMockWorkerConfig('qwen_admin_route');
+        const cfg = createBaseConfig([wCfg]);
+        const worker = new Worker(cfg, wCfg);
+        const pool = new PoolManager(cfg);
+        pool.workers = [worker];
+        pool.initialized = true;
+
+        const simPage = createSimulatedQwenBrowserPage({ token: 'SYNTHETIC_ADMIN_TOKEN', remoteVersion: '0.4.4' });
+        worker.page = simPage;
+
+        let refreshCalls = 0;
+        let lastForce = null;
+        let shouldThrow = false;
+
+        const handleGlobal = createGlobalRouter({
+            authToken: '',
+            backendName: 'pool',
+            getModels: () => pool.getModels(),
+            refreshModels: async (opts = {}) => {
+                refreshCalls += 1;
+                lastForce = Boolean(opts.force);
+                if (shouldThrow) throw new Error('refresh boom');
+                return await pool.refreshModels(opts);
+            },
+            getImagePolicy: (m) => pool.getImagePolicy(m),
+            getModelType: (m) => pool.getModelType(m),
+            tempDir: '/tmp',
+            imageLimit: 5,
+            queueManager: {},
+            config: cfg,
+            loginMode: false,
+            getSafeMode: () => ({ enabled: false, reason: null })
+        });
+
+        const callAdminAdapters = async (urlPath) => {
+            let statusCode = 0;
+            let bodyStr = '';
+            const mockRes = {
+                writeHead(code) { statusCode = code; },
+                end(chunk) { bodyStr += chunk || ''; }
+            };
+            await handleGlobal(
+                { method: 'GET', url: urlPath, headers: { host: 'localhost:3000' } },
+                mockRes
+            );
+            return { statusCode, body: JSON.parse(bodyStr) };
+        };
+
+        // 1. 普通 GET /admin/adapters 触发受 TTL 保护的刷新并返回 qwen4-max
+        const res1 = await callAdminAdapters('/admin/adapters');
+        assert.equal(res1.statusCode, 200);
+        assert.equal(refreshCalls, 1);
+        assert.equal(lastForce, false);
+        const testAdapterItem = res1.body.find(a => a.id === TEST_ADAPTER_ID);
+        assert.ok(testAdapterItem);
+        assert.ok(testAdapterItem.models.includes('qwen4-max'));
+
+        // 2. GET /admin/adapters?refresh=1 触发强制刷新
+        const res2 = await callAdminAdapters('/admin/adapters?refresh=1');
+        assert.equal(res2.statusCode, 200);
+        assert.equal(refreshCalls, 2);
+        assert.equal(lastForce, true);
+
+        // 3. 刷新异常时降级仍返回 200 和最近有效目录
+        shouldThrow = true;
+        const res3 = await callAdminAdapters('/admin/adapters');
+        assert.equal(res3.statusCode, 200);
+        assert.ok(res3.body.find(a => a.id === TEST_ADAPTER_ID).models.includes('qwen4-max'));
+    }, {
+        isPageAuthenticated: isQwenPageAuthenticated
+    });
 });

@@ -9,6 +9,18 @@ import { logger } from '../../utils/logger.js';
 export const QWEN_ORIGIN = 'https://chat.qwen.ai';
 export const QWEN_MODELS_V2_URL = `${QWEN_ORIGIN}/api/v2/models`;
 export const QWEN_MODELS_LEGACY_URL = `${QWEN_ORIGIN}/api/models`;
+export const QWEN_CONFIGS_URL = `${QWEN_ORIGIN}/api/v2/configs/`;
+export const QWEN_FALLBACK_WEB_VERSION = '0.4.4';
+
+/**
+ * 判断目录来源是否属于已登录账号页内来源
+ * @param {string|null|undefined} source
+ * @returns {boolean}
+ */
+export function isQwenAuthenticatedSource(source) {
+    if (typeof source !== 'string') return false;
+    return source.startsWith('page-auth:') || source.startsWith('page:');
+}
 
 /**
  * 离线或首次刷新失败时的静态兜底目录（来自 2026-12-18 实测 /api/v2/models）
@@ -104,7 +116,9 @@ export function parseQwenModelsPayload(payload) {
         filteredInactive: 0,
         filteredNonText: 0,
         filteredInvalid: 0,
-        deduplicated: 0
+        deduplicated: 0,
+        visitorActiveCount: 0,
+        authenticatedExclusiveCount: 0
     };
 
     const extracted = extractRawModelArray(payload);
@@ -158,9 +172,28 @@ export function parseQwenModelsPayload(payload) {
         const caps = (metaObj.capabilities && typeof metaObj.capabilities === 'object')
             ? metaObj.capabilities
             : {};
+        const abilities = (metaObj.abilities && typeof metaObj.abilities === 'object')
+            ? metaObj.abilities
+            : {};
         const displayName = (typeof entry.name === 'string' && entry.name.trim())
             ? entry.name.trim()
             : ((typeof entry.info?.name === 'string' && entry.info.name.trim()) ? entry.info.name.trim() : rawId);
+
+        const rawVisitorActive = entry.info?.is_visitor_active !== undefined
+            ? entry.info.is_visitor_active
+            : entry.is_visitor_active;
+        const isVisitorActive = typeof rawVisitorActive === 'boolean' ? rawVisitorActive : null;
+        if (isVisitorActive === true) {
+            stats.visitorActiveCount += 1;
+        } else if (isVisitorActive === false) {
+            stats.authenticatedExclusiveCount += 1;
+        }
+
+        // 显式 capabilities.thinking === false 优先级高于 auto_thinking（如 qwen3.5-omni-plus）
+        const explicitThinkingCap = typeof caps.thinking === 'boolean' ? caps.thinking : null;
+        const supportsThinking = explicitThinkingCap !== null
+            ? explicitThinkingCap
+            : Boolean(metaObj.auto_thinking);
 
         models.push({
             id: rawId,
@@ -169,17 +202,21 @@ export function parseQwenModelsPayload(payload) {
             // 未核验真实图片上传协议前固定为 forbidden，避免静默丢图
             imagePolicy: 'forbidden',
             type: 'text',
-            thinking: Boolean(caps.thinking || metaObj.auto_thinking),
+            thinking: supportsThinking,
             search: Boolean(caps.search || metaObj.auto_search),
             autoThinking: Boolean(metaObj.auto_thinking),
             autoSearch: Boolean(metaObj.auto_search),
+            isVisitorActive,
             maxContextLength: typeof metaObj.max_context_length === 'number' ? metaObj.max_context_length : null,
             capabilities: {
                 vision: Boolean(caps.vision),
                 document: Boolean(caps.document),
-                thinking: Boolean(caps.thinking),
+                video: Boolean(caps.video),
+                audio: Boolean(caps.audio),
+                thinking: explicitThinkingCap !== null ? explicitThinkingCap : Boolean(metaObj.auto_thinking),
                 search: Boolean(caps.search)
-            }
+            },
+            abilities: { ...abilities }
         });
     }
 
@@ -228,10 +265,11 @@ async function fetchJsonWithTimeout(url, fetchImpl, timeoutMs) {
 
 /**
  * 尝试在已打开的 chat.qwen.ai 浏览器页面内以当前账号登录态拉取模型目录
- * （每个 Worker 使用各自的 Browser Context，天然实现账号权限隔离）
+ * （每个 Worker 使用各自的 Browser Context，天然实现账号权限隔离；
+ *   凭据仅在同源浏览器页内闭包中用于原生请求头协商，绝不导出到 Node 进程或日志）
  * @param {import('playwright-core').Page} page
  * @param {number} timeoutMs
- * @returns {Promise<{ ok: boolean, payload?: any, source?: string, reason?: string }>}
+ * @returns {Promise<{ ok: boolean, payload?: any, source?: string, authenticated?: boolean, clientVersion?: string, reason?: string }>}
  */
 async function fetchViaAuthenticatedPage(page, timeoutMs) {
     if (!page || typeof page.evaluate !== 'function') {
@@ -254,40 +292,126 @@ async function fetchViaAuthenticatedPage(page, timeoutMs) {
     }
 
     try {
-        const pageRes = await page.evaluate(async (ms) => {
-            const endpoints = ['/api/v2/models', '/api/models'];
-            let lastReason = 'page_fetch_failed';
-
-            for (const ep of endpoints) {
+        const pageRes = await page.evaluate(async ({ ms, fallbackVersion }) => {
+            const fetchJson = async (ep, headers, budgetMs) => {
                 const controller = typeof AbortController === 'function' ? new AbortController() : null;
-                const timer = controller ? setTimeout(() => controller.abort(), ms) : null;
+                const timer = controller ? setTimeout(() => controller.abort(), budgetMs) : null;
                 try {
                     const resp = await fetch(ep, {
                         method: 'GET',
                         credentials: 'include',
-                        headers: { Accept: 'application/json' },
+                        headers,
                         ...(controller ? { signal: controller.signal } : {})
                     });
                     if (!resp.ok) {
-                        lastReason = `http_${resp.status}`;
-                        continue;
+                        return { ok: false, reason: `http_${resp.status}` };
                     }
                     const payload = await resp.json();
-                    return { ok: true, payload, source: `page:${ep}` };
+                    return { ok: true, payload };
                 } catch (e) {
-                    lastReason = e?.name === 'AbortError' ? 'timeout' : (e?.message || 'page_fetch_error');
+                    return {
+                        ok: false,
+                        reason: e?.name === 'AbortError' ? 'timeout' : (e?.message || 'page_fetch_error')
+                    };
                 } finally {
                     if (timer) clearTimeout(timer);
                 }
+            };
+
+            // 1. 通过页内 /api/v2/configs/ 动态读取前端协商版本号（不长期硬编码旧版本）
+            let clientVersion = fallbackVersion;
+            const cfgRes = await fetchJson('/api/v2/configs/', { Accept: 'application/json' }, Math.min(ms, 4000));
+            if (cfgRes.ok) {
+                const remoteVersion = cfgRes.payload?.data?.version;
+                if (typeof remoteVersion === 'string' && /^\d+\.\d+\.\d+/.test(remoteVersion.trim())) {
+                    clientVersion = remoteVersion.trim();
+                }
             }
 
-            return { ok: false, reason: lastReason };
-        }, timeoutMs);
+            // 2. 仅在浏览器页内闭包中读取同源会话令牌以匹配 Qwen 官方前端请求头，绝不向外返回令牌
+            let sessionToken = '';
+            try {
+                if (typeof window !== 'undefined' && window.localStorage) {
+                    const direct = window.localStorage.getItem('token');
+                    if (typeof direct === 'string' && direct.trim()) {
+                        sessionToken = direct.trim();
+                    } else {
+                        const rawState = window.localStorage.getItem('qwen_access_token_state');
+                        if (rawState) {
+                            const parsedState = JSON.parse(rawState);
+                            if (typeof parsedState?.token === 'string' && parsedState.token.trim()) {
+                                sessionToken = parsedState.token.trim();
+                            }
+                        }
+                    }
+                }
+            } catch { /* ignore storage access errors */ }
+
+            const authenticated = sessionToken.length > 0;
+            const reqHeaders = {
+                Accept: 'application/json',
+                source: 'web',
+                version: clientVersion
+            };
+            if (authenticated) {
+                reqHeaders.Authorization = `Bearer ${sessionToken}`;
+            }
+
+            const endpoints = ['/api/v2/models', '/api/models'];
+            let lastReason = 'page_fetch_failed';
+
+            for (const ep of endpoints) {
+                const res = await fetchJson(ep, reqHeaders, ms);
+                if (!res.ok) {
+                    lastReason = res.reason;
+                    continue;
+                }
+                const sourcePrefix = authenticated ? 'page-auth' : 'page-guest';
+                return {
+                    ok: true,
+                    payload: res.payload,
+                    source: `${sourcePrefix}:${ep}`,
+                    authenticated,
+                    clientVersion
+                };
+            }
+
+            return { ok: false, authenticated, clientVersion, reason: lastReason };
+        }, { ms: timeoutMs, fallbackVersion: QWEN_FALLBACK_WEB_VERSION });
 
         return pageRes || { ok: false, reason: 'empty_page_result' };
     } catch (err) {
         return { ok: false, reason: err?.message || 'page_evaluate_error' };
     }
+}
+
+/**
+ * 判断一次解析结果是否属于「已登录态静默降级为访客目录」
+ * （例如之前存在登录专属模型，但本次 200 响应仅返回全访客模型）
+ * @param {object} parsed - parseQwenModelsPayload 返回值
+ * @param {object} context
+ * @param {string} source
+ * @returns {boolean}
+ */
+function isSilentVisitorDowngrade(parsed, context, source) {
+    if (context?.allowVisitorDowngrade === true) return false;
+    const hadAuthSource = isQwenAuthenticatedSource(context?.previousSource);
+    if (!hadAuthSource) return false;
+
+    // 此前为已登录目录，但本次明确变成页内访客目录 -> 拒绝覆盖
+    if (typeof source === 'string' && source.startsWith('page-guest:')) {
+        return true;
+    }
+
+    // 此前有效目录包含登录专属模型（isVisitorActive === false），
+    // 若本次 200 响应里全部模型都是 isVisitorActive === true（专属模型瞬间清零），判定为服务端静默降级
+    const prevModels = Array.isArray(context?.previousModels) ? context.previousModels : [];
+    const prevHadExclusive = prevModels.some(m => m && m.isVisitorActive === false);
+    if (prevHadExclusive && parsed.stats.authenticatedExclusiveCount === 0 && parsed.stats.visitorActiveCount === parsed.models.length) {
+        return true;
+    }
+
+    return false;
 }
 
 /**
@@ -297,6 +421,8 @@ async function fetchViaAuthenticatedPage(page, timeoutMs) {
  * @param {import('playwright-core').Page} [context.page]
  * @param {Function} [context.fetchImpl]
  * @param {number} [context.timeoutMs=8000]
+ * @param {string|null} [context.previousSource]
+ * @param {object[]} [context.previousModels]
  * @param {object} [context.meta]
  * @returns {Promise<{ ok: boolean, models: object[], source?: string, reason?: string, stats?: object }>}
  */
@@ -319,8 +445,21 @@ export async function fetchQwenModels(context = {}) {
             pageAttemptedOnOrigin = true;
             const parsed = parseQwenModelsPayload(pageFetch.payload);
             if (parsed.ok) {
-                logger.debug('适配器', `Qwen 页内模型同步成功 (${pageFetch.source}, active=${parsed.stats.active})`, meta);
-                return { ok: true, models: parsed.models, source: pageFetch.source, stats: parsed.stats };
+                const resolvedSource = pageFetch.source || 'page:/api/v2/models';
+                if (isSilentVisitorDowngrade(parsed, context, resolvedSource)) {
+                    logger.warn(
+                        '适配器',
+                        `Qwen 页内模型同步疑似降级为访客目录 (${resolvedSource}, active=${parsed.stats.active})，拒绝覆盖已登录目录`,
+                        meta
+                    );
+                    return { ok: false, models: [], reason: 'visitor_downgrade_detected', stats: parsed.stats };
+                }
+                logger.debug(
+                    '适配器',
+                    `Qwen 页内模型同步成功 (${resolvedSource}, active=${parsed.stats.active}, exclusive=${parsed.stats.authenticatedExclusiveCount})`,
+                    meta
+                );
+                return { ok: true, models: parsed.models, source: resolvedSource, stats: parsed.stats };
             }
             lastReason = parsed.reason || 'invalid_page_catalog';
         } else if (
@@ -336,7 +475,7 @@ export async function fetchQwenModels(context = {}) {
 
     // 页内同源请求已执行但失败，或此前该作用域曾由登录态页内同步过时，
     // 严禁降级到未登录公开接口，避免用访客目录覆盖已登录账号的上次有效目录
-    const hadAuthenticatedSource = typeof context.previousSource === 'string' && context.previousSource.startsWith('page:');
+    const hadAuthenticatedSource = isQwenAuthenticatedSource(context.previousSource);
     if ((pageAttemptedOnOrigin || hadAuthenticatedSource) && context.allowPublicFallbackWhenPageFails !== true) {
         return { ok: false, models: [], reason: pageAttemptedOnOrigin ? lastReason : 'authenticated_page_unavailable' };
     }

@@ -276,7 +276,13 @@ class AdapterRegistry {
 
         const runSync = (async () => {
             try {
-                const syncResult = await adapter.syncModels({ ...context, scopeKey });
+                const previousModels = this.getResolvedModels(adapterId, { scopeKey });
+                const syncResult = await adapter.syncModels({
+                    ...context,
+                    scopeKey,
+                    previousSource: context.previousSource ?? meta?.source ?? null,
+                    previousModels: context.previousModels ?? previousModels
+                });
                 const rawModels = Array.isArray(syncResult)
                     ? syncResult
                     : (syncResult && syncResult.ok !== false && Array.isArray(syncResult.models) ? syncResult.models : null);

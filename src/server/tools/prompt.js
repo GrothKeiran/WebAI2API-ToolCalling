@@ -58,6 +58,181 @@ export function serializeToolResultToXml(msg, textContent, toolCallNameMap) {
 }
 
 /**
+ * 判断消息列表中是否包含历史工具调用或工具返回（assistant.tool_calls / function_call / role: tool|function）
+ * @param {Array<object>} messages
+ * @returns {boolean}
+ */
+export function hasToolMessageHistory(messages) {
+    if (!Array.isArray(messages)) return false;
+    return messages.some((msg) => {
+        if (!msg || typeof msg !== 'object') return false;
+        if (msg.role === 'tool' || msg.role === 'function') return true;
+        if (msg.role === 'assistant') {
+            if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true;
+            if (msg.function_call && typeof msg.function_call === 'object' && typeof msg.function_call.name === 'string' && msg.function_call.name.trim()) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+/**
+ * 安全提取消息文本内容（兼容字符串、多模态数组、null/undefined 及非标准对象，绝不产出 [object Object]）
+ * @param {any} content
+ * @param {(c: any) => Promise<string>} processContent
+ * @returns {Promise<string>}
+ */
+async function extractSafeMessageText(content, processContent) {
+    if (content === null || content === undefined) return '';
+    if (typeof content === 'string' || Array.isArray(content)) {
+        return await processContent(content);
+    }
+    if (typeof content === 'object') {
+        try {
+            return JSON.stringify(content);
+        } catch {
+            return '';
+        }
+    }
+    return String(content);
+}
+
+/**
+ * 共享工具历史序列化器：按原始时间顺序完整序列化非 system/developer 消息，
+ * 保留 assistant.tool_calls / function_call 与 role: tool/function 的关联与并行顺序，
+ * 兼容 assistant.content: null，绝不生成空 `AI:` 或 `AI: [工具结果]`。
+ * @param {Array<object>} dialogueMessages
+ * @param {(content: any) => Promise<string>} processContent
+ * @returns {Promise<Array<{role: string, text: string}>>}
+ */
+export async function serializeDialogueTurnsWithTools(dialogueMessages, processContent) {
+    const toolCallNameMap = new Map();
+    const serializedTurns = [];
+
+    for (const msg of dialogueMessages) {
+        if (!msg || typeof msg !== 'object') continue;
+
+        if (msg.role === 'user') {
+            const text = await extractSafeMessageText(msg.content, processContent);
+            serializedTurns.push({
+                role: 'user',
+                text: `User: ${text}`
+            });
+            continue;
+        }
+
+        if (msg.role === 'assistant') {
+            const parts = [];
+            const text = await extractSafeMessageText(msg.content, processContent);
+            if (text && text.trim()) {
+                parts.push(text.trim());
+            }
+
+            // 还原标准 tool_calls（保留并行调用顺序并建立 call_id -> name 映射）
+            if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+                for (const tc of msg.tool_calls) {
+                    const fnName = tc?.function?.name;
+                    if (!fnName) continue;
+                    if (tc.id) {
+                        toolCallNameMap.set(tc.id, fnName);
+                    }
+                    parts.push(serializeToolCallToXml(fnName, tc.function.arguments));
+                }
+            }
+
+            // 兼容旧版 assistant.function_call
+            if (msg.function_call?.name) {
+                parts.push(serializeToolCallToXml(msg.function_call.name, msg.function_call.arguments));
+            }
+
+            if (parts.length > 0) {
+                serializedTurns.push({
+                    role: 'assistant',
+                    text: `AI: ${parts.join('\n')}`
+                });
+            }
+            continue;
+        }
+
+        if (msg.role === 'tool' || msg.role === 'function') {
+            const text = await extractSafeMessageText(msg.content, processContent);
+            serializedTurns.push({
+                role: 'tool',
+                text: serializeToolResultToXml(msg, text, toolCallNameMap)
+            });
+            continue;
+        }
+
+        // 其他罕见自定义角色兜底保留
+        const fallbackText = await extractSafeMessageText(msg.content, processContent);
+        if (fallbackText) {
+            serializedTurns.push({
+                role: msg.role || 'unknown',
+                text: `${msg.role || 'Message'}: ${fallbackText}`
+            });
+        }
+    }
+
+    return serializedTurns;
+}
+
+/**
+ * 构造无工具定义（未传 tools[]/functions[]）但包含历史工具消息的纯文本对话 Prompt
+ * - 完整保留 system/developer 与按时间排序的工具调用及工具返回结构；
+ * - 绝不截断 lastUserIndex 之后的 assistant.tool_calls / role: tool；
+ * - 不注入工具协议、不追加强制调工具提醒，保持普通文本回复语义。
+ * @param {Array<object>} messages
+ * @param {object} options
+ * @param {(content: any) => Promise<string>} options.processContent
+ * @returns {Promise<string>}
+ */
+export async function buildTextConversationWithToolHistoryPrompt(messages, options) {
+    const { processContent } = options;
+    const systemParts = [];
+    const dialogueMessages = [];
+
+    for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') continue;
+        if (msg.role === 'system' || msg.role === 'developer') {
+            const text = await extractSafeMessageText(msg.content, processContent);
+            if (text && text.trim()) {
+                systemParts.push(text.trim());
+            }
+        } else {
+            dialogueMessages.push(msg);
+        }
+    }
+
+    const systemPrompt = systemParts.length > 0
+        ? `=== 系统指令 (永远置顶) ===\n${systemParts.join('\n\n')}\n\n`
+        : '';
+
+    const serializedTurns = await serializeDialogueTurnsWithTools(dialogueMessages, processContent);
+
+    let currentStartIdx = serializedTurns.length - 1;
+    if (currentStartIdx > 0 && serializedTurns[currentStartIdx].role === 'tool') {
+        while (currentStartIdx > 0 && serializedTurns[currentStartIdx - 1].role === 'tool') {
+            currentStartIdx--;
+        }
+    }
+
+    const historyTurns = currentStartIdx > 0 ? serializedTurns.slice(0, currentStartIdx) : [];
+    const currentTurns = currentStartIdx >= 0 ? serializedTurns.slice(currentStartIdx) : [];
+
+    const historyPrompt = historyTurns.length > 0
+        ? `=== 历史对话 ===\n${historyTurns.map(t => t.text).join('\n')}\n\n`
+        : '';
+
+    const currentBody = currentTurns.map(t => t.text).join('\n');
+    const currentPrompt = (systemPrompt || historyPrompt)
+        ? `=== 当前输入 ===\n${currentBody}`
+        : currentBody;
+
+    return systemPrompt + historyPrompt + currentPrompt;
+}
+
+/**
  * 构造紧凑的系统工具调用协议段（提示词减法：紧凑 TS 签名 + 纯 XML 块级格式）
  * @param {Array<{name: string, description: string, parameters: object}>} tools
  * @param {{mode: 'auto'|'none'|'required'|'specific', name?: string}} toolChoice
@@ -93,40 +268,40 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
         '<param name="参数名">参数原始值（保持双引号、反斜杠、换行原样输出；object/array 参数填合法 JSON）</param>',
         '</tool_call>',
         '',
-        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 输出 </tool_call> 后立即结束本轮，严禁自行编造 <tool_result> 或模拟工具输出。`
+        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆或其他内置工具。 4) 需要调用时严格输出 XML <tool_call>，输出 </tool_call> 后立即结束本轮，严禁自行执行或编造 <tool_result>。`
     ].join('\n');
 }
 
 /**
- * 【尾部锚定】追加 2 行极短格式提醒
+ * 【尾部锚定】追加极短格式提醒
  * @param {{mode: 'auto'|'none'|'required'|'specific', name?: string}} toolChoice
  * @returns {string}
  */
 export function buildTailReminder(toolChoice) {
     if (toolChoice?.mode === 'none') {
         return [
-            '[格式提醒] 本轮禁止调用工具，请直接用纯文本作答；',
+            '[格式提醒] 本轮禁止调用任何外部或网页内置工具，请直接用纯文本作答；',
             '严禁输出 <tool_call> 或自行编造 <tool_result> 标签。'
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'specific' && toolChoice.name) {
         return [
-            `[格式提醒] 本轮必须调用工具 ${toolChoice.name}，请严格使用 <tool_call><name>${toolChoice.name}</name><param name="参数名">原始值</param></tool_call> 输出；`,
-            '输出 </tool_call> 后请立即停止，严禁自己编造 <tool_result>。'
+            `[格式提醒] 本轮必须调用外部工具 ${toolChoice.name}（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>${toolChoice.name}</name><param name="参数名">原始值</param></tool_call> 输出；`,
+            '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'required') {
         return [
-            '[格式提醒] 本轮必须调用工具，请严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出；',
-            '输出 </tool_call> 后请立即停止，严禁自己编造 <tool_result>。'
+            '[格式提醒] 本轮必须调用声明的外部工具（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出；',
+            '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
         ].join('\n');
     }
 
     return [
-        '[格式提醒] 如需调用工具，请严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出（字符串保持原样无需 JSON 转义）；',
-        '输出 </tool_call> 后请立即停止，严禁自己编造 <tool_result>。'
+        '[格式提醒] 如需调用工具，仅允许调用上述声明的外部工具（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出（字符串保持原样无需 JSON 转义）；',
+        '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
     ].join('\n');
 }
 
@@ -146,12 +321,11 @@ export async function buildToolConversationPrompt(messages, options) {
     // 1. 聚合全部 system / developer 消息（保留原始顺序）
     const systemParts = [];
     const dialogueMessages = [];
-    const toolCallNameMap = new Map();
 
     for (const msg of messages) {
         if (!msg || typeof msg !== 'object') continue;
         if (msg.role === 'system' || msg.role === 'developer') {
-            const text = await processContent(msg.content);
+            const text = await extractSafeMessageText(msg.content, processContent);
             if (text && text.trim()) {
                 systemParts.push(text.trim());
             }
@@ -171,66 +345,7 @@ export async function buildToolConversationPrompt(messages, options) {
     const systemPrompt = `${systemSectionLines.join('\n')}\n\n`;
 
     // 3. 完整按时间顺序序列化所有非 system 消息（绝不以 lastUserIndex 截断尾部的 assistant.tool_calls / role: tool）
-    const serializedTurns = [];
-    for (const msg of dialogueMessages) {
-        if (msg.role === 'user') {
-            const text = await processContent(msg.content);
-            serializedTurns.push({
-                role: 'user',
-                text: `User: ${text}`
-            });
-            continue;
-        }
-
-        if (msg.role === 'assistant') {
-            const parts = [];
-            const text = await processContent(msg.content);
-            if (text && text.trim()) {
-                parts.push(text.trim());
-            }
-
-            // 还原标准 tool_calls
-            if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-                for (const tc of msg.tool_calls) {
-                    const fnName = tc?.function?.name;
-                    if (!fnName) continue;
-                    if (tc.id) {
-                        toolCallNameMap.set(tc.id, fnName);
-                    }
-                    parts.push(serializeToolCallToXml(fnName, tc.function.arguments));
-                }
-            }
-
-            // 兼容旧版 assistant.function_call
-            if (msg.function_call?.name) {
-                parts.push(serializeToolCallToXml(msg.function_call.name, msg.function_call.arguments));
-            }
-
-            serializedTurns.push({
-                role: 'assistant',
-                text: `AI: ${parts.join('\n')}`
-            });
-            continue;
-        }
-
-        if (msg.role === 'tool' || msg.role === 'function') {
-            const text = await processContent(msg.content);
-            serializedTurns.push({
-                role: 'tool',
-                text: serializeToolResultToXml(msg, text, toolCallNameMap)
-            });
-            continue;
-        }
-
-        // 其他罕见自定义角色兜底保留
-        const fallbackText = await processContent(msg.content);
-        if (fallbackText) {
-            serializedTurns.push({
-                role: msg.role || 'unknown',
-                text: `${msg.role || 'Message'}: ${fallbackText}`
-            });
-        }
-    }
+    const serializedTurns = await serializeDialogueTurnsWithTools(dialogueMessages, processContent);
 
     // 4. 划分历史段与当前输入段（以最后一条消息或其所属的连续尾部 tool_result 组为当前输入，不丢失任何一轮）
     let currentStartIdx = serializedTurns.length - 1;
@@ -281,7 +396,7 @@ export function buildSilentRetryPrompt({ basePrompt, previousOutput, failureReas
         reasonsText,
         '',
         `请修正以上问题并重新输出。${targetHint}`,
-        '要求：严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 格式，补齐全部必填参数并确保参数类型合法；输出 </tool_call> 后立即停止，严禁编造 <tool_result>。'
+        '要求：仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆或其他内置工具；严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 格式，补齐全部必填参数并确保参数类型合法；输出 </tool_call> 后立即停止，严禁自行执行或编造 <tool_result>。'
     ].join('\n');
 
     if (sameSession) {

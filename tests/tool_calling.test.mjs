@@ -9,6 +9,7 @@ import { normalizeToolCallingConfig } from '../src/config/index.js';
 import { validateToolCallingConfig, validateServerConfig } from '../src/config/validator.js';
 import {
     hasToolDefinitions,
+    hasToolMessageHistory,
     sanitizeJsonSchemaNode,
     sanitizeToolDefinition,
     normalizeToolDefinitions,
@@ -16,6 +17,9 @@ import {
     parseXmlToolCalls,
     validateToolCalls,
     createToolStreamFilter,
+    buildToolSystemPrompt,
+    buildTailReminder,
+    buildSilentRetryPrompt,
     buildToolConversationPrompt,
     TOOL_DEFINITION_REPAIR_SYSTEM_PROMPT,
     isUnsupportedThinkingParamError,
@@ -1176,4 +1180,151 @@ test('9. When the original baseline cannot be restored, any repaired tool defini
     const withEnum = JSON.parse(JSON.stringify(ok));
     withEnum[0].function.parameters.properties.count.enum = [1, 2];
     assert.equal(validateRepairedToolDefinitions(recoverable, withEnum).valid, false);
+});
+
+// =========================================================================
+// 10. Tool history preservation without tools[] (no empty AI:, no dropped
+//     trailing tool messages, parallel order, legacy function, plain chat unchanged)
+// =========================================================================
+test('10. parseRequest preserves structured tool history when tools[] is absent, without creating toolContext or altering plain chat', async () => {
+    const parseOpts = {
+        tempDir: process.cwd(),
+        imageLimit: 5,
+        backendName: 'pool',
+        getSupportedModels: () => ({ data: [{ id: 'qwen4-max' }] }),
+        getImagePolicy: () => 'forbidden',
+        getModelType: () => 'text',
+        requestId: 'r10',
+        logger: { info() {}, warn() {}, debug() {}, error() {} }
+    };
+
+    // 10a. 无 tools[]，但包含 assistant(content:null + 并行 tool_calls) 与末尾连续 role:"tool"（含搜索结果文本）
+    const weatherPayload = JSON.stringify([{ id: '19713f17-1', title: '新都-天气预报', temp: '8°C' }]);
+    const newsPayload = JSON.stringify([{ id: 'news-1', title: '今日要闻' }]);
+    const toolHistoryMessages = [
+        { role: 'system', content: '请基于工具返回结果作答。' },
+        { role: 'user', content: '查一下新都天气和今日要闻' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { id: 'call_w1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"新都"}' } },
+                { id: 'call_n2', type: 'function', function: { name: 'get_news', arguments: '{"topic":"国内"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'call_w1', content: weatherPayload },
+        { role: 'tool', tool_call_id: 'call_n2', content: newsPayload }
+    ];
+
+    assert.equal(hasToolMessageHistory(toolHistoryMessages), true);
+    const resHistory = await parseRequest({
+        model: 'qwen4-max',
+        messages: toolHistoryMessages
+    }, parseOpts);
+
+    assert.equal(resHistory.success, true);
+    assert.equal(resHistory.data.toolContext, undefined, '无 tools[] 定义时不得额外创建 toolContext');
+    const prompt = resHistory.data.prompt;
+    // 完整保留并行调用结构、call_id 与名称关联、以及末尾全部 tool 消息与搜索结果原文
+    assert.ok(prompt.includes('<name>get_weather</name>'));
+    assert.ok(prompt.includes('<param name="city">新都</param>'));
+    assert.ok(prompt.includes('<name>get_news</name>'));
+    assert.ok(prompt.includes('<tool_result tool_call_id="call_w1" name="get_weather">'));
+    assert.ok(prompt.includes('新都-天气预报'));
+    assert.ok(prompt.includes('<tool_result tool_call_id="call_n2" name="get_news">'));
+    assert.ok(prompt.includes('今日要闻'));
+    assert.ok(prompt.indexOf('call_w1') < prompt.indexOf('call_n2'), '应保持并行调用与结果顺序');
+    // 严禁生成空 AI: 行、错误归类为 AI: [...] 或 [object Object]
+    assert.equal(/(?:^|\n)AI:\s*(?:\n|$)/.test(prompt), false, '不得生成空 AI: 行');
+    assert.equal(prompt.includes(`AI: ${weatherPayload}`), false, '不得将 tool 结果错标为 AI:');
+    assert.equal(prompt.includes('[object Object]'), false);
+
+    // 10b. 兼容旧版 assistant.function_call + role:"function" 与后续用户追问
+    const legacyMessages = [
+        { role: 'user', content: '查价格' },
+        { role: 'assistant', content: null, function_call: { name: 'lookup_price', arguments: '{"sku":"A1"}' } },
+        { role: 'function', name: 'lookup_price', content: { price: 99 } },
+        { role: 'user', content: '总结一下' }
+    ];
+    const resLegacy = await parseRequest({ model: 'qwen4-max', messages: legacyMessages }, parseOpts);
+    assert.equal(resLegacy.success, true);
+    assert.equal(resLegacy.data.toolContext, undefined);
+    assert.ok(resLegacy.data.prompt.includes('<name>lookup_price</name>'));
+    assert.ok(resLegacy.data.prompt.includes('<tool_result name="lookup_price">'));
+    assert.ok(resLegacy.data.prompt.includes('{"price":99}'));
+    assert.equal(resLegacy.data.prompt.includes('[object Object]'), false);
+    assert.ok(resLegacy.data.prompt.includes('=== 当前输入 ===\nUser: 总结一下'));
+
+    // 10c. 纯普通聊天（无 tools[] 且无工具历史）100% 保持原有格式零变化
+    const plainMessages = [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '你好' },
+        { role: 'assistant', content: '你好！' },
+        { role: 'user', content: '今天几号？' }
+    ];
+    assert.equal(hasToolMessageHistory(plainMessages), false);
+    const resPlain = await parseRequest({ model: 'qwen4-max', messages: plainMessages }, parseOpts);
+    assert.equal(resPlain.success, true);
+    assert.equal(resPlain.data.toolContext, undefined);
+    assert.equal(
+        resPlain.data.prompt,
+        '=== 系统指令 (永远置顶) ===\n你是助手\n\n=== 历史对话 (滑动窗口或摘要) ===\nUser: 你好\nAI: 你好！\n\n=== 当前输入 ===\nUser: 今天几号？'
+    );
+});
+
+// =========================================================================
+// 11. Platform-agnostic anti-native-tools prompt constraints & XML -> OpenAI tool_calls
+// =========================================================================
+test('11. Tool-calling prompt forbids native web tools across modes and converts XML tool call into standard OpenAI tool_calls', async () => {
+    const normalized = normalizeToolDefinitions({ tools: SAMPLE_TOOLS, tool_choice: 'auto', parallel_tool_calls: true });
+    assert.equal(normalized.valid, true);
+
+    // 验证 system prompt / tail reminder / silent retry 均携带禁止网页平台内置工具约束
+    const sysPrompt = buildToolSystemPrompt(normalized.tools, { mode: 'auto' }, true);
+    assert.ok(sysPrompt.includes('禁止使用网页平台内置搜索'));
+    assert.ok(sysPrompt.includes('严禁自行执行或编造 <tool_result>'));
+
+    for (const choice of [
+        { mode: 'auto' },
+        { mode: 'none' },
+        { mode: 'required' },
+        { mode: 'specific', name: 'get_weather' }
+    ]) {
+        const reminder = buildTailReminder(choice);
+        assert.ok(reminder.includes('内置工具'), `toolChoice=${choice.mode} 应约束禁止网页内置工具`);
+    }
+
+    const retryPrompt = buildSilentRetryPrompt({
+        basePrompt: 'BASE',
+        previousOutput: '错误输出',
+        failureReasons: ['缺少必填参数 city'],
+        toolChoice: { mode: 'required' }
+    });
+    assert.ok(retryPrompt.includes('禁止使用网页平台内置搜索'));
+
+    // 端到端验证：模型遵循 XML 协议输出 <tool_call> 后，经流水线转为标准 OpenAI tool_calls
+    const pipelineRes = await runToolCallingPipeline({
+        initialResult: {
+            reasoning: '应该调用外部 get_weather 工具而不是平台内置搜索',
+            text: '<tool_call>\n<name>get_weather</name>\n<param name="city">成都</param>\n<param name="unit">celsius</param>\n</tool_call>'
+        },
+        toolContext: {
+            tools: normalized.tools,
+            toolChoice: { mode: 'auto' },
+            parallelToolCalls: true,
+            prompt: 'BASE'
+        },
+        toolConfig: {
+            force_disable_web_tools: true,
+            fallback_cleaner: { enabled: false },
+            silent_retry: { enabled: false, max_retries: 0 }
+        }
+    });
+
+    assert.equal(pipelineRes.mode, 'tool_calls');
+    assert.equal(pipelineRes.path, 'fast_path_ok');
+    assert.equal(pipelineRes.toolCalls.length, 1);
+    assert.equal(pipelineRes.toolCalls[0].type, 'function');
+    assert.equal(pipelineRes.toolCalls[0].function.name, 'get_weather');
+    assert.deepEqual(JSON.parse(pipelineRes.toolCalls[0].function.arguments), { city: '成都', unit: 'celsius' });
 });

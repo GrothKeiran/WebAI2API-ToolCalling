@@ -9,9 +9,15 @@ import {
 import {
     manifest,
     rewriteQwenRequestPayload,
+    verifyQwenRequestSafeForSend,
+    verifyQwenToolsUpdatePayload,
+    isQwenChatCompletionUrl,
     expandQwenAdapterModels,
+    selectQwenModel,
+    ensureQwenToolsDisabled,
     captureQwenDomBaseline,
-    extractQwenReplyFromDom
+    extractQwenReplyFromDom,
+    QWEN_KNOWN_NATIVE_TOOL_KEYS
 } from '../src/backend/adapter/qwen_text.js';
 import { registry } from '../src/backend/registry.js';
 import { logger } from '../src/utils/logger.js';
@@ -645,4 +651,477 @@ test('10. registry 自动发现 qwen_text 与思考变体自动派生', async ()
     assert.deepEqual(expanded.map(m => m.id), ['qwen3.9-fast', 'qwen3.9-pro', 'qwen3.9-pro-thinking']);
     assert.equal(expanded.find(m => m.id === 'qwen3.9-pro').thinking, false);
     assert.equal(expanded.find(m => m.id === 'qwen3.9-pro-thinking').thinking, true);
+});
+
+// ==================== 新增：六模型思考派生、二级菜单选模、账号级关工具与 fail-closed 禁搜测试 ====================
+
+test('11. expandQwenAdapterModels：显式 capabilities.thinking=false 优先级高于 autoThinking（不错误派生 qwen3.5-omni-plus-thinking）', () => {
+    const expanded = expandQwenAdapterModels([
+        { id: 'qwen3.7-plus', displayName: 'Qwen3.7-Plus', thinking: true, autoThinking: true, capabilities: { thinking: true } },
+        { id: 'qwen4-max', displayName: 'Qwen4-Max', thinking: true, autoThinking: true, isVisitorActive: false, capabilities: { thinking: true } },
+        { id: 'qwen3.8-max', displayName: 'Qwen3.8-Max', thinking: true, autoThinking: true, capabilities: { thinking: true } },
+        { id: 'qwen3.8-omni-flash', displayName: 'Qwen3.8-Omni-Flash', thinking: true, autoThinking: false, isVisitorActive: false, capabilities: { thinking: true } },
+        { id: 'qwen3.7-max', displayName: 'Qwen3.7-Max', thinking: true, autoThinking: false, capabilities: { thinking: true } },
+        { id: 'qwen3.5-omni-plus', displayName: 'Qwen3.5-Omni-Plus', thinking: false, autoThinking: true, isVisitorActive: false, capabilities: { thinking: false } }
+    ]);
+
+    const ids = expanded.map(m => m.id);
+    assert.deepEqual(ids, [
+        'qwen3.7-plus', 'qwen3.7-plus-thinking',
+        'qwen4-max', 'qwen4-max-thinking',
+        'qwen3.8-max', 'qwen3.8-max-thinking',
+        'qwen3.8-omni-flash', 'qwen3.8-omni-flash-thinking',
+        'qwen3.7-max', 'qwen3.7-max-thinking',
+        'qwen3.5-omni-plus'
+    ]);
+    assert.equal(ids.includes('qwen3.5-omni-plus-thinking'), false);
+    assert.equal(expanded.find(m => m.id === 'qwen4-max').isVisitorActive, false);
+    assert.equal(expanded.find(m => m.id === 'qwen4-max-thinking').codeName, 'qwen4-max');
+    assert.equal(expanded.find(m => m.id === 'qwen4-max-thinking').displayName, 'Qwen4-Max');
+});
+
+/**
+ * 构造支持主菜单 + 二级菜单（hover/click 展开）+ 精确 title 读取的选模 mock page
+ */
+function createModelMenuMockPage({
+    initialLabel = 'Qwen3.7-Plus',
+    primaryItems = ['Qwen3.7-Plus', 'Qwen4-Max', 'Qwen3.8-Max'],
+    secondaryItems = ['Qwen3.8-Omni-Flash', 'Qwen3.7-Max', 'Qwen3.5-Omni-Plus'],
+    expandOnHover = true,
+    updateLabelOnSelect = true
+} = {}) {
+    let currentLabel = initialLabel;
+    let menuOpen = false;
+    let secondaryOpen = false;
+    let moreHoverCount = 0;
+    let moreClickCount = 0;
+    let escapeCount = 0;
+
+    const makeClickableEl = (onClick) => ({
+        async scrollIntoViewIfNeeded() {},
+        async boundingBox() { return { x: 100, y: 100, width: 160, height: 32 }; },
+        async click() { if (onClick) onClick(); },
+        asElement() { return this; }
+    });
+
+    const makeOptionLocator = (itemsRef, isVisibleFn) => ({
+        async count() { return isVisibleFn() ? itemsRef.length : 0; },
+        nth(idx) {
+            const name = itemsRef[idx] || '';
+            return {
+                async isVisible() { return isVisibleFn(); },
+                locator(subSel) {
+                    if (subSel === '.wms-list__name-text') {
+                        return {
+                            first() {
+                                return {
+                                    async count() { return 1; },
+                                    async innerText() { return name; }
+                                };
+                            }
+                        };
+                    }
+                    return { first() { return { async count() { return 0; } }; } };
+                },
+                async innerText() { return `${name}\n说明文案`; },
+                async elementHandle() {
+                    return makeClickableEl(() => {
+                        if (updateLabelOnSelect) currentLabel = name;
+                        menuOpen = false;
+                        secondaryOpen = false;
+                    });
+                }
+            };
+        }
+    });
+
+    return {
+        _humanizeCursorMode: false,
+        getStats: () => ({ currentLabel, moreHoverCount, moreClickCount, escapeCount }),
+        keyboard: {
+            async press(key) {
+                if (key === 'Escape') {
+                    escapeCount += 1;
+                    menuOpen = false;
+                    secondaryOpen = false;
+                }
+            }
+        },
+        locator(sel) {
+            if (sel.includes('wms-trigger')) {
+                return {
+                    first() {
+                        return {
+                            async count() { return 1; },
+                            async innerText() { return currentLabel; },
+                            async elementHandle() {
+                                return makeClickableEl(() => { menuOpen = !menuOpen; secondaryOpen = false; });
+                            }
+                        };
+                    }
+                };
+            }
+            if (sel === '.wms-more-entry') {
+                return {
+                    first() {
+                        return {
+                            async count() { return menuOpen && secondaryItems.length > 0 ? 1 : 0; },
+                            async isVisible() { return menuOpen && secondaryItems.length > 0; },
+                            async hover() {
+                                moreHoverCount += 1;
+                                if (expandOnHover) secondaryOpen = true;
+                            },
+                            async elementHandle() {
+                                return makeClickableEl(() => {
+                                    moreClickCount += 1;
+                                    secondaryOpen = !secondaryOpen;
+                                });
+                            }
+                        };
+                    }
+                };
+            }
+            if (sel === '.wms-popup--secondary') {
+                return {
+                    first() {
+                        return {
+                            async count() { return secondaryOpen ? 1 : 0; },
+                            async isVisible() { return secondaryOpen; },
+                            async waitFor() {}
+                        };
+                    }
+                };
+            }
+            if (sel.includes('.wms-popup--secondary') && sel.includes('wms-list__item')) {
+                return makeOptionLocator(secondaryItems, () => secondaryOpen);
+            }
+            if (sel.includes('wms-list__item')) {
+                return makeOptionLocator(primaryItems, () => menuOpen);
+            }
+            return { async count() { return 0; }, first() { return { async count() { return 0; } }; } };
+        }
+    };
+}
+
+test('12. selectQwenModel：主菜单精确选模、二级菜单 hover/click 展开防二次点击收起、-thinking 变体与选模失败报错', async () => {
+    // 12a. 主菜单选择 Qwen4-Max（不误选 Qwen3.8-Max，且不触碰二级菜单）
+    const pPrimary = createModelMenuMockPage({ initialLabel: 'Qwen3.8-Max' });
+    const rPrimary = await selectQwenModel(pPrimary, { id: 'qwen4-max-thinking', codeName: 'qwen4-max', displayName: 'Qwen4-Max', thinking: true });
+    assert.equal(rPrimary.ok, true);
+    assert.equal(pPrimary.getStats().currentLabel, 'Qwen4-Max');
+    assert.equal(pPrimary.getStats().moreHoverCount, 0);
+
+    // 12b. 二级菜单 hover 已展开时绝不再 click .wms-more-entry（防止收起）
+    const pHover = createModelMenuMockPage({ expandOnHover: true });
+    const rHover = await selectQwenModel(pHover, { id: 'qwen3.8-omni-flash', codeName: 'qwen3.8-omni-flash', displayName: 'Qwen3.8-Omni-Flash' });
+    assert.equal(rHover.ok, true);
+    assert.equal(pHover.getStats().currentLabel, 'Qwen3.8-Omni-Flash');
+    assert.equal(pHover.getStats().moreHoverCount, 1);
+    assert.equal(pHover.getStats().moreClickCount, 0, 'hover 已展开二级菜单时不得再次点击导致收起');
+
+    // 12c. 二级菜单 hover 未展开时自动回退 click 展开并选中 Qwen3.7-Max
+    const pClick = createModelMenuMockPage({ expandOnHover: false });
+    const rClick = await selectQwenModel(pClick, { id: 'qwen3.7-max', codeName: 'qwen3.7-max', displayName: 'Qwen3.7-Max' });
+    assert.equal(rClick.ok, true);
+    assert.equal(pClick.getStats().currentLabel, 'Qwen3.7-Max');
+    assert.equal(pClick.getStats().moreHoverCount, 1);
+    assert.equal(pClick.getStats().moreClickCount, 1);
+
+    // 12d. 不存在的模型明确报错，绝不静默退回默认模型
+    const pMissing = createModelMenuMockPage({ initialLabel: 'Qwen3.7-Plus' });
+    const rMissing = await selectQwenModel(pMissing, { id: 'qwen9-nonexistent', codeName: 'qwen9-nonexistent', displayName: 'Qwen9-Nonexistent' });
+    assert.equal(rMissing.ok, false);
+    assert.ok(rMissing.error.includes('未找到目标模型'));
+
+    // 12e. 点击后重读 trigger 仍不匹配 -> 明确报错
+    const pMismatch = createModelMenuMockPage({ initialLabel: 'Qwen3.7-Plus', updateLabelOnSelect: false });
+    const rMismatch = await selectQwenModel(pMismatch, { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max' });
+    assert.equal(rMismatch.ok, false);
+    assert.ok(rMismatch.error.includes('校验不匹配'));
+});
+
+/**
+ * 构造测试账号级内置「工具」开关的 mock page
+ */
+function createToolsSwitchMockPage({
+    initialChecked = 'true',
+    disabled = false,
+    updateStatus = 200,
+    updateBody = null,
+    updateRespJson = { success: true },
+    flipCheckedOnClick = true,
+    triggerSettingsResponse = true
+} = {}) {
+    let ariaChecked = initialChecked;
+    let menuOpen = false;
+    let switchClickCount = 0;
+    let escapeCount = 0;
+    let pendingRespResolve = null;
+
+    const allNineDisabled = Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map(k => [k, false]));
+    const effectiveUpdateBody = updateBody || { tools_enabled: allNineDisabled };
+
+    const makeEl = (onClick) => ({
+        async scrollIntoViewIfNeeded() {},
+        async boundingBox() { return { x: 100, y: 200, width: 40, height: 22 }; },
+        async click() { if (onClick) onClick(); },
+        asElement() { return this; }
+    });
+
+    return {
+        _humanizeCursorMode: false,
+        getStats: () => ({ ariaChecked, menuOpen, switchClickCount, escapeCount }),
+        url: () => 'https://chat.qwen.ai/',
+        isClosed: () => false,
+        keyboard: {
+            async press(key) {
+                if (key === 'Escape') {
+                    escapeCount += 1;
+                    menuOpen = false;
+                }
+            }
+        },
+        async evaluate() {
+            return null;
+        },
+        waitForResponse(predicate, { timeout = 1000 } = {}) {
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`Timeout ${timeout}ms`)), Math.min(timeout, 300));
+                pendingRespResolve = async () => {
+                    if (!triggerSettingsResponse) return;
+                    const mockResp = {
+                        url: () => 'https://chat.qwen.ai/api/v2/users/user/settings/update',
+                        status: () => updateStatus,
+                        request: () => ({
+                            method: () => 'POST',
+                            postDataJSON: () => effectiveUpdateBody
+                        }),
+                        json: async () => updateRespJson
+                    };
+                    if (await predicate(mockResp)) {
+                        clearTimeout(timer);
+                        resolve(mockResp);
+                    }
+                };
+            });
+        },
+        locator(sel) {
+            if (sel.includes('mode-select-open')) {
+                return {
+                    first() {
+                        return {
+                            async count() { return 1; },
+                            async elementHandle() { return makeEl(() => { menuOpen = true; }); }
+                        };
+                    }
+                };
+            }
+            if (sel.includes('role="switch"')) {
+                return {
+                    first() {
+                        return {
+                            async count() { return menuOpen ? 1 : 0; },
+                            async getAttribute(attr) {
+                                if (attr === 'aria-checked') return ariaChecked;
+                                if (attr === 'aria-disabled') return disabled ? 'true' : null;
+                                if (attr === 'disabled') return disabled ? '' : null;
+                                return null;
+                            },
+                            async isDisabled() { return disabled; },
+                            async elementHandle() {
+                                return makeEl(() => {
+                                    switchClickCount += 1;
+                                    if (flipCheckedOnClick && updateStatus >= 200 && updateStatus < 300) {
+                                        ariaChecked = ariaChecked === 'true' ? 'false' : 'true';
+                                    }
+                                    if (pendingRespResolve) {
+                                        setTimeout(() => pendingRespResolve(), 10);
+                                    }
+                                });
+                            }
+                        };
+                    }
+                };
+            }
+            return { async count() { return 0; }, first() { return { async count() { return 0; } }; } };
+        }
+    };
+}
+
+test('13. ensureQwenToolsDisabled：已关闭幂等、开启态点击关闭并校验 9 项全 false、设置失败/部分未关闭 fail-closed 阻断', async () => {
+    // 13a. 幂等：aria-checked="false" 时不点击开关、不发设置请求
+    const pAlreadyOff = createToolsSwitchMockPage({ initialChecked: 'false' });
+    const rOff = await ensureQwenToolsDisabled(pAlreadyOff, { settingsTimeoutMs: 200 });
+    assert.equal(rOff.ok, true);
+    assert.equal(rOff.alreadyDisabled, true);
+    assert.equal(pAlreadyOff.getStats().switchClickCount, 0);
+    assert.equal(pAlreadyOff.getStats().menuOpen, false);
+
+    // 13b. 开启态：点击关闭 -> 校验 settings/update 200 且 9 项全 false -> 校验 aria-checked="false" -> 收起菜单
+    const pOn = createToolsSwitchMockPage({ initialChecked: 'true' });
+    const rOn = await ensureQwenToolsDisabled(pOn, { settingsTimeoutMs: 500 });
+    assert.equal(rOn.ok, true);
+    assert.equal(rOn.updated, true);
+    assert.equal(pOn.getStats().switchClickCount, 1);
+    assert.equal(pOn.getStats().ariaChecked, 'false');
+    assert.equal(pOn.getStats().menuOpen, false);
+
+    // 13c. 访客禁用态（disabled=true）安全放行，不点击
+    const pGuest = createToolsSwitchMockPage({ initialChecked: 'true', disabled: true });
+    const rGuest = await ensureQwenToolsDisabled(pGuest, { settingsTimeoutMs: 200 });
+    assert.equal(rGuest.ok, true);
+    assert.equal(rGuest.guestDisabled, true);
+    assert.equal(pGuest.getStats().switchClickCount, 0);
+
+    // 13d. 设置更新返回 HTTP 500 -> 阻断失败
+    const p500 = createToolsSwitchMockPage({ initialChecked: 'true', updateStatus: 500 });
+    const r500 = await ensureQwenToolsDisabled(p500, { settingsTimeoutMs: 400 });
+    assert.equal(r500.ok, false);
+    assert.ok(r500.error.includes('500'));
+
+    // 13e. 页面提交的 tools_enabled 仍有 web_search=true -> 阻断失败
+    const partialBody = {
+        tools_enabled: {
+            ...Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map(k => [k, false])),
+            web_search: true
+        }
+    };
+    const pPartial = createToolsSwitchMockPage({ initialChecked: 'true', updateBody: partialBody });
+    const rPartial = await ensureQwenToolsDisabled(pPartial, { settingsTimeoutMs: 400 });
+    assert.equal(rPartial.ok, false);
+    assert.ok(rPartial.error.includes('web_search'));
+
+    // 13f. 超时未收到 settings/update 响应 -> 阻断失败
+    const pTimeout = createToolsSwitchMockPage({ initialChecked: 'true', triggerSettingsResponse: false });
+    const rTimeout = await ensureQwenToolsDisabled(pTimeout, { settingsTimeoutMs: 150 });
+    assert.equal(rTimeout.ok, false);
+    assert.ok(rTimeout.error.includes('未收到设置更新确认'));
+
+    // 直接测试 verifyQwenToolsUpdatePayload 边界
+    assert.equal(verifyQwenToolsUpdatePayload(partialBody).ok, false);
+    assert.equal(
+        verifyQwenToolsUpdatePayload({ tools_enabled: Object.fromEntries(QWEN_KNOWN_NATIVE_TOOL_KEYS.map(k => [k, false])) }).ok,
+        true
+    );
+});
+
+test('14. 真实脱敏 Fast/Thinking Payload 强制禁搜（即使 UI 关工具仍带 auto_search:true）、普通文本请求强制禁搜与 route fail-closed', async () => {
+    // 14a. 精确 URL 匹配（仅官方 origin + 聊天 pathname，允许 query）
+    assert.equal(isQwenChatCompletionUrl('https://chat.qwen.ai/api/v2/chat/completions?chat_id=abc'), true);
+    assert.equal(isQwenChatCompletionUrl('https://chat.qwen.ai/api/chat/completions'), true);
+    assert.equal(isQwenChatCompletionUrl('https://evil.example/api/v2/chat/completions?chat_id=abc'), false);
+    assert.equal(isQwenChatCompletionUrl('https://chat.qwen.ai/api/v2/models'), false);
+
+    // 14b. 真实脱敏 fixture：UI 已关「工具」开关，前端原始请求体仍带 auto_search: true
+    const realThinkingFixture = {
+        stream: true,
+        version: '2.1',
+        incremental_output: true,
+        chat_id: 'dry-run-chat-id',
+        chat_mode: 'normal',
+        model: 'qwen3.7-plus',
+        messages: [
+            {
+                role: 'user',
+                content: '=== 系统指令 ===\n<tool_call>\n<name>get_news</name>\n</tool_call>',
+                models: ['qwen3.7-plus'],
+                chat_type: 't2t',
+                sub_chat_type: 't2t',
+                feature_config: {
+                    thinking_enabled: true,
+                    output_schema: 'phase',
+                    research_mode: 'normal',
+                    auto_thinking: true,
+                    thinking_mode: 'Thinking',
+                    thinking_format: 'summary',
+                    auto_search: true
+                },
+                extra: { meta: { subChatType: 'search' } }
+            }
+        ]
+    };
+
+    // 不传 disableWebTools（模拟普通文本请求/客户端把工具写在 system prompt 中），依然默认强制禁搜并同步 Fast 模式！
+    const fastOut = rewriteQwenRequestPayload(realThinkingFixture, {
+        codeName: 'qwen4-max',
+        thinking: false
+    });
+    assert.equal(fastOut.modified, true);
+    assert.equal(fastOut.payload.model, 'qwen4-max');
+    assert.deepEqual(fastOut.payload.messages[0].models, ['qwen4-max']);
+    assert.equal(fastOut.payload.messages[0].feature_config.thinking_enabled, false);
+    assert.equal(fastOut.payload.messages[0].feature_config.thinking_mode, 'Fast');
+    assert.equal(fastOut.payload.messages[0].feature_config.auto_thinking, false);
+    assert.equal(fastOut.payload.messages[0].feature_config.auto_search, false);
+    assert.equal(fastOut.payload.messages[0].feature_config.output_schema, 'phase');
+    assert.equal(fastOut.payload.messages[0].extra.meta.subChatType, 't2t');
+    assert.equal(fastOut.payload.messages[0].content, realThinkingFixture.messages[0].content);
+    assert.equal(verifyQwenRequestSafeForSend(fastOut.payload).ok, true);
+
+    // 同步 Thinking 模式（即使前端原先为 Fast + auto_search: true）
+    const realFastFixture = structuredClone(realThinkingFixture);
+    realFastFixture.messages[0].feature_config.thinking_enabled = false;
+    realFastFixture.messages[0].feature_config.thinking_mode = 'Fast';
+    const thinkOut = rewriteQwenRequestPayload(realFastFixture, {
+        codeName: 'qwen4-max',
+        thinking: true
+    });
+    assert.equal(thinkOut.payload.messages[0].feature_config.thinking_enabled, true);
+    assert.equal(thinkOut.payload.messages[0].feature_config.thinking_mode, 'Thinking');
+    assert.equal(thinkOut.payload.messages[0].feature_config.auto_thinking, false);
+    assert.equal(thinkOut.payload.messages[0].feature_config.auto_search, false);
+
+    // 14c. generate() 路由拦截 fail-closed 验证：匹配到的 POST 聊天请求 JSON 损坏时必须 route.abort，绝不放行原始 auto_search:true
+    const page = createMockQwenPage({
+        sseResponses: []
+    });
+    let continuedPostData = null;
+    let abortedReason = null;
+    const origSend = page.locator.bind(page);
+    page.locator = (sel) => {
+        if (sel.includes('send-button')) {
+            return {
+                first() {
+                    return {
+                        async count() { return 1; },
+                        async elementHandle() {
+                            return {
+                                async scrollIntoViewIfNeeded() {},
+                                async boundingBox() { return { x: 100, y: 100, width: 40, height: 40 }; },
+                                asElement() { return this; },
+                                async click() {
+                                    // 触发刚注册的 routeHandler，模拟一个无法解析为 JSON 的 POST 请求
+                                    const reg = page.routeCalls[0];
+                                    assert.ok(reg && reg.matcher('https://chat.qwen.ai/api/v2/chat/completions?chat_id=bad'));
+                                    await reg.handler({
+                                        request: () => ({
+                                            method: () => 'POST',
+                                            postDataJSON: () => { throw new SyntaxError('Unexpected token'); }
+                                        }),
+                                        continue: async (opts) => { continuedPostData = opts || 'RAW'; },
+                                        abort: async (code) => { abortedReason = code || 'failed'; }
+                                    });
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+        return origSend(sel);
+    };
+
+    const abortRes = await manifest.generate(
+        { page, config: { backend: { pool: { waitTimeout: 500 } } } },
+        '普通提问（未带 meta.disableWebTools）',
+        [],
+        'qwen3.7-plus',
+        { skipDomFallbackDelay: true }
+    );
+    assert.equal(continuedPostData, null, '损坏的聊天请求不得 fail-open 放行');
+    assert.equal(abortedReason, 'failed');
+    assert.equal(abortRes.retryable, false);
+    assert.ok(abortRes.error.includes('强制禁搜拦截阶段已安全中止'));
+    assert.equal(page.unrouteCalls.length, 1);
+    assert.equal(page.unrouteCalls[0].handler, page.routeCalls[0].handler);
 });

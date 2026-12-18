@@ -10,8 +10,10 @@ import { IMAGE_POLICY } from '../../../backend/registry.js';
 import { ERROR_CODES, getErrorMessage } from '../../errors.js';
 import {
     hasToolDefinitions,
+    hasToolMessageHistory,
     normalizeToolDefinitions,
     buildToolConversationPrompt,
+    buildTextConversationWithToolHistoryPrompt,
     repairToolDefinitionsWithSmallModel
 } from '../../tools/index.js';
 
@@ -291,14 +293,37 @@ async function parseToolTextRequest(data, options) {
 }
 
 /**
- * 解析文本请求 (构建虚拟上下文，普通聊天 100% 保持原逻辑)
+ * 解析文本请求 (构建虚拟上下文)
+ * - 无工具定义且无工具历史：100% 保持原有普通聊天逻辑不变；
+ * - 无工具定义但历史包含 assistant.tool_calls / function_call / role: tool|function：
+ *   复用共享序列化器保留完整结构与顺序（不遗漏末尾 tool 消息，不额外创建 toolContext）。
  */
 async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming) {
+    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
+
+    if (hasToolMessageHistory(messages)) {
+        const hasDialogueMsg = messages.some(m => m && m.role !== 'system' && m.role !== 'developer');
+        if (!hasDialogueMsg) {
+            return parseError(ERROR_CODES.NO_USER_MESSAGES);
+        }
+        const finalPrompt = await buildTextConversationWithToolHistoryPrompt(messages, {
+            processContent
+        });
+        return {
+            success: true,
+            data: {
+                prompt: finalPrompt,
+                imagePaths,
+                modelId,
+                modelName: modelId,
+                isStreaming
+            }
+        };
+    }
+
     let systemPrompt = '';
     let historyPrompt = '';
     let currentPrompt = '';
-
-    const { imagePaths, processContent } = createContentProcessor(tempDir, imageLimit);
 
     // 1. 提取 System Prompt
     const systemMsg = messages.find(m => m.role === 'system');

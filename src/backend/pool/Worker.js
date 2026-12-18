@@ -321,6 +321,8 @@ export class Worker {
 
     /**
      * 同步当前 Worker 对应适配器的动态模型目录（按 Worker 作用域隔离，避免跨账号权限污染）
+     * - Worker 忙碌生成期间自动跳过，绝不导航或打断正在生成的页面；
+     * - 当此前仅同步了访客/公开目录而页面随后完成登录时，自动绕过旧访客 TTL 及时刷新登录态模型。
      * @param {object} [options={}]
      * @returns {Promise<Record<string, object>>}
      */
@@ -328,21 +330,54 @@ export class Worker {
         const typesToSync = this.type === 'merge' ? this.mergeTypes : [this.type];
         const results = {};
 
+        // 正在生成期间不触发任何页面级同步操作，避免干扰进行中的对话或流式拦截
+        if (this.busyCount > 0) {
+            for (const adapterType of typesToSync) {
+                const current = registry.getResolvedModels(adapterType, { scopeKey: this.modelScopeKey });
+                results[adapterType] = {
+                    ok: true,
+                    updated: false,
+                    skipped: true,
+                    count: current.length,
+                    reason: 'worker_busy'
+                };
+            }
+            return results;
+        }
+
         for (const adapterType of typesToSync) {
             const prevMeta = registry.getCatalogMeta(adapterType, this.modelScopeKey);
+            const prevSource = prevMeta?.source || null;
+            const prevModels = registry.getResolvedModels(adapterType, { scopeKey: this.modelScopeKey });
+            let effectiveForce = options.force === true;
+
+            // 若上次为访客/公开目录，且适配器提供了轻量的登录态布尔检测钩子，登录后立即绕过旧访客 TTL 刷新
+            if (!effectiveForce && this.page && (!prevSource || (!prevSource.startsWith('page-auth:') && !prevSource.startsWith('page:')))) {
+                const adapter = registry.getAdapter(adapterType);
+                if (typeof adapter?.isPageAuthenticated === 'function') {
+                    try {
+                        const pageIsAuthed = await adapter.isPageAuthenticated(this.page);
+                        if (pageIsAuthed === true) {
+                            effectiveForce = true;
+                        }
+                    } catch { /* 检测失败时沿用常规 TTL */ }
+                }
+            }
+
             results[adapterType] = await registry.syncAdapterModels(
                 adapterType,
                 {
                     page: this.page,
                     config: this.globalConfig,
                     workerConfig: this.workerConfig,
-                    previousSource: prevMeta?.source || null,
+                    previousSource: prevSource,
+                    previousModels: prevModels,
                     fetchImpl: options.fetchImpl,
                     timeoutMs: options.timeoutMs
                 },
                 {
                     scopeKey: this.modelScopeKey,
-                    force: options.force === true,
+                    force: effectiveForce,
                     minIntervalMs: options.minIntervalMs
                 }
             );

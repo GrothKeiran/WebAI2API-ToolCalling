@@ -73,7 +73,7 @@ async function readBody(req) {
  * @returns {Function} Admin 路由处理函数
  */
 export function createAdminRouter(context) {
-    const { config, queueManager, tempDir, getSafeMode } = context;
+    const { config, queueManager, tempDir, getSafeMode, refreshModels } = context;
 
     /**
      * Admin 路由处理函数
@@ -381,8 +381,22 @@ export function createAdminRouter(context) {
 
             // ==================== 元数据 ====================
 
-            // GET /admin/adapters - 获取适配器列表（含 configSchema）
+            // GET /admin/adapters - 获取适配器列表（含 configSchema，读取前按 TTL 轻量刷新动态目录）
             if (method === 'GET' && pathname === '/adapters') {
+                if (typeof refreshModels === 'function') {
+                    let force = false;
+                    try {
+                        const url = new URL(req.url || '/admin/adapters', `http://${req.headers?.host || 'localhost'}`);
+                        const refreshParam = url.searchParams.get('refresh');
+                        force = refreshParam === '1' || refreshParam === 'true';
+                    } catch { /* ignore malformed url */ }
+                    try {
+                        await refreshModels({ force });
+                    } catch (err) {
+                        logger.debug('管理器', `刷新适配器动态目录失败（沿用现有有效目录）: ${err.message}`);
+                    }
+                }
+
                 const adapters = [];
                 const adapterIds = registry.getAdapterIds();
                 const adapterConfig = getAdaptersConfig();

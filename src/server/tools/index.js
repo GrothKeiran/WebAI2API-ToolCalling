@@ -27,6 +27,9 @@ export {
 export {
     serializeToolCallToXml,
     serializeToolResultToXml,
+    hasToolMessageHistory,
+    serializeDialogueTurnsWithTools,
+    buildTextConversationWithToolHistoryPrompt,
     buildToolSystemPrompt,
     buildTailReminder,
     buildToolConversationPrompt,
