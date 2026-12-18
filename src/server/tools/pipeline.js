@@ -681,9 +681,9 @@ export async function runToolCallingPipeline({
         }
     }
 
-    // 达到上限仍失败：若有首次安全正文则安全降级透传（绝不让临时纠错提示污染客户端响应）；
-    // 若首次与重试均无有效正文（如纯原生误调且正文为空），明确返回错误避免向客户端吐出空成功响应。
-    const fallbackContent = (initialCleanText || initialRawText || '').trim();
+    // 达到上限仍失败：仅在剥离思考块与伪造 tool_result 后的首次安全正文非空时降级透传（绝不回退未清洗原文，也不让临时纠错污染客户端响应）；
+    // 若清洗后无有效正文（如纯原生误调、仅有思考块或伪造 tool_result），明确返回错误避免向客户端吐出空成功或泄漏内部草稿。
+    const fallbackContent = (initialCleanText || '').trim();
     if (!fallbackContent) {
         logger.warn('工具调用', '[ToolCall] degraded_empty_failed', {
             ...meta,
@@ -708,7 +708,7 @@ export async function runToolCallingPipeline({
 
     return {
         mode: 'plain_text',
-        content: initialCleanText || initialRawText,
+        content: initialCleanText,
         reasoning: initialReasoning,
         path: 'degraded_plain_text',
         degraded: true

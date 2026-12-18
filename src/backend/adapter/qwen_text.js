@@ -1309,8 +1309,9 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
                         allowDomFallback: false,
                         allowRetryOnUnchanged: false,
                         verifyHit: true,
-                        meta,
-                        ...(currentCorridor ? { pathStyle: 'submenu', corridor: currentCorridor } : {})
+                        pathStyle: 'submenu',
+                        corridor: currentCorridor,
+                        meta
                     });
                     secClicked = true;
                 } catch (err) {

@@ -146,6 +146,7 @@ function buildQwenLayoutFixtureHtml({
     .mms-trigger { display: inline-flex !important; }
     .qwen-thinking-selector { display: none !important; }
     .wms-popup, .wms-popup--secondary { display: none !important; }
+    #secondary-trap-btn { display: none !important; }
     .center-stage { justify-content: flex-end; padding-bottom: 24px; }
     .message-input-container-area { width: calc(100% - 16px); }
     #mode-menu-popup { width: calc(100vw - 32px); top: 180px !important; left: 16px !important; max-height: 290px; }
@@ -183,6 +184,9 @@ function buildQwenLayoutFixtureHtml({
       <div class="wms-list__item" role="option"><div class="wms-list__name-text">Qwen3.7-Max</div></div>
       <div class="wms-list__item" role="option"><div class="wms-list__name-text">Qwen3.5-Omni-Plus</div></div>
     </div>
+
+    <!-- 位于二级菜单正后方的底层陷阱按钮，验证二级菜单收起或走廊测量失败时绝不发生误点 -->
+    <button type="button" id="secondary-trap-btn" style="position:fixed; left:650px; top:120px; width:320px; height:140px; opacity:0.01; z-index:5;">Trap</button>
 
     <div class="mms-popup" id="mms-popup" role="dialog">
       <div class="mms-list__item" role="option"><div class="mms-list__name-text">Qwen3.7-Plus</div></div>
@@ -247,6 +251,7 @@ function buildQwenLayoutFixtureHtml({
     focusin: 0,
     input: 0,
     sidebarClicks: 0,
+    trapClicks: 0,
     domForceClicks: 0,
     sendCount: 0,
     lastFocusedId: null
@@ -272,6 +277,10 @@ function buildQwenLayoutFixtureHtml({
   document.querySelectorAll('aside.qwen-sidebar button, aside.qwen-sidebar textarea').forEach((el) => {
     el.addEventListener('click', () => { metrics.sidebarClicks += 1; });
   });
+  const secondaryTrapBtn = document.getElementById('secondary-trap-btn');
+  if (secondaryTrapBtn) {
+    secondaryTrapBtn.addEventListener('click', () => { metrics.trapClicks += 1; });
+  }
 
   const wmsTrigger = document.querySelector('.wms-trigger');
   const mmsTrigger = document.querySelector('.mms-trigger');
@@ -500,6 +509,7 @@ async function runSingleLayoutRound(browser, {
     keepPopupOpenUntilEscape = false,
     strictSecondaryHover = true,
     dropSecondaryTimes = 0,
+    failSecondaryCorridorTimes = 0,
     prompt = 'Please inspect layout and respond with XML tool call test prompt > 50 chars to exercise paste flow.'
 }) {
     const context = await browser.newContext({
@@ -573,6 +583,38 @@ async function runSingleLayoutRound(browser, {
     page.authState = { isHandlingAuth: false };
     page._humanizeCursorMode = true;
     page.cursor = createCursor(page);
+
+    let corridorNullInjected = 0;
+    if (failSecondaryCorridorTimes > 0) {
+        let remainingCorridorFails = failSecondaryCorridorTimes;
+        const origLocator = page.locator.bind(page);
+        const wrapSecondaryLoc = (loc) => new Proxy(loc, {
+            get(target, prop) {
+                if (prop === 'boundingBox') {
+                    return async (opts) => {
+                        if (opts?.timeout === 800 && remainingCorridorFails > 0) {
+                            remainingCorridorFails -= 1;
+                            corridorNullInjected += 1;
+                            return null;
+                        }
+                        return await target.boundingBox(opts);
+                    };
+                }
+                if (prop === 'first' || prop === 'last' || prop === 'nth') {
+                    return (...args) => wrapSecondaryLoc(target[prop](...args));
+                }
+                const val = target[prop];
+                return typeof val === 'function' ? val.bind(target) : val;
+            }
+        });
+        page.locator = (selector, ...rest) => {
+            const loc = origLocator(selector, ...rest);
+            if (selector === '.wms-popup--secondary') {
+                return wrapSecondaryLoc(loc);
+            }
+            return loc;
+        };
+    }
 
     // 离线测试桥接：Playwright 的 page.route 内调用 route.continue() 会绕过外层 context.route 直接发往公网；
     // 这里在测试侧包装 page.route，让 qwen_text.js 正常执行真实改写与安全校验，并在其放行 continue() 后于本地离线返回 SSE 响应。
@@ -665,7 +707,7 @@ async function runSingleLayoutRound(browser, {
             };
         });
 
-        return { res, domCheck, capturedPayloads, settingsUpdates };
+        return { res, domCheck, capturedPayloads, settingsUpdates, corridorNullInjected };
     } finally {
         registry.resetDynamicModels('qwen_text', scopeKey);
         await context.close();
@@ -960,8 +1002,30 @@ test('Qwen 真实 Chromium 悬停更多模型二级菜单走廊与中途关闭�
         });
         assert.ok(blocked.res.error && blocked.res.error.includes('切换 Qwen 模型失败'), `连续收起应中止并报错，实际: ${JSON.stringify(blocked.res)}`);
         assert.equal(blocked.domCheck.metrics.domForceClicks, 0);
+        assert.equal(blocked.domCheck.metrics.trapClicks, 0);
         assert.equal(blocked.domCheck.metrics.sendCount, 0);
         assert.equal(blocked.capturedPayloads.length, 0);
+
+        // 3. 连续两次走廊矩形读取失败 -> 严禁退回普通贝塞尔曲线，明确报 SUBMENU_CORRIDOR_UNAVAILABLE，零底层误点且阻止发送
+        const corridorBlocked = await runSingleLayoutRound(browser, {
+            viewport: { width: 1080, height: 640 },
+            locale: 'en',
+            targetModelId: 'qwen3.8-omni-flash-thinking',
+            strictSecondaryHover: true,
+            dropSecondaryTimes: 0,
+            failSecondaryCorridorTimes: 3,
+            prompt: 'Qwen secondary submenu repeated corridor measurement failure (> 50 chars) must fail closed.'
+        });
+        assert.ok(corridorBlocked.corridorNullInjected >= 2, `两次尝试均应触发走廊矩形测量失败，实际 ${corridorBlocked.corridorNullInjected}`);
+        assert.ok(
+            corridorBlocked.res.error && corridorBlocked.res.error.includes('SUBMENU_CORRIDOR_UNAVAILABLE'),
+            `连续走廊测量失败应明确报 SUBMENU_CORRIDOR_UNAVAILABLE，实际: ${JSON.stringify(corridorBlocked.res)}`
+        );
+        assert.equal(corridorBlocked.domCheck.metrics.trapClicks, 0, '走廊测量失败绝不得误点底层按钮');
+        assert.equal(corridorBlocked.domCheck.metrics.domForceClicks, 0);
+        assert.equal(corridorBlocked.domCheck.metrics.secondaryHoverClosed || 0, 0, '绝不得退回默认贝塞尔曲线导致鼠标越出热区');
+        assert.equal(corridorBlocked.domCheck.metrics.sendCount, 0, '走廊测量连续失败绝不得继续发送');
+        assert.equal(corridorBlocked.capturedPayloads.length, 0);
     } finally {
         await browser.close();
     }

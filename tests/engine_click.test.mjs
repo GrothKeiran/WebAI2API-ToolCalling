@@ -619,4 +619,119 @@ test('9. 悬停二级菜单走廊拟人轨迹（向右/向左展开、垂直错�
     );
     assert.ok(vanishPage.getMetrics().moves.length >= 4, '移动过程应已执行拟人轨迹');
     assert.equal(vanishPage.getMetrics().mouseClicks.length, 0, '移动后目标消失绝不得发出 mouse.click');
+
+    // 9f. 走廊模式下移动后命中检测 evaluate() 抛错或超时 -> 严格拒绝，绝不跳过校验放行点击（零 mouse.click）
+    for (const failMode of ['throw', 'timeout']) {
+        let postMoves = 0;
+        const hitFailPage = createMockClickPage({ humanizeCursorMode: true, viewport: { width: 1100, height: 640 } });
+        const origHitMove = hitFailPage.mouse.move.bind(hitFailPage.mouse);
+        hitFailPage.mouse.move = async (x, y) => {
+            postMoves += 1;
+            return await origHitMove(x, y);
+        };
+        const hitFailEl = {
+            asElement: () => hitFailEl,
+            async boundingBox() {
+                return { x: 250, y: 490, width: 200, height: 40 };
+            },
+            async evaluate(fn, arg) {
+                if (postMoves > 0) {
+                    if (failMode === 'throw') {
+                        throw new Error('Execution context was destroyed');
+                    }
+                    return await new Promise(() => { });
+                }
+                const box = { x: 250, y: 490, width: 200, height: 40 };
+                const fakeNode = {
+                    tagName: 'BUTTON',
+                    className: 'submenu-item',
+                    parentElement: null,
+                    getBoundingClientRect: () => ({ ...box, left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height }),
+                    contains: (o) => o === fakeNode
+                };
+                const prevW = globalThis.window;
+                const prevD = globalThis.document;
+                const prevCS = globalThis.getComputedStyle;
+                globalThis.window = { innerWidth: 1100, innerHeight: 640 };
+                globalThis.getComputedStyle = () => ({ overflow: 'visible', overflowX: 'visible', overflowY: 'visible' });
+                globalThis.document = { body: {}, documentElement: {}, elementFromPoint: () => fakeNode };
+                try {
+                    return await fn(fakeNode, arg);
+                } finally {
+                    if (prevW === undefined) delete globalThis.window; else globalThis.window = prevW;
+                    if (prevD === undefined) delete globalThis.document; else globalThis.document = prevD;
+                    if (prevCS === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = prevCS;
+                }
+            }
+        };
+        await assert.rejects(
+            () => safeClick(hitFailPage, hitFailEl, {
+                bias: 'center',
+                waitStable: false,
+                verifyHit: true,
+                pathStyle: 'submenu',
+                corridor: { parentRect: parentRight, popupRect: popupRight },
+                timeout: 2200
+            }),
+            /TARGET_OCCLUDED.*无法确认子菜单目标命中/
+        );
+        assert.ok(hitFailPage.getMetrics().moves.length >= 4, `failMode=${failMode}: 移动过程应已完成`);
+        assert.equal(hitFailPage.getMetrics().mouseClicks.length, 0, `failMode=${failMode}: 命中检测失败时绝不得发出 mouse.click`);
+    }
+
+    // 9g. 移动后命中复验期间调用 resetPageInteractionState() 重置 generation -> 旧点击立即取消，零 mouse.click
+    let genMoves = 0;
+    const genPage = createMockClickPage({ humanizeCursorMode: true, viewport: { width: 1100, height: 640 } });
+    const origGenMove = genPage.mouse.move.bind(genPage.mouse);
+    genPage.mouse.move = async (x, y) => {
+        genMoves += 1;
+        return await origGenMove(x, y);
+    };
+    let generationResetDuringPostHit = false;
+    const genEl = {
+        asElement: () => genEl,
+        async boundingBox() {
+            return { x: 250, y: 490, width: 200, height: 40 };
+        },
+        async evaluate(fn, arg) {
+            if (genMoves > 0 && !generationResetDuringPostHit) {
+                generationResetDuringPostHit = true;
+                resetPageInteractionState(genPage);
+            }
+            const box = { x: 250, y: 490, width: 200, height: 40 };
+            const fakeNode = {
+                tagName: 'BUTTON',
+                className: 'submenu-item',
+                parentElement: null,
+                getBoundingClientRect: () => ({ ...box, left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height }),
+                contains: (o) => o === fakeNode
+            };
+            const prevW = globalThis.window;
+            const prevD = globalThis.document;
+            const prevCS = globalThis.getComputedStyle;
+            globalThis.window = { innerWidth: 1100, innerHeight: 640 };
+            globalThis.getComputedStyle = () => ({ overflow: 'visible', overflowX: 'visible', overflowY: 'visible' });
+            globalThis.document = { body: {}, documentElement: {}, elementFromPoint: () => fakeNode };
+            try {
+                return await fn(fakeNode, arg);
+            } finally {
+                if (prevW === undefined) delete globalThis.window; else globalThis.window = prevW;
+                if (prevD === undefined) delete globalThis.document; else globalThis.document = prevD;
+                if (prevCS === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = prevCS;
+            }
+        }
+    };
+    await assert.rejects(
+        () => safeClick(genPage, genEl, {
+            bias: 'center',
+            waitStable: false,
+            verifyHit: true,
+            pathStyle: 'submenu',
+            corridor: { parentRect: parentRight, popupRect: popupRight },
+            timeout: 2200
+        }),
+        /CLICK_TIMEOUT/
+    );
+    assert.equal(generationResetDuringPostHit, true, '应在移动后命中复验阶段触发 generation 重置');
+    assert.equal(genPage.getMetrics().mouseClicks.length, 0, 'generation 重置后旧操作绝不得继续执行 mouse.click');
 });

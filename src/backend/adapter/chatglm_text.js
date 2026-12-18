@@ -1004,8 +1004,9 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                     allowDomFallback: false,
                     allowRetryOnUnchanged: false,
                     verifyHit: true,
-                    meta,
-                    ...(corridor ? { pathStyle: 'submenu', corridor } : {})
+                    pathStyle: 'submenu',
+                    corridor,
+                    meta
                 };
 
                 try {
@@ -1309,8 +1310,9 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
                     allowDomFallback: false,
                     allowRetryOnUnchanged: false,
                     verifyHit: true,
-                    meta,
-                    ...(corridor ? { pathStyle: 'submenu', corridor } : {})
+                    pathStyle: 'submenu',
+                    corridor,
+                    meta
                 });
             } catch (clickErr) {
                 lastAttemptError = clickErr?.message || 'close_option_click_failed';
@@ -1372,6 +1374,13 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
                 }
             }
         }
+
+        await closeChatglmPopups(page, {
+            popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+            toggleTrigger: addBtn,
+            alwaysEscape: true,
+            meta
+        }).catch(() => { });
 
         return {
             ok: false,

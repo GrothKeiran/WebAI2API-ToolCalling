@@ -1543,4 +1543,43 @@ test('12. Bilingual XML protocol & nativeToolAttempted silent retry recovery (au
             assert.equal(argsCombined, '{"city":"Chengdu"}');
         }
     }
+
+    // 12i. 原生误调 + 首次正文仅有 <think> 草稿且纠错耗尽 -> 必须返回 mode='error' (degraded_empty_failed)，绝不泄漏思考正文
+    let thinkOnlyRetryCalls = 0;
+    const thinkOnlyExhausted = await runToolCallingPipeline({
+        initialResult: {
+            text: '<think>内部推理内容：我刚刚误调了 qingyan-context</think>',
+            reasoning: '内部推理内容',
+            nativeToolAttempted: true
+        },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: { silent_retry: { enabled: true, max_retries: 1 }, fallback_cleaner: { enabled: false } },
+        retryGenerate: async () => {
+            thinkOnlyRetryCalls += 1;
+            return { text: '<think>再次仅输出思考草稿</think>', nativeToolAttempted: true };
+        }
+    });
+    assert.equal(thinkOnlyRetryCalls, 1);
+    assert.equal(thinkOnlyExhausted.mode, 'error');
+    assert.equal(thinkOnlyExhausted.path, 'degraded_empty_failed');
+    assert.equal(thinkOnlyExhausted.content, null);
+
+    // 12j. 原生误调 + 首次正文仅有伪造 <tool_result> 且纠错禁用 -> 必须返回 mode='error' (degraded_empty_failed)，绝不泄漏伪造结果
+    let disabledRetryCalls = 0;
+    const fakeResultDisabled = await runToolCallingPipeline({
+        initialResult: {
+            text: '<tool_result name="get_weather">{"city":"Chengdu","temp":25}</tool_result>',
+            nativeToolAttempted: true
+        },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: { silent_retry: { enabled: false, max_retries: 0 }, fallback_cleaner: { enabled: false } },
+        retryGenerate: async () => {
+            disabledRetryCalls += 1;
+            return { text: 'should not run' };
+        }
+    });
+    assert.equal(disabledRetryCalls, 0);
+    assert.equal(fakeResultDisabled.mode, 'error');
+    assert.equal(fakeResultDisabled.path, 'degraded_empty_failed');
+    assert.equal(fakeResultDisabled.content, null);
 });

@@ -578,12 +578,44 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
         args: ['--no-sandbox']
     });
 
-    const runScenario = async ({ viewport, sidebarCollapsed, dropNetSubmenuTimes, offsetSubmenuY }) => {
+    const runScenario = async ({ viewport, sidebarCollapsed, dropNetSubmenuTimes, offsetSubmenuY, failNetCorridorTimes = 0 }) => {
         const context = await browser.newContext({ viewport });
         const page = await context.newPage();
         page._humanizeCursorMode = true;
         page.cursor = { getLocation: () => ({ x: 10, y: 10 }) };
         const capturedPayloads = [];
+        let corridorNullInjected = 0;
+
+        if (failNetCorridorTimes > 0) {
+            let remainingCorridorFails = failNetCorridorTimes;
+            const origLocator = page.locator.bind(page);
+            const wrapCorridorLoc = (loc) => new Proxy(loc, {
+                get(target, prop) {
+                    if (prop === 'boundingBox') {
+                        return async (opts) => {
+                            if (opts?.timeout === 800 && remainingCorridorFails > 0) {
+                                remainingCorridorFails -= 1;
+                                corridorNullInjected += 1;
+                                return null;
+                            }
+                            return await target.boundingBox(opts);
+                        };
+                    }
+                    if (prop === 'first' || prop === 'last' || prop === 'nth') {
+                        return (...args) => wrapCorridorLoc(target[prop](...args));
+                    }
+                    const val = target[prop];
+                    return typeof val === 'function' ? val.bind(target) : val;
+                }
+            });
+            page.locator = (selector, ...rest) => {
+                const loc = origLocator(selector, ...rest);
+                if (selector === '.chat-sender-network-popover') {
+                    return wrapCorridorLoc(loc);
+                }
+                return loc;
+            };
+        }
 
         await context.route(`${CHATGLM_ORIGIN}/**`, async (route) => {
             const req = route.request();
@@ -652,7 +684,7 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
                 openPopovers: document.querySelectorAll('.el-popper.open').length,
                 netBadgeVisible: document.querySelector('button.network-status-button')?.classList.contains('visible') || false
             }));
-            return { res, probe, capturedPayloads };
+            return { res, probe, capturedPayloads, corridorNullInjected };
         } finally {
             await context.close();
         }
@@ -702,6 +734,24 @@ test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂�
         assert.equal(s3.capturedPayloads.length, 0);
         assert.equal(s3.probe.trapClicks, 0, '连续失败也绝不得误点底层按钮');
         assert.equal(s3.probe.nanEvents, 0);
+
+        // 4. 首次走廊矩形读取失败（返回 null） -> 严禁退回默认贝塞尔曲线，触发有界重新悬停恢复成功，零误点且热区不越界
+        const s4 = await runScenario({
+            viewport: { width: 1080, height: 640 },
+            sidebarCollapsed: true,
+            dropNetSubmenuTimes: 0,
+            offsetSubmenuY: 18,
+            failNetCorridorTimes: 1
+        });
+        assert.equal(s4.corridorNullInjected, 1, '应精确注入 1 次走廊矩形读取失败');
+        assert.equal(s4.res.error, undefined, `首次走廊矩形读取失败后重悬停应恢复成功: ${s4.res.error}`);
+        assert.equal(s4.res.text, 'HOVER_RECOVER_OK');
+        assert.equal(s4.probe.netBadgeVisible, true);
+        assert.equal(s4.probe.openPopovers, 0);
+        assert.equal(s4.probe.trapClicks, 0, '走廊测量失败恢复期间绝不得误点底层按钮');
+        assert.equal(s4.probe.submenuHoverClosedCount, 0, '绝不得退回默认贝塞尔曲线导致划出热区收起子菜单');
+        assert.equal(s4.probe.sendCount, 1);
+        assert.equal(s4.capturedPayloads[0].meta_data.is_networking, false);
     } finally {
         await browser.close();
     }

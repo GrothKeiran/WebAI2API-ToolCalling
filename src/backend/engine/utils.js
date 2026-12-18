@@ -1334,12 +1334,23 @@ export async function safeClick(page, target, options = {}) {
                         }
                     }
                     const postHit = await checkClickPointHit(postEl, pt.x, pt.y, Math.min(Math.max(1, deadline - Date.now()), 600));
-                    if (!postHit.ok) {
+                    if (!postHit.ok || (pathStyle === 'submenu' && postHit.skipped)) {
+                        if (pathStyle === 'submenu' && postHit.skipped) {
+                            throw new Error('TARGET_OCCLUDED: 无法确认子菜单目标命中');
+                        }
                         const occluder = postHit.hitTag
                             ? `${postHit.hitTag}${postHit.hitClass ? `.${postHit.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
                             : (postHit.reason || 'unknown');
                         throw new Error(`TARGET_OCCLUDED: 鼠标移动完成后目标被遮挡或已收起 (${occluder})`);
                     }
+                }
+
+                // 实际点击前再次校验取消、generation 失效、超时与页面关闭，防止异步复验期间状态失效导致旧操作误点
+                if (isAborted() || isStale() || Date.now() >= deadline) {
+                    throw new Error('CLICK_TIMEOUT');
+                }
+                if (typeof page?.isClosed === 'function' && page.isClosed()) {
+                    throw new Error('PAGE_CLOSED');
                 }
 
                 const clickRem = deadline - Date.now();
