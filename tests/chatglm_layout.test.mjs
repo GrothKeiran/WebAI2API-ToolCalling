@@ -33,7 +33,9 @@ function buildChatglmFixtureHtml({
     sidebarCollapsed = false,
     strictHoverClose = true,
     dropNetSubmenuTimes = 0,
-    offsetSubmenuY = 0
+    offsetSubmenuY = 0,
+    stopAppearDelayMs = 0,
+    neverShowStopButton = false
 } = {}) {
     return `<!doctype html>
 <html lang="zh-CN">
@@ -376,10 +378,17 @@ document.addEventListener('keydown', (e) => {
 });
 
 let activeStreamAbortController = null;
+let pendingStopAppearTimer = null;
+const stopAppearDelayMs = ${JSON.stringify(stopAppearDelayMs)};
+const neverShowStopButton = ${JSON.stringify(neverShowStopButton)};
 
 sendBtn.addEventListener('click', async () => {
   if (sendBtn.classList.contains('send-button--stop')) {
     window.__PROBE__.stopClickCount += 1;
+    if (pendingStopAppearTimer) {
+      clearTimeout(pendingStopAppearTimer);
+      pendingStopAppearTimer = null;
+    }
     state.isGenerating = false;
     if (activeStreamAbortController) {
       try { activeStreamAbortController.abort(); } catch {}
@@ -392,8 +401,24 @@ sendBtn.addEventListener('click', async () => {
   window.__PROBE__.sendCount += 1;
   const text = textarea.value;
   textarea.value = '';
-  state.isGenerating = true;
-  renderState();
+  if (pendingStopAppearTimer) {
+    clearTimeout(pendingStopAppearTimer);
+    pendingStopAppearTimer = null;
+  }
+  if (!neverShowStopButton) {
+    if (stopAppearDelayMs > 0) {
+      pendingStopAppearTimer = setTimeout(() => {
+        pendingStopAppearTimer = null;
+        if (activeStreamAbortController) {
+          state.isGenerating = true;
+          renderState();
+        }
+      }, stopAppearDelayMs);
+    } else {
+      state.isGenerating = true;
+      renderState();
+    }
+  }
 
   const endpoint = state.forceTaskStreamBug || state.mode === 'task'
     ? '/chatglm/mainchat-api/engine/stream'
@@ -419,6 +444,10 @@ sendBtn.addEventListener('click', async () => {
     });
   } catch {}
   finally {
+    if (pendingStopAppearTimer) {
+      clearTimeout(pendingStopAppearTimer);
+      pendingStopAppearTimer = null;
+    }
     activeStreamAbortController = null;
     state.isGenerating = false;
     renderState();
@@ -977,6 +1006,252 @@ test('ChatGLM 真实 Chromium 客户端取消、停止生成与同页复用回�
             }
             await context.close();
         }
+    } finally {
+        await browser.close();
+    }
+});
+
+test('ChatGLM 真实 Chromium 取消加固回归：延迟出现 Stop 按钮、始终无 Stop 按钮强制隔离及隔离失败不伪造成功', async () => {
+    const browser = await chromium.launch({
+        executablePath: '/usr/bin/chromium',
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+
+    const runScenario = async ({ stopAppearDelayMs = 0, neverShowStopButton = false }, fn) => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await context.newPage();
+        const html = buildChatglmFixtureHtml({
+            initialMode: 'chat',
+            initialNetworkOn: false,
+            stopAppearDelayMs,
+            neverShowStopButton
+        });
+
+        let holdNextStream = false;
+        let onStreamObserved = null;
+        let pendingTimers = [];
+
+        await page.route('**/*', async (route) => {
+            const url = route.request().url();
+            if (url === `${CHATGLM_ORIGIN}/` || url === CHATGLM_ORIGIN) {
+                await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+                return;
+            }
+            if (url.startsWith(`${CHATGLM_ORIGIN}/chatglm/agent-api/chat/stream`)) {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/event-stream; charset=utf-8',
+                    body: makeMockSseBody('AFTER_HARDENED_CANCEL_OK')
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async () => {
+                                if (holdNextStream) {
+                                    if (onStreamObserved) {
+                                        const cb = onStreamObserved;
+                                        onStreamObserved = null;
+                                        cb();
+                                    }
+                                    await new Promise((resolve) => {
+                                        const t = setTimeout(resolve, 15000);
+                                        pendingTimers.push({ timer: t, resolve });
+                                    });
+                                    await target.fulfill({
+                                        status: 200,
+                                        contentType: 'text/event-stream; charset=utf-8',
+                                        body: makeMockSseBody('SHOULD_NOT_FINISH')
+                                    }).catch(() => { });
+                                    return;
+                                }
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: makeMockSseBody('AFTER_HARDENED_CANCEL_OK')
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            return await fn({
+                page,
+                setHoldNextStream: (v) => { holdNextStream = v; },
+                waitStreamObserved: () => new Promise((r) => { onStreamObserved = r; }),
+                clearPendingTimers: () => {
+                    for (const item of pendingTimers) {
+                        clearTimeout(item.timer);
+                        item.resolve();
+                    }
+                    pendingTimers = [];
+                }
+            });
+        } finally {
+            for (const item of pendingTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            await context.close();
+        }
+    };
+
+    try {
+        // 1. 延迟出现的 Stop 按钮（850ms > 旧 650ms 窗口）：必须等待捕获并精确点击 1 次确认停止，紧接着下一次请求正常成功
+        await runScenario({ stopAppearDelayMs: 850 }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+
+            const genP = chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 15000 } } } },
+                'Delayed stop button test (> 50 chars) verifying ChatGLM catches Stop appearing after 850ms.',
+                [],
+                'glm-5.3-flash',
+                { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000, signal: ac.signal }
+            );
+            await observed;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+
+            assert.equal(res.aborted, true);
+            assert.equal(res.pageCleanupConfirmed, true);
+            assert.equal(res.stopResult?.clicked, true, '必须等待并点击延迟出现的 Stop 按钮');
+            assert.equal(res.stopResult?.stopped, true);
+            assert.equal(res.stopResult?.isolated, false, '点击 Stop 确认停止后不应误触发页面隔离');
+
+            const probe = await page.evaluate(() => window.__PROBE__);
+            assert.equal(probe.stopClickCount, 1);
+
+            setHoldNextStream(false);
+            const nextRes = await chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+                'Follow-up ChatGLM request after delayed Stop (> 50 chars) must succeed cleanly.',
+                [],
+                'glm-5.3-flash',
+                { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000 }
+            );
+            assert.equal(nextRes.error, undefined);
+            assert.equal(nextRes.text, 'AFTER_HARDENED_CANCEL_OK');
+        });
+
+        // 2. 发送后始终未出现 Stop 按钮（且未完成流）：绝不得伪报 stopped=true，必须触发强制页面隔离，且后续请求正常恢复
+        await runScenario({ neverShowStopButton: true }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+            let isolateCalled = 0;
+
+            const genP = chatglmManifest.generate(
+                {
+                    page,
+                    config: { backend: { pool: { waitTimeout: 15000 } } },
+                    recreateIsolatedPage: async () => {
+                        isolateCalled += 1;
+                        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 });
+                        return true;
+                    }
+                },
+                'Missing stop button test (> 50 chars) verifying ChatGLM escalates to mandatory page isolation.',
+                [],
+                'glm-5.3-flash',
+                {
+                    skipDomFallbackDelay: true,
+                    controlClickTimeoutMs: 5000,
+                    stopBudgetMs: 900,
+                    stopAppearBudgetMs: 350,
+                    signal: ac.signal
+                }
+            );
+            await observed;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+
+            assert.equal(res.aborted, true);
+            assert.equal(isolateCalled, 1, '始终未出现 Stop 按钮时必须强制触发独占页面隔离');
+            assert.equal(res.stopResult?.isolated, true);
+            assert.equal(res.stopResult?.stopped, true);
+            assert.equal(res.pageCleanupConfirmed, true);
+            assert.equal(page.url(), 'about:blank');
+
+            // 隔离后下一正常请求重新导航并成功返回
+            setHoldNextStream(false);
+            const nextRes = await chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+                'Follow-up ChatGLM request after missing-stop isolation (> 50 chars) must succeed.',
+                [],
+                'glm-5.3-flash',
+                { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000 }
+            );
+            assert.equal(nextRes.error, undefined);
+            assert.equal(nextRes.text, 'AFTER_HARDENED_CANCEL_OK');
+        });
+
+        // 3. 始终无 Stop 按钮且页面隔离导航失败：严禁吞错伪造成功，必须诚实返回 stopped=false, isolated=false, pageCleanupConfirmed=false
+        await runScenario({ neverShowStopButton: true }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+
+            const origGoto = page.goto.bind(page);
+            let failBlankNav = false;
+            page.goto = async (url, opts) => {
+                if (failBlankNav && url === 'about:blank') {
+                    throw new Error('Simulated about:blank navigation failure');
+                }
+                return await origGoto(url, opts);
+            };
+
+            const genP = chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 15000 } } } },
+                'Failed isolation test (> 50 chars) verifying ChatGLM never swallows about:blank failure.',
+                [],
+                'glm-5.3-flash',
+                {
+                    skipDomFallbackDelay: true,
+                    controlClickTimeoutMs: 5000,
+                    stopBudgetMs: 900,
+                    stopAppearBudgetMs: 300,
+                    signal: ac.signal
+                }
+            );
+            await observed;
+            failBlankNav = true;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+            page.goto = origGoto;
+
+            assert.equal(res.aborted, true);
+            assert.equal(res.stopResult?.isolated, false, 'about:blank 失败绝不得伪造 isolated=true');
+            assert.equal(res.stopResult?.stopped, false, 'about:blank 失败绝不得伪造 stopped=true');
+            assert.equal(res.pageCleanupConfirmed, false, '必须上报 pageCleanupConfirmed=false 供 Worker 禁复用该页面');
+        });
     } finally {
         await browser.close();
     }

@@ -68,13 +68,86 @@ function getPageInteractionState(page) {
             queue: Promise.resolve(),
             activeOperation: null,
             cursorPos: sanitizeCursorPos(initLoc, { x: 0, y: 0 }),
-            generation: 0
+            generation: 0,
+            inFlightOps: new Set()
         };
         pageInteractionState.set(page, state);
     } else {
         state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
+        if (!state.inFlightOps) {
+            state.inFlightOps = new Set();
+        }
     }
     return state;
+}
+
+/**
+ * 登记已提交至底层浏览器的异步页面操作（如 mouse.move / mouse.click / el.click / keyboard / page.goto），
+ * 以便取消时等待其真实落地或判定超时后执行页面安全隔离，防止迟到操作污染下一请求。
+ * @template T
+ * @param {object} page
+ * @param {Promise<T>} promise
+ * @returns {Promise<T>}
+ */
+export function trackInFlightPageOperation(page, promise) {
+    if (!promise || typeof promise.then !== 'function') {
+        return promise;
+    }
+    if (!page || typeof page !== 'object') {
+        promise.catch(() => { });
+        return promise;
+    }
+    const state = getPageInteractionState(page);
+    state.inFlightOps.add(promise);
+    const cleanup = () => {
+        state.inFlightOps.delete(promise);
+    };
+    // 双分支 then(cleanup, cleanup)：无论 resolve/reject 均释放登记且衍生 Promise 恒为 fulfilled，杜绝 unhandledRejection
+    promise.then(cleanup, cleanup);
+    return promise;
+}
+
+/**
+ * 在有界预算内等待当前页面上所有已提交的底层浏览器操作实际结束
+ * @param {object} page
+ * @param {number} [timeoutMs=1500]
+ * @returns {Promise<{ drained: boolean, remaining: number }>}
+ */
+export async function waitForInFlightPageOperations(page, timeoutMs = 1500) {
+    if (!page || typeof page !== 'object') {
+        return { drained: true, remaining: 0 };
+    }
+    const state = pageInteractionState.get(page);
+    if (!state || !state.inFlightOps || state.inFlightOps.size === 0) {
+        return { drained: true, remaining: 0 };
+    }
+
+    const budget = Math.max(50, Number.isFinite(timeoutMs) ? timeoutMs : 1500);
+    const deadline = Date.now() + budget;
+
+    while (state.inFlightOps.size > 0) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            break;
+        }
+        const batch = Array.from(state.inFlightOps);
+        let timerId = null;
+        try {
+            await Promise.race([
+                Promise.allSettled(batch),
+                new Promise((resolve) => {
+                    timerId = setTimeout(resolve, remainingMs);
+                })
+            ]);
+        } finally {
+            if (timerId) clearTimeout(timerId);
+        }
+    }
+
+    return {
+        drained: state.inFlightOps.size === 0,
+        remaining: state.inFlightOps.size
+    };
 }
 
 /**
@@ -1200,7 +1273,7 @@ async function moveCursorHumanized(page, state, destination, {
                 throw new Error('CLICK_TIMEOUT');
             }
             await runWithTimeout(
-                () => page.mouse.move(pt.x, pt.y),
+                () => trackInFlightPageOperation(page, Promise.resolve(page.mouse.move(pt.x, pt.y))),
                 Math.min(stepRemaining, 2500),
                 'CLICK_TIMEOUT',
                 signal
@@ -1218,7 +1291,7 @@ async function moveCursorHumanized(page, state, destination, {
             throw new Error('CLICK_TIMEOUT');
         }
         await runWithTimeout(
-            () => page.cursor.moveTo(dest, { moveSpeed: cursorSpeed }),
+            () => trackInFlightPageOperation(page, Promise.resolve(page.cursor.moveTo(dest, { moveSpeed: cursorSpeed }))),
             remaining,
             'CLICK_TIMEOUT',
             signal
@@ -1411,8 +1484,11 @@ export async function safeClick(page, target, options = {}) {
                 const clickRem = deadline - Date.now();
                 if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
                 logger.debug('浏览器', `[safeClick] 执行拟人鼠标点击...`);
+                if (typeof options.onClickSubmitted === 'function') {
+                    try { options.onClickSubmitted(); } catch { /* ignore */ }
+                }
                 await runWithTimeout(
-                    () => page.mouse.click(pt.x, pt.y, { clickCount }),
+                    () => trackInFlightPageOperation(page, Promise.resolve(page.mouse.click(pt.x, pt.y, { clickCount }))),
                     Math.min(clickRem, 2500),
                     'CLICK_TIMEOUT',
                     signal
@@ -1436,9 +1512,12 @@ export async function safeClick(page, target, options = {}) {
             if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
             const mode = page?._humanizeCursorMode;
             logger.debug('浏览器', `[safeClick] humanizeCursor=${mode} 使用原生点击`);
+            if (typeof options.onClickSubmitted === 'function') {
+                try { options.onClickSubmitted(); } catch { /* ignore */ }
+            }
             // force: true 跳过可操作性检查（遮挡检测等），避免在复杂页面卡住；同时受剩余时间预算约束
             await runWithTimeout(
-                () => el.click({ clickCount, force: true, timeout: clickRem }),
+                () => trackInFlightPageOperation(page, Promise.resolve(el.click({ clickCount, force: true, timeout: clickRem }))),
                 clickRem,
                 'CLICK_TIMEOUT',
                 signal
@@ -1671,13 +1750,13 @@ export async function humanType(page, target, text, options = {}) {
             // 模拟错字 (5% 概率)
             if (Math.random() < 0.05) {
                 throwIfAborted(signal);
-                await page.keyboard.type('x', { delay: random(50, 150) });
+                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type('x', { delay: random(50, 150) })));
                 await sleep(100, 300, signal);
                 throwIfAborted(signal);
-                await page.keyboard.press('Backspace', { delay: random(50, 100) });
+                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Backspace', { delay: random(50, 100) })));
             }
             throwIfAborted(signal);
-            await page.keyboard.type(char, { delay: random(30, 100) });
+            await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type(char, { delay: random(30, 100) })));
             // 随机击键间隔
             await sleep(30, 100, signal);
         }
@@ -1695,20 +1774,20 @@ export async function humanType(page, target, text, options = {}) {
             // 处理换行符 (避免触发发送)
             if (char === '\r' && nextChar === '\n') {
                 await page.keyboard.down('Shift');
-                await page.keyboard.press('Enter');
+                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter')));
                 await page.keyboard.up('Shift');
                 i++; // 跳过 \n
                 await sleep(30, 100, signal);
                 continue;
             } else if (char === '\n' || char === '\r') {
                 await page.keyboard.down('Shift');
-                await page.keyboard.press('Enter');
+                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter')));
                 await page.keyboard.up('Shift');
                 await sleep(30, 100, signal);
                 continue;
             }
 
-            await page.keyboard.type(char, { delay: random(30, 100) });
+            await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type(char, { delay: random(30, 100) })));
         }
 
         // 2. 停顿思考
@@ -1718,18 +1797,18 @@ export async function humanType(page, target, text, options = {}) {
         // 3. 全选删除 (macOS 使用 Meta/Command, Windows/Linux 使用 Control)
         const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
         await page.keyboard.down(modifierKey);
-        await page.keyboard.press('A');
+        await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('A')));
         await page.keyboard.up(modifierKey);
         await sleep(100, 300, signal);
         throwIfAborted(signal);
-        await page.keyboard.press('Backspace');
+        await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Backspace')));
         await sleep(100, 300, signal);
         throwIfAborted(signal);
 
         // 4. 瞬间粘贴全部文本 (始终使用已获取的 ElementHandle，支持 Shadow DOM)
-        await page.evaluate((content) => {
+        await trackInFlightPageOperation(page, Promise.resolve(page.evaluate((content) => {
             document.execCommand('insertText', false, content);
-        }, text);
+        }, text)));
     }
 }
 

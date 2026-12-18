@@ -21,7 +21,9 @@ function buildQwenLayoutFixtureHtml({
     strictSecondaryHover = true,
     dropSecondaryTimes = 0,
     initialSecondaryOpen = false,
-    revertStopToSendAfterMoves = 0
+    revertStopToSendAfterMoves = 0,
+    stopAppearDelayMs = 0,
+    neverShowStopButton = false
 } = {}) {
     const isZh = locale === 'zh';
     const modeLabel = isZh ? '选择模式' : 'Select Mode';
@@ -309,9 +311,12 @@ function buildQwenLayoutFixtureHtml({
   const sendSlot = document.getElementById('send-slot');
   let sendBtn = sendSlot.querySelector('button.send-button');
   let activeFetchController = null;
+  let pendingStopMountTimer = null;
   let isStreamingNow = false;
   let stopMoveCount = 0;
   const revertStopAfterMoves = ${JSON.stringify(revertStopToSendAfterMoves)};
+  const stopAppearDelayMs = ${JSON.stringify(stopAppearDelayMs)};
+  const neverShowStopButton = ${JSON.stringify(neverShowStopButton)};
 
   function mountSendButton(forceEnable = false) {
     isStreamingNow = false;
@@ -525,8 +530,23 @@ function buildQwenLayoutFixtureHtml({
     const isThinking = selectedThinking.toLowerCase() === 'thinking';
     const modelId = selectedModel.toLowerCase();
     const textToSend = chatTextarea.value;
-    mountStopButton();
+    if (pendingStopMountTimer) {
+      clearTimeout(pendingStopMountTimer);
+      pendingStopMountTimer = null;
+    }
     activeFetchController = new AbortController();
+    if (!neverShowStopButton) {
+      if (stopAppearDelayMs > 0) {
+        pendingStopMountTimer = setTimeout(() => {
+          pendingStopMountTimer = null;
+          if (activeFetchController) {
+            mountStopButton();
+          }
+        }, stopAppearDelayMs);
+      } else {
+        mountStopButton();
+      }
+    }
     try {
       await fetch('/api/v2/chat/completions?chat_id=local-layout-test', {
         method: 'POST',
@@ -554,6 +574,10 @@ function buildQwenLayoutFixtureHtml({
       });
     } catch {}
     finally {
+      if (pendingStopMountTimer) {
+        clearTimeout(pendingStopMountTimer);
+        pendingStopMountTimer = null;
+      }
       activeFetchController = null;
       if (isStreamingNow) {
         mountSendButton(false);
@@ -1394,6 +1418,273 @@ test('Qwen 真实 Chromium 客户端取消、停止生成、Stop 切回 Send 竞
                 }
             });
         }
+    } finally {
+        registry.resetDynamicModels('qwen_text', scopeKey);
+        await browser.close();
+    }
+});
+
+test('Qwen 真实 Chromium 取消加固回归：延迟出现 Stop 按钮、始终无 Stop 按钮强制隔离及隔离失败不伪造成功', async () => {
+    assert.ok(fs.existsSync(CHROMIUM_PATH), `需要本地 Chromium: ${CHROMIUM_PATH}`);
+    const scopeKey = 'qwen-hardened-stop-test';
+    await registry.loadAll();
+    registry.setAdapterModels('qwen_text', [
+        { id: 'qwen4-max', codeName: 'qwen4-max', displayName: 'Qwen4-Max', type: 'text', imagePolicy: 'forbidden', thinking: false },
+        { id: 'qwen4-max-thinking', codeName: 'qwen4-max', displayName: 'Qwen4-Max', type: 'text', imagePolicy: 'forbidden', thinking: true }
+    ], { scopeKey, source: 'page-auth:fixture' });
+
+    const browser = await chromium.launch({
+        executablePath: CHROMIUM_PATH,
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+
+    const runScenario = async ({ stopAppearDelayMs = 0, neverShowStopButton = false }, fn) => {
+        const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1280, height: 720 } });
+        const page = await context.newPage();
+        page._humanizeCursorMode = true;
+        page.cursor = createCursor(page);
+
+        const html = buildQwenLayoutFixtureHtml({
+            locale: 'en',
+            initialModel: 'Qwen4-Max',
+            initialThinkingMode: 'Fast',
+            initialToolsChecked: false,
+            stopAppearDelayMs,
+            neverShowStopButton
+        });
+
+        let holdNextStream = false;
+        let onStreamObserved = null;
+        let pendingTimers = [];
+
+        await page.route('**/*', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://chat.qwen.ai/' || url === 'https://chat.qwen.ai') {
+                await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+                return;
+            }
+            if (url.includes('/api/v2/users/user/settings')) {
+                await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: { tools_enabled: {} } }) });
+                return;
+            }
+            if (url.includes('/api/v2/chat/completions')) {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/event-stream; charset=utf-8',
+                    body: 'data: {"choices":[{"delta":{"role":"assistant","content":"QWEN_HARDENED_OK","phase":"answer","status":"finished"}}],"response_id":"r1"}\n'
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async () => {
+                                if (holdNextStream) {
+                                    if (onStreamObserved) {
+                                        const cb = onStreamObserved;
+                                        onStreamObserved = null;
+                                        cb();
+                                    }
+                                    await new Promise((resolve) => {
+                                        const t = setTimeout(resolve, 15000);
+                                        pendingTimers.push({ timer: t, resolve });
+                                    });
+                                    await target.fulfill({
+                                        status: 200,
+                                        contentType: 'text/event-stream; charset=utf-8',
+                                        body: 'data: {"choices":[{"delta":{"role":"assistant","content":"SHOULD_NOT_FINISH","phase":"answer","status":"finished"}}]}\n'
+                                    }).catch(() => { });
+                                    return;
+                                }
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: [
+                                        'data: {"choices":[{"delta":{"role":"assistant","content":"QWEN_HARDENED_OK","phase":"answer","status":"typing"}}],"response_id":"r1"}',
+                                        'data: {"choices":[{"delta":{"role":"assistant","content":"","phase":"answer","status":"finished"}}],"response_id":"r1"}'
+                                    ].join('\n') + '\n'
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            return await fn({
+                page,
+                setHoldNextStream: (v) => { holdNextStream = v; },
+                waitStreamObserved: () => new Promise((r) => { onStreamObserved = r; }),
+                clearPendingTimers: () => {
+                    for (const item of pendingTimers) {
+                        clearTimeout(item.timer);
+                        item.resolve();
+                    }
+                    pendingTimers = [];
+                }
+            });
+        } finally {
+            for (const item of pendingTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            await context.close();
+        }
+    };
+
+    try {
+        // 1. 延迟出现的 Stop 按钮（850ms > 旧 650ms 窗口）：必须等待捕获并精确点击 1 次确认停止，紧接着下一次请求正常成功
+        await runScenario({ stopAppearDelayMs: 850 }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+
+            const genP = manifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 15000 } } }, modelScopeKey: scopeKey },
+                'Delayed stop button test (> 50 chars) verifying Qwen catches Stop appearing after 850ms.',
+                [],
+                'qwen4-max',
+                { disableWebTools: true, skipDomFallbackDelay: true, signal: ac.signal }
+            );
+            await observed;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+
+            assert.equal(res.aborted, true);
+            assert.equal(res.pageCleanupConfirmed, true);
+            assert.equal(res.stopResult?.clicked, true, '必须等待并点击延迟出现的 Qwen Stop 按钮');
+            assert.equal(res.stopResult?.stopped, true);
+            assert.equal(res.stopResult?.isolated, false);
+
+            const m = await page.evaluate(() => window.__metrics);
+            assert.equal(m.stopClickCount, 1);
+
+            setHoldNextStream(false);
+            const nextRes = await manifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } }, modelScopeKey: scopeKey },
+                'Follow-up Qwen request after delayed Stop (> 50 chars) must succeed cleanly.',
+                [],
+                'qwen4-max',
+                { disableWebTools: true, skipDomFallbackDelay: true }
+            );
+            assert.equal(nextRes.error, undefined);
+            assert.equal(nextRes.text, 'QWEN_HARDENED_OK');
+        });
+
+        // 2. 发送后始终未出现 Stop 按钮：绝不得伪报 stopped=true，必须触发强制页面隔离且后续请求正常恢复
+        await runScenario({ neverShowStopButton: true }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+            let isolateCalled = 0;
+
+            const genP = manifest.generate(
+                {
+                    page,
+                    config: { backend: { pool: { waitTimeout: 15000 } } },
+                    modelScopeKey: scopeKey,
+                    recreateIsolatedPage: async () => {
+                        isolateCalled += 1;
+                        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 });
+                        return true;
+                    }
+                },
+                'Missing stop button test (> 50 chars) verifying Qwen escalates to mandatory page isolation.',
+                [],
+                'qwen4-max',
+                {
+                    disableWebTools: true,
+                    skipDomFallbackDelay: true,
+                    stopBudgetMs: 900,
+                    stopAppearBudgetMs: 350,
+                    signal: ac.signal
+                }
+            );
+            await observed;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+
+            assert.equal(res.aborted, true);
+            assert.equal(isolateCalled, 1, '始终未出现 Stop 按钮时必须强制触发独占页面隔离');
+            assert.equal(res.stopResult?.isolated, true);
+            assert.equal(res.stopResult?.stopped, true);
+            assert.equal(res.pageCleanupConfirmed, true);
+            assert.equal(page.url(), 'about:blank');
+
+            setHoldNextStream(false);
+            const nextRes = await manifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } }, modelScopeKey: scopeKey },
+                'Follow-up Qwen request after missing-stop isolation (> 50 chars) must succeed.',
+                [],
+                'qwen4-max',
+                { disableWebTools: true, skipDomFallbackDelay: true }
+            );
+            assert.equal(nextRes.error, undefined);
+            assert.equal(nextRes.text, 'QWEN_HARDENED_OK');
+        });
+
+        // 3. 始终无 Stop 按钮且页面隔离导航失败：绝不吞错伪造成功，必须诚实返回 stopped=false, isolated=false, pageCleanupConfirmed=false
+        await runScenario({ neverShowStopButton: true }, async ({ page, setHoldNextStream, waitStreamObserved, clearPendingTimers }) => {
+            setHoldNextStream(true);
+            const ac = new AbortController();
+            const observed = waitStreamObserved();
+
+            const origGoto = page.goto.bind(page);
+            let failBlankNav = false;
+            page.goto = async (url, opts) => {
+                if (failBlankNav && url === 'about:blank') {
+                    throw new Error('Simulated Qwen about:blank failure');
+                }
+                return await origGoto(url, opts);
+            };
+
+            const genP = manifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 15000 } } }, modelScopeKey: scopeKey },
+                'Failed isolation test (> 50 chars) verifying Qwen never swallows about:blank failure.',
+                [],
+                'qwen4-max',
+                {
+                    disableWebTools: true,
+                    skipDomFallbackDelay: true,
+                    stopBudgetMs: 900,
+                    stopAppearBudgetMs: 300,
+                    signal: ac.signal
+                }
+            );
+            await observed;
+            failBlankNav = true;
+            ac.abort();
+            const res = await genP;
+            clearPendingTimers();
+            page.goto = origGoto;
+
+            assert.equal(res.aborted, true);
+            assert.equal(res.stopResult?.isolated, false, 'about:blank 失败绝不得伪造 isolated=true');
+            assert.equal(res.stopResult?.stopped, false, 'about:blank 失败绝不得伪造 stopped=true');
+            assert.equal(res.pageCleanupConfirmed, false, '必须上报 pageCleanupConfirmed=false 供 Worker 禁复用该页面');
+        });
     } finally {
         registry.resetDynamicModels('qwen_text', scopeKey);
         await browser.close();

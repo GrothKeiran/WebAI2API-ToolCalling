@@ -3,7 +3,7 @@
  * @description 页面认证锁、输入框等待、表单提交等页面级操作
  */
 
-import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random, resetPageInteractionState } from '../engine/utils.js';
+import { sleep, safeClick, isPageValid, createPageCloseWatcher, getRealViewport, clamp, random, resetPageInteractionState, trackInFlightPageOperation } from '../engine/utils.js';
 import { TIMEOUTS } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -129,13 +129,14 @@ export async function gotoWithCheck(page, url, options = {}) {
     const { timeout = TIMEOUTS.NAVIGATION, signal = null } = options;
     throwIfAborted(signal);
     try {
-        const response = await waitWithSignal(
-            page.goto(url, {
+        const gotoPromise = trackInFlightPageOperation(
+            page,
+            Promise.resolve(page.goto(url, {
                 waitUntil: 'load',
                 timeout
-            }),
-            signal
+            }))
         );
+        const response = await waitWithSignal(gotoPromise, signal);
         throwIfAborted(signal);
         if (!response) {
             throw new Error('页面加载失败: 无响应');

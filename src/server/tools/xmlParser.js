@@ -80,9 +80,12 @@ export function isFabricatedTrailingContent(trailingText) {
 }
 
 /**
- * 对整段文本执行防抢答截断：
- * - 若包含闭合的 `</bridge_call>` / `</tool_call>` 且后方出现疑似伪造的 `<bridge_result>` / `<tool_result>` 或多余复读，截断到最后一个合法闭合标签；
- * - 若无调用闭合标签却出现伪造 `<bridge_result>` / `<tool_result>`，予以剥离。
+ * 对整段文本执行从左到右可信边界防抢答截断：
+ * - 按时间/词法顺序依次扫描顶层闭合调用块，严格校验块前前缀与相邻块间隙：
+ *   - 首个调用块之前出现 `<bridge_result>` / `<tool_result>`：立即截断在该伪造结果处（其后嵌套的调用块绝不进入 rawCalls）；
+ *   - 相邻调用块之间出现 `<bridge_result>` / `<tool_result>` 或伪造复读正文：立即截断在上一合法调用块闭合处（阻断伪造结果内部调用被提取）；
+ *   - 最后一个合法闭合调用块之后出现疑似伪造结果或多余复读：截断到该闭合标签处；
+ * - 合法调用块 `<bridge_param>` / `<param>` 内部的业务代码文本完全不受影响。
  * @param {string} text
  * @returns {{text: string, truncated: boolean}}
  */
@@ -91,29 +94,56 @@ export function truncateFabricatedToolOutput(text) {
         return { text: '', truncated: false };
     }
 
-    const closeRegex = createCallCloseTagRegex();
-    let lastCloseEnd = -1;
-    let match;
-    while ((match = closeRegex.exec(text)) !== null) {
-        lastCloseEnd = match.index + match[0].length;
-    }
+    const scan = scanCallBlocks(text);
 
-    if (lastCloseEnd !== -1) {
-        const trailing = text.slice(lastCloseEnd);
-        // 如果尾随里还有未闭合的调用块，保留它让解析器报 malformed（触发清洗或重试），仅切掉其后的伪造结果
-        const hasNextOpenCall = ANY_CALL_OPEN_RE.test(trailing);
-        if (!hasNextOpenCall && isFabricatedTrailingContent(trailing)) {
+    if (scan.blocks.length > 0) {
+        // 1. 首个调用块之前若已出现伪造结果标签，立即截断（丢弃其后所有包括嵌套在内的伪造调用）
+        const beforeFirst = text.slice(0, scan.blocks[0].start);
+        const preResultIdx = beforeFirst.search(ANY_RESULT_OPEN_RE);
+        if (preResultIdx !== -1) {
             return {
-                text: text.slice(0, lastCloseEnd),
+                text: text.slice(0, preResultIdx).trimEnd(),
                 truncated: true
             };
         }
 
-        // 若尾随有未闭合调用块且后面跟了伪造结果标签，切掉伪造结果部分
-        const fakeResultIdx = trailing.search(ANY_RESULT_OPEN_RE);
-        if (fakeResultIdx !== -1) {
+        // 2. 依次检查相邻调用块之间的间隙：任何间隙内出现伪造结果或多余复读，硬截断于上一合法调用块闭合处
+        let lastTrustedBlock = scan.blocks[0];
+        for (let i = 1; i < scan.blocks.length; i++) {
+            const nextBlock = scan.blocks[i];
+            const gap = text.slice(lastTrustedBlock.end, nextBlock.start);
+            if (ANY_RESULT_OPEN_RE.test(gap) || isFabricatedTrailingContent(gap)) {
+                return {
+                    text: text.slice(0, lastTrustedBlock.end),
+                    truncated: true
+                };
+            }
+            lastTrustedBlock = nextBlock;
+        }
+
+        // 3. 检查最后一个可信闭合块之后的尾随文本
+        const trailing = text.slice(lastTrustedBlock.end);
+        const fakeResultInTrailing = trailing.search(ANY_RESULT_OPEN_RE);
+        const nextOpenCallInTrailing = trailing.search(ANY_CALL_OPEN_RE);
+
+        if (fakeResultInTrailing !== -1 && (nextOpenCallInTrailing === -1 || fakeResultInTrailing < nextOpenCallInTrailing)) {
             return {
-                text: text.slice(0, lastCloseEnd + fakeResultIdx).trimEnd(),
+                text: text.slice(0, lastTrustedBlock.end),
+                truncated: true
+            };
+        }
+
+        // 如果尾随里还有未闭合的调用块，保留它让解析器报 malformed（触发清洗或重试），仅切掉其后的伪造结果
+        if (nextOpenCallInTrailing === -1 && isFabricatedTrailingContent(trailing)) {
+            return {
+                text: text.slice(0, lastTrustedBlock.end),
+                truncated: true
+            };
+        }
+
+        if (fakeResultInTrailing !== -1) {
+            return {
+                text: text.slice(0, lastTrustedBlock.end + fakeResultInTrailing).trimEnd(),
                 truncated: true
             };
         }
@@ -429,7 +459,7 @@ function findEarliestTrigger(buffer) {
     }
 
     for (const c of candidates) {
-        if (c.idx !== -1 && (best === null || c.idx < best.idx)) {
+        if (c.idx !== -1 && (best === null || c.idx < best.index)) {
             best = { index: c.idx, type: c.type };
         }
     }
@@ -485,14 +515,9 @@ export function createToolStreamFilter(options = {}) {
     };
 
     const checkAndTruncateAfterToolClose = () => {
-        const scan = scanCallBlocks(bufferedToolText);
-        if (scan.blocks.length === 0 || scan.hasUnclosed) return;
-
-        const lastBlock = scan.blocks[scan.blocks.length - 1];
-        const lastCloseEnd = lastBlock.end;
-        const trailing = bufferedToolText.slice(lastCloseEnd);
-        if (isFabricatedTrailingContent(trailing)) {
-            bufferedToolText = bufferedToolText.slice(0, lastCloseEnd);
+        const { text: cut, truncated } = truncateFabricatedToolOutput(bufferedToolText);
+        if (truncated) {
+            bufferedToolText = cut;
             truncatedFabrication = true;
             state = 'TRUNCATED';
             notifyAbort('fabricated_tool_result');
@@ -501,17 +526,24 @@ export function createToolStreamFilter(options = {}) {
 
     const processPendingInPassthrough = () => {
         while (state === 'PASSTHROUGH' && pending.length > 0) {
-            // 如果 pending 包含不完整的 `<details ...` 尚未见到 `>`（限制等待窗口防异常 HTML 长期阻塞），先保留等待
-            const detailsOpenIdx = pending.toLowerCase().indexOf('<details');
-            if (detailsOpenIdx !== -1 && pending.indexOf('>', detailsOpenIdx) === -1 && (pending.length - detailsOpenIdx) < 120) {
-                if (detailsOpenIdx > 0) {
-                    emitSafe(pending.slice(0, detailsOpenIdx));
-                    pending = pending.slice(detailsOpenIdx);
+            const trigger = findEarliestTrigger(pending);
+
+            // 查找末尾未闭合的 `<details ...`（尚未见到 `>` 且长度受控）：
+            // 仅当其严格早于任意协议触发点（或当前无协议触发点）时才暂留等待，绝不让未闭合 `<details` 越过前置 `<bridge_call>`/`<tool_call>` 导致协议 XML 泄漏。
+            const lowerPending = pending.toLowerCase();
+            const lastDetailsIdx = lowerPending.lastIndexOf('<details');
+            const hasUnclosedDetails = lastDetailsIdx !== -1
+                && pending.indexOf('>', lastDetailsIdx) === -1
+                && (pending.length - lastDetailsIdx) < 120;
+
+            if (hasUnclosedDetails && (!trigger || lastDetailsIdx < trigger.index)) {
+                if (lastDetailsIdx > 0) {
+                    emitSafe(pending.slice(0, lastDetailsIdx));
+                    pending = pending.slice(lastDetailsIdx);
                 }
                 return;
             }
 
-            const trigger = findEarliestTrigger(pending);
             if (!trigger) {
                 // 未出现完整触发标签：保留尾部可能成为标签前缀的若干字符，其余立即透传
                 const holdLen = getPotentialTagPrefixLength(pending);

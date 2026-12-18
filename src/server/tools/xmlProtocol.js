@@ -79,5 +79,78 @@ export function normalizeLegacyProtocolText(text) {
         .replace(/<tool_result(\b[^>]*)>/gi, `<${BRIDGE_RESULT_TAG}$1>`)
         .replace(/<\/tool_result\s*>/gi, `</${BRIDGE_RESULT_TAG}>`)
         .replace(/<param(\s+name\s*=\s*(?:"[^"]+"|'[^']+'))\s*>/gi, `<${BRIDGE_PARAM_TAG}$1>`)
+        .replace(/<param\s*>/gi, `<${BRIDGE_PARAM_TAG}>`)
         .replace(/<\/param\s*>/gi, `</${BRIDGE_PARAM_TAG}>`);
+}
+
+/**
+ * 仅规范化协议外层结构标签（`<tool_call>` / `<tool_result>` / `<param name="...">`），
+ * 采用同名标签深度计数完整保留 `<bridge_param>...</bridge_param>` 与 `<param>...</param>` 内部参数原始业务值与用户代码
+ * （即使用户代码字面量本身包含 `<tool_call>` / `<param name="...">...</param>` / `<tool_result>` 也绝不截断或篡改）。
+ * @param {string} text
+ * @returns {string}
+ */
+export function normalizeLegacyProtocolStructureOnly(text) {
+    if (typeof text !== 'string' || !text) return '';
+
+    const openParamRe = /<(bridge_param|param)\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')\s*>/gi;
+    let out = '';
+    let cursor = 0;
+
+    while (cursor < text.length) {
+        openParamRe.lastIndex = cursor;
+        const openMatch = openParamRe.exec(text);
+        if (!openMatch) {
+            out += normalizeLegacyProtocolText(text.slice(cursor));
+            break;
+        }
+
+        if (openMatch.index > cursor) {
+            out += normalizeLegacyProtocolText(text.slice(cursor, openMatch.index));
+        }
+
+        const tagName = openMatch[1].toLowerCase();
+        const quoteChar = openMatch[2] !== undefined ? '"' : "'";
+        const paramName = openMatch[2] ?? openMatch[3] ?? '';
+        const valueStart = openMatch.index + openMatch[0].length;
+
+        // 对同名 `<param ...>` / `</param>` 做深度计数，确保用户代码里嵌套的 `<param>...</param>` 字面量原样保留
+        const nestedTagRe = new RegExp(`<(\\/)?${tagName}(?:\\s[^>]*|\\s*)>`, 'gi');
+        nestedTagRe.lastIndex = valueStart;
+        let depth = 1;
+        let closeMatch = null;
+        let tok;
+        while ((tok = nestedTagRe.exec(text)) !== null) {
+            if (tok[1] === '/') {
+                depth -= 1;
+                if (depth === 0) {
+                    closeMatch = tok;
+                    break;
+                }
+            } else {
+                depth += 1;
+            }
+        }
+
+        if (closeMatch) {
+            const rawInnerValue = text.slice(valueStart, closeMatch.index);
+            out += `<${BRIDGE_PARAM_TAG} name=${quoteChar}${paramName}${quoteChar}>${rawInnerValue}</${BRIDGE_PARAM_TAG}>`;
+            cursor = closeMatch.index + closeMatch[0].length;
+        } else {
+            // 未闭合参数标签（例如截断输出）：仅改写开标签本身，其余原文按字节原样保留直到调用闭合标签或文本末尾
+            const rest = text.slice(valueStart);
+            const fallbackEndRe = /<\/(?:bridge_call|tool_call)\s*>/i;
+            const endMatch = fallbackEndRe.exec(rest);
+            if (endMatch) {
+                const rawInnerValue = rest.slice(0, endMatch.index);
+                out += `<${BRIDGE_PARAM_TAG} name=${quoteChar}${paramName}${quoteChar}>${rawInnerValue}`;
+                cursor = valueStart + endMatch.index;
+            } else {
+                out += `<${BRIDGE_PARAM_TAG} name=${quoteChar}${paramName}${quoteChar}>${rest}`;
+                break;
+            }
+        }
+    }
+
+    return out;
 }

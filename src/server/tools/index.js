@@ -27,7 +27,8 @@ export {
     RESULT_TAG_NAMES,
     PARAM_TAG_NAMES,
     STREAM_TRIGGER_PREFIXES,
-    normalizeLegacyProtocolText
+    normalizeLegacyProtocolText,
+    normalizeLegacyProtocolStructureOnly
 } from './xmlProtocol.js';
 
 export {

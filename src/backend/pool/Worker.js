@@ -6,7 +6,7 @@
 import fs from 'fs';
 import { logger } from '../../utils/logger.js';
 import { initBrowserBase, createCursor } from '../engine/launcher.js';
-import { resetPageInteractionState } from '../engine/utils.js';
+import { resetPageInteractionState, waitForInFlightPageOperations } from '../engine/utils.js';
 import { registry } from '../registry.js';
 import { tryGotoWithCheck } from '../utils/page.js';
 import {
@@ -48,6 +48,7 @@ export class Worker {
         // 单页面独占执行锁与当前拥有者 operation token（防止并发任务操作同一页面或等待任务取消误伤当前拥有者）
         this._activePageOwner = null;
         this._pageLockWaiters = [];
+        this._suppressPageCloseRecovery = false;
 
         // 浏览器所有权（用于共享浏览器场景的协调重启）
         this._isBrowserOwner = false;  // 是否是浏览器的所有者（负责重启）
@@ -190,9 +191,13 @@ export class Worker {
      * @private
      */
     _registerPageCloseHandler() {
-        if (!this.page) return;
+        if (!this.page || typeof this.page.on !== 'function') return;
 
-        this.page.on('close', async () => {
+        const registeredPage = this.page;
+        registeredPage.on('close', async () => {
+            if (this._suppressPageCloseRecovery || this.page !== registeredPage) {
+                return;
+            }
             // 如果浏览器还在运行，说明只是标签页被关闭
             if (this.browser && !this.browser.isClosed?.()) {
                 logger.warn('工作池', `[${this.name}] 标签页已关闭，正在重新创建...`);
@@ -653,6 +658,84 @@ export class Worker {
     }
 
     /**
+     * 安全隔离当前独占页面（绝不关闭共享 Browser / Context）：
+     * 1. 先等待已提交的底层操作落地；若全部落地，优先尝试真实导航至 about:blank 并校验未抛错且 URL 已切换；
+     * 2. 若仍有滞留操作或 about:blank 导航失败，则仅关闭当前独占页面并在现有 Browser/Context 上新建干净标签页；
+     * 3. 若关闭/重建也失败，则标记当前页面不可复用（this.page = null, this.initialized = false）并返回 false，绝不伪造 true。
+     * @private
+     * @param {symbol} lockToken
+     * @param {{ drainTimeoutMs?: number, gotoTimeoutMs?: number }} [options={}]
+     * @returns {Promise<boolean>}
+     */
+    async _isolateExclusivePage(lockToken, options = {}) {
+        if (this._activePageOwner !== lockToken) return false;
+        const drainTimeoutMs = Number.isFinite(options.drainTimeoutMs) ? options.drainTimeoutMs : 1200;
+        const gotoTimeoutMs = Number.isFinite(options.gotoTimeoutMs) ? options.gotoTimeoutMs : 3000;
+        const oldPage = this.page;
+
+        const drain = oldPage
+            ? await waitForInFlightPageOperations(oldPage, drainTimeoutMs)
+            : { drained: true, remaining: 0 };
+
+        // Step A: 无滞留底层操作时，优先通过 about:blank 轻量隔离并严格校验结果（绝不吞掉导航异常）
+        if (oldPage && !oldPage.isClosed?.() && drain.drained && typeof oldPage.goto === 'function') {
+            try {
+                await oldPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: gotoTimeoutMs });
+                const currentUrl = typeof oldPage.url === 'function' ? String(oldPage.url() || '') : 'about:blank';
+                if (currentUrl === 'about:blank' || currentUrl === '') {
+                    resetPageInteractionState(oldPage);
+                    return true;
+                }
+                logger.warn('工作池', `[${this.name}] 页面隔离导航后 URL 未切换至 about:blank (${currentUrl})，升级为关闭并重建独占标签页`);
+            } catch (navErr) {
+                logger.warn('工作池', `[${this.name}] 页面隔离导航 about:blank 失败 (${navErr.message})，升级为关闭并重建独占标签页`);
+            }
+        } else if (oldPage && !oldPage.isClosed?.() && !drain.drained) {
+            logger.warn('工作池', `[${this.name}] 页面仍有 ${drain.remaining} 个未结束底层操作，升级为关闭并重建独占标签页`);
+        }
+
+        // Step B: 先解除当前页面引用再关闭原独占标签页，彻底杜绝异步 close 事件竞态；并在现有 Browser/Context 上重建新标签页（严禁关闭共享 Browser/Context）
+        if (this.page === oldPage) {
+            this.page = null;
+        }
+        this.initialized = false;
+
+        const closeOldPageSafely = async () => {
+            if (!oldPage || oldPage.isClosed?.() || typeof oldPage.close !== 'function') return;
+            this._suppressPageCloseRecovery = true;
+            try {
+                await oldPage.close().catch(() => { });
+            } finally {
+                this._suppressPageCloseRecovery = false;
+            }
+        };
+
+        await closeOldPageSafely();
+
+        if (this.browser && !this.browser.isClosed?.() && typeof this.browser.newPage === 'function') {
+            try {
+                const newPage = await this.browser.newPage();
+                this.page = newPage;
+                this._setupPageRuntime(newPage);
+                if (this._navigationHandler && typeof newPage.on === 'function') {
+                    newPage.on('framenavigated', async () => {
+                        try { await this._navigationHandler(newPage); } catch { /* ignore */ }
+                    });
+                }
+                this._registerPageCloseHandler();
+                this.initialized = true;
+                logger.info('工作池', `[${this.name}] 已关闭原独占页面并重建干净标签页（共享 Browser/Context 与登录态未受影响）`);
+                return true;
+            } catch (recreateErr) {
+                logger.error('工作池', `[${this.name}] 重建独占标签页失败，已禁止复用原页面: ${recreateErr.message}`);
+            }
+        }
+
+        // Step C: 导航与重建均失败 -> 保持 this.page = null, this.initialized = false（禁止复用原页面且绝不关闭共享 Browser/Context），诚实返回 false
+        return false;
+    }
+
+    /**
      * 执行单个适配器
      * @private
      */
@@ -678,14 +761,24 @@ export class Worker {
                 return createClientAbortResult();
             }
 
-            // 检查 Worker 是否已初始化（浏览器崩溃后会被标记为 false）
+            // 检查 Worker 是否已初始化（浏览器断开或上一次页面被隔离废弃时按需恢复）
             if (!this.initialized || !this.page || this.page.isClosed()) {
-                logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
-                try {
-                    await this._reinit();
-                } catch (e) {
-                    logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
-                    return { error: `Worker 重新初始化失败: ${e.message}` };
+                if (this.browser && !this.browser.isClosed?.() && typeof this.browser.newPage === 'function') {
+                    logger.info('工作池', `[${this.name}] 当前独占标签页不可用，正在现有浏览器上重建标签页...`, meta);
+                    try {
+                        await this._recreatePage();
+                    } catch (e) {
+                        logger.error('工作池', `[${this.name}] 重建标签页失败`, { error: e.message, ...meta });
+                        return { error: `Worker 重建标签页失败: ${e.message}` };
+                    }
+                } else {
+                    logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
+                    try {
+                        await this._reinit();
+                    } catch (e) {
+                        logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
+                        return { error: `Worker 重新初始化失败: ${e.message}` };
+                    }
                 }
             }
 
@@ -700,6 +793,7 @@ export class Worker {
 
             logger.info('工作池', `[${this.name}] 执行任务 -> ${type}/${modelId}`, meta);
 
+            const isolateThisPage = (opts) => this._isolateExclusivePage(lock.token, opts);
             const subContext = {
                 ...ctx,
                 page: this.page,
@@ -707,17 +801,7 @@ export class Worker {
                 proxyConfig: this.proxyConfig,
                 userDataDir: this.userDataDir,
                 modelScopeKey: this.modelScopeKey,
-                recreateIsolatedPage: async () => {
-                    // 若当前页无法可靠停止持续生成，仅隔离/重建当前独占页面，绝不关闭共享 Browser/Context
-                    if (this._activePageOwner !== lock.token) return false;
-                    if (!this.browser || this.browser.isClosed?.()) return false;
-                    const oldPage = this.page;
-                    if (oldPage && !oldPage.isClosed()) {
-                        await oldPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 3000 }).catch(() => { });
-                        resetPageInteractionState(oldPage);
-                    }
-                    return true;
-                }
+                recreateIsolatedPage: isolateThisPage
             };
 
             // 扩展 meta，添加 adapter、model 及页面独占所有权令牌
@@ -729,14 +813,35 @@ export class Worker {
                 isPageOwner: () => this._activePageOwner === lock.token
             };
 
-            // 传递原始 modelId，由适配器自己解析（只有适配器彻底完成停止生成与监听清理后才会返回并释放锁与 busyCount）
+            // 传递原始 modelId，由适配器自己解析（只有适配器彻底完成停止生成、底层操作落地/隔离与监听清理后才释放锁与 busyCount）
             const res = await adapter.generate(subContext, prompt, paths, modelId, enrichedMeta);
             if (isClientAbortResult(res, signal) || signal?.aborted) {
+                const drain = this.page
+                    ? await waitForInFlightPageOperations(this.page, 1000)
+                    : { drained: true, remaining: 0 };
+                if (!drain.drained || res?.pageCleanupConfirmed === false) {
+                    const isolated = await isolateThisPage({ drainTimeoutMs: 400 });
+                    if (!isolated) {
+                        this.page = null;
+                        this.initialized = false;
+                        logger.warn('工作池', `[${this.name}] 取消后页面清理/隔离未确认成功，已禁止复用该页面`, meta);
+                    }
+                }
                 return createClientAbortResult();
             }
             return res;
         } catch (err) {
             if (isClientAbortError(err, signal) || signal?.aborted) {
+                const drain = this.page
+                    ? await waitForInFlightPageOperations(this.page, 1000)
+                    : { drained: true, remaining: 0 };
+                if (!drain.drained) {
+                    const isolated = await this._isolateExclusivePage(lock.token, { drainTimeoutMs: 400 });
+                    if (!isolated) {
+                        this.page = null;
+                        this.initialized = false;
+                    }
+                }
                 return createClientAbortResult();
             }
             throw err;

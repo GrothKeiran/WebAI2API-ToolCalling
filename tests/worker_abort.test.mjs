@@ -7,6 +7,7 @@ import { PoolManager } from '../src/backend/pool/PoolManager.js';
 import { Worker } from '../src/backend/pool/Worker.js';
 import { registry } from '../src/backend/registry.js';
 import { createAbortableResponseWaiter } from '../src/backend/utils/responseWaiter.js';
+import { trackInFlightPageOperation } from '../src/backend/engine/utils.js';
 import { CLIENT_ABORTED_CODE, createClientAbortError, createClientAbortResult } from '../src/utils/abort.js';
 
 test('1. 双层 failover 收到客户端取消立即中止，绝不继续尝试第二个 Worker 或第二个 Adapter', async () => {
@@ -275,5 +276,304 @@ test('3. createAbortableResponseWaiter：长 SSE 取消立即退出、operationT
         assert.equal(unhandled, 0, '迟到响应或取消绝不得产生 unhandledRejection');
     } finally {
         process.off('unhandledRejection', onUnhandled);
+    }
+});
+
+test('4. Worker 页面隔离失败升级重建与双重失败禁复用（绝不吞错伪造成功，绝不关闭共享 Browser）', async () => {
+    // 4a. about:blank 导航失败 -> 仅关闭原独占标签页 + browser.newPage() 重建干净页，shared browser.close 零调用，下一请求在干净新页执行
+    {
+        let oldPageClosed = false;
+        let browserClosed = false;
+        let newPageCount = 0;
+
+        const oldPage = new EventEmitter();
+        oldPage.name = 'old-stuck-page';
+        oldPage.isClosed = () => oldPageClosed;
+        oldPage.url = () => 'https://chatglm.cn/main/detail';
+        oldPage.goto = async () => { throw new Error('Navigation stuck on crashed renderer'); };
+        oldPage.close = async () => {
+            oldPageClosed = true;
+            oldPage.emit('close');
+        };
+
+        const createFreshPage = () => {
+            newPageCount += 1;
+            const p = new EventEmitter();
+            p.name = `fresh-page-${newPageCount}`;
+            let closed = false;
+            p.isClosed = () => closed;
+            p.url = () => 'about:blank';
+            p.goto = async () => { };
+            p.close = async () => { closed = true; p.emit('close'); };
+            return p;
+        };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'isolate-recreate-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = oldPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => createFreshPage()
+        };
+        worker._registerPageCloseHandler();
+
+        const seenPages = [];
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_isolate_recreate__') {
+                return {
+                    async generate(ctx, prompt, _paths, _modelId, meta) {
+                        seenPages.push({ prompt, pageName: ctx.page?.name });
+                        if (prompt === 'task-abort') {
+                            const isolated = await ctx.recreateIsolatedPage();
+                            assert.equal(isolated, true, '导航失败后通过 newPage 重建独占页应返回 true');
+                            return { ...createClientAbortResult(), pageCleanupConfirmed: isolated };
+                        }
+                        return { text: `OK:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const ac = new AbortController();
+            const res1 = await worker._executeAdapter({}, '__mock_isolate_recreate__', 'm1', 'task-abort', [], { signal: ac.signal });
+            assert.equal(res1.aborted, true);
+            assert.equal(oldPageClosed, true, '必须关闭卡死的旧独占标签页');
+            assert.equal(browserClosed, false, '严禁关闭共享 Browser/Context');
+            assert.equal(newPageCount, 1, '必须仅重建一次干净新标签页（不得触发 close 竞态二次重建）');
+            assert.equal(worker.page?.name, 'fresh-page-1');
+            assert.equal(worker.initialized, true);
+
+            const res2 = await worker._executeAdapter({}, '__mock_isolate_recreate__', 'm1', 'task-next', [], {});
+            assert.equal(res2.text, 'OK:fresh-page-1', '下一任务必须在干净的新标签页运行');
+            assert.deepEqual(seenPages, [
+                { prompt: 'task-abort', pageName: 'old-stuck-page' },
+                { prompt: 'task-next', pageName: 'fresh-page-1' }
+            ]);
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+
+    // 4b. about:blank 抛错且 browser.newPage() 也失败 -> 诚实返回 false，禁止复用原页 (page=null, initialized=false)，绝不关闭共享 Browser
+    {
+        let oldPageClosed = false;
+        let browserClosed = false;
+        let newPageAttempts = 0;
+
+        const stuckPage = new EventEmitter();
+        stuckPage.name = 'stuck-page-double-fail';
+        stuckPage.isClosed = () => oldPageClosed;
+        stuckPage.url = () => 'https://chat.qwen.ai/c/stuck';
+        stuckPage.goto = async () => { throw new Error('ERR_ABORTED: page hung'); };
+        stuckPage.close = async () => { oldPageClosed = true; stuckPage.emit('close'); };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'isolate-double-fail-test',
+            type: 'qwen_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = stuckPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => {
+                newPageAttempts += 1;
+                throw new Error('Context target creation failed');
+            }
+        };
+
+        const seenByAdapter = [];
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_double_fail__') {
+                return {
+                    async generate(ctx, prompt) {
+                        seenByAdapter.push({ prompt, pageName: ctx.page?.name });
+                        const isolated = await ctx.recreateIsolatedPage();
+                        assert.equal(isolated, false, '导航与重建均失败时绝不得吞错返回 true');
+                        return { ...createClientAbortResult(), pageCleanupConfirmed: false };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const ac = new AbortController();
+            const resAbort = await worker._executeAdapter({}, '__mock_double_fail__', 'm1', 'task-fail', [], { signal: ac.signal });
+            assert.equal(resAbort.aborted, true);
+            assert.equal(browserClosed, false, '双重隔离失败时仍绝不得关闭共享 Browser/Context');
+            assert.equal(worker.page, null, '未确认清理的旧页面必须从 worker.page 摘除禁止复用');
+            assert.equal(worker.initialized, false, '未确认清理时 worker.initialized 必须置 false');
+            assert.equal(worker.busyCount, 0);
+            assert.ok(newPageAttempts >= 1);
+
+            // 紧接着发起下一请求：因旧页面已禁复用且 browser.newPage 仍失败，必须报错而不是复用到 stuckPage！
+            const resNext = await worker._executeAdapter({}, '__mock_double_fail__', 'm1', 'task-after-fail', [], {});
+            assert.ok(resNext.error && resNext.error.includes('重建标签页失败'), `应拒绝复用故障页面并返回清晰错误，实际: ${JSON.stringify(resNext)}`);
+            assert.equal(seenByAdapter.length, 1, '被禁复用的故障页面绝不得进入下一个 adapter.generate');
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+});
+
+test('5. 取消后已提交底层操作落地门禁与超时自动换页隔离：下一请求绝不被延迟导航/点击污染', async () => {
+    // 5a. 在途操作在预算内落地：Task B 必须等待 Task A 的在途操作真正结束后才进入执行，零交错污染
+    {
+        const events = [];
+        let finishSlowOp = null;
+        const slowOpPromise = new Promise((resolve) => {
+            finishSlowOp = () => {
+                events.push('A_inflight_op_finished');
+                resolve();
+            };
+        });
+
+        const fakePage = new EventEmitter();
+        fakePage.name = 'shared-page-drain';
+        fakePage.isClosed = () => false;
+        fakePage.url = () => 'https://chatglm.cn/';
+        fakePage.goto = async () => { };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'drain-wait-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = fakePage;
+        worker.browser = { isClosed: () => false };
+
+        let taskAStartedResolve = null;
+        const taskAStarted = new Promise((r) => { taskAStartedResolve = r; });
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_drain_adapter__') {
+                return {
+                    async generate(ctx, prompt, _paths, _modelId, meta) {
+                        events.push(`enter:${prompt}:${ctx.page?.name}`);
+                        if (prompt === 'task-A') {
+                            trackInFlightPageOperation(ctx.page, slowOpPromise);
+                            taskAStartedResolve();
+                            await new Promise((resolve) => {
+                                if (meta.signal?.aborted) return resolve();
+                                meta.signal?.addEventListener('abort', resolve, { once: true });
+                            });
+                            events.push('A_returning_abort');
+                            return createClientAbortResult();
+                        }
+                        return { text: `B_OK:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const acA = new AbortController();
+            const pA = worker._executeAdapter({}, '__mock_drain_adapter__', 'm1', 'task-A', [], { signal: acA.signal });
+            await taskAStarted;
+
+            const pB = worker._executeAdapter({}, '__mock_drain_adapter__', 'm1', 'task-B', [], {});
+            acA.abort(createClientAbortError());
+
+            // 延迟 120ms 让在途操作落地，在此之前 Task B 绝不能抢先进入
+            await new Promise((r) => setTimeout(r, 80));
+            assert.equal(events.some((e) => e.startsWith('enter:task-B')), false, '在途操作尚未落地前 Task B 绝不得进入执行');
+
+            finishSlowOp();
+            const [resA, resB] = await Promise.all([pA, pB]);
+            assert.equal(resA.aborted, true);
+            assert.equal(resB.text, 'B_OK:shared-page-drain');
+            assert.ok(
+                events.indexOf('A_inflight_op_finished') < events.indexOf('enter:task-B:shared-page-drain'),
+                `在途操作必须严格先于 Task B 执行完成，实际顺序: ${JSON.stringify(events)}`
+            );
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+
+    // 5b. 挂死永不返回的在途操作超出 drain 预算 -> Worker 升级关闭旧页并重建新页后，Task B 拿到全新干净页面
+    {
+        let oldClosed = false;
+        let browserClosed = false;
+        const hungPage = new EventEmitter();
+        hungPage.name = 'hung-inflight-page';
+        hungPage.isClosed = () => oldClosed;
+        hungPage.url = () => 'https://chat.qwen.ai/';
+        hungPage.goto = async () => { };
+        hungPage.close = async () => { oldClosed = true; hungPage.emit('close'); };
+
+        const cleanPage = new EventEmitter();
+        cleanPage.name = 'clean-recreated-page';
+        cleanPage.isClosed = () => false;
+        cleanPage.url = () => 'about:blank';
+        cleanPage.goto = async () => { };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'drain-timeout-isolate-test',
+            type: 'qwen_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = hungPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => cleanPage
+        };
+
+        let hungStartedResolve = null;
+        const hungStarted = new Promise((r) => { hungStartedResolve = r; });
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_hung_op_adapter__') {
+                return {
+                    async generate(ctx, prompt, _paths, _modelId, meta) {
+                        if (prompt === 'task-hung') {
+                            // 模拟底层永不 resolve 的滞留点击/导航
+                            trackInFlightPageOperation(ctx.page, new Promise(() => { }));
+                            hungStartedResolve();
+                            await new Promise((resolve) => {
+                                if (meta.signal?.aborted) return resolve();
+                                meta.signal?.addEventListener('abort', resolve, { once: true });
+                            });
+                            return createClientAbortResult();
+                        }
+                        return { text: `CLEAN:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const ac = new AbortController();
+            const pHung = worker._executeAdapter({}, '__mock_hung_op_adapter__', 'm1', 'task-hung', [], { signal: ac.signal });
+            await hungStarted;
+            const pNext = worker._executeAdapter({}, '__mock_hung_op_adapter__', 'm1', 'task-next', [], {});
+            ac.abort(createClientAbortError());
+
+            const [resHung, resNext] = await Promise.all([pHung, pNext]);
+            assert.equal(resHung.aborted, true);
+            assert.equal(oldClosed, true, '滞留未落地操作的旧页必须被关闭隔离');
+            assert.equal(browserClosed, false, '绝不得关闭共享 Browser/Context');
+            assert.equal(resNext.text, 'CLEAN:clean-recreated-page', '紧随其后的下一任务必须拿到全新干净页面');
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
     }
 });

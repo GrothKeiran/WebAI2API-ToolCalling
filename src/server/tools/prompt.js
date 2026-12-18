@@ -7,7 +7,8 @@ import {
     BRIDGE_CALL_TAG,
     BRIDGE_PARAM_TAG,
     BRIDGE_RESULT_TAG,
-    normalizeLegacyProtocolText
+    normalizeLegacyProtocolText,
+    normalizeLegacyProtocolStructureOnly
 } from './xmlProtocol.js';
 
 /**
@@ -432,8 +433,8 @@ export function buildSilentRetryPrompt({
         return correctionBlock;
     }
 
-    // 截断过长的上一轮失败输出，并规范化其中的旧协议标签，避免二次重发触发上游服务端原生工具解析器（严禁注入任何原生 MCP 参数/结果或模型思考）
-    const normalizedPrev = typeof previousOutput === 'string' ? normalizeLegacyProtocolText(previousOutput) : '';
+    // 截断过长的上一轮失败输出，并仅规范化其中的旧协议结构标签（保留参数内部用户代码与业务值），避免二次重发触发上游服务端原生工具解析器
+    const normalizedPrev = typeof previousOutput === 'string' ? normalizeLegacyProtocolStructureOnly(previousOutput) : '';
     const clippedPrev = normalizedPrev.length > 2000
         ? normalizedPrev.slice(0, 2000) + '\n...[已截断]'
         : (normalizedPrev || '(空回复)');

@@ -26,6 +26,10 @@ import {
     normalizeRequiredArray
 } from './schema.js';
 import { stripThinkingBlocks } from './xmlParser.js';
+import {
+    normalizeLegacyProtocolText,
+    normalizeLegacyProtocolStructureOnly
+} from './xmlProtocol.js';
 
 const VALID_STATUSES = new Set(['ok', 'plain_text', 'missing_params']);
 
@@ -139,12 +143,14 @@ function buildRuntimeCleanerSystemPrompt(tools, toolChoice, customRuntimePrompt)
  * @returns {string}
  */
 function buildRuntimeCleanerUserPrompt(rawOutput, failureReasons) {
-    const clipped = typeof rawOutput === 'string' && rawOutput.length > 12000
-        ? rawOutput.slice(0, 12000) + '\n...[已截断]'
-        : String(rawOutput || '');
+    // 仅规范化协议结构标签（<tool_call>/<tool_result>/<param> -> <bridge_*>），完整保留参数内部业务值与用户原始代码
+    const normalizedOutput = normalizeLegacyProtocolStructureOnly(String(rawOutput || ''));
+    const clipped = normalizedOutput.length > 12000
+        ? normalizedOutput.slice(0, 12000) + '\n...[已截断]'
+        : normalizedOutput;
 
     const reasons = Array.isArray(failureReasons) && failureReasons.length > 0
-        ? failureReasons.join('; ')
+        ? failureReasons.map((r) => normalizeLegacyProtocolText(String(r))).join('; ')
         : '本地 XML/Schema 解析未通过';
 
     return [

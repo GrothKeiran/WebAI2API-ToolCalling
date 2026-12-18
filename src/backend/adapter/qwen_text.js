@@ -19,7 +19,9 @@ import {
     safeHover,
     getRealViewport,
     getVisibleClickRect,
-    resetPageInteractionState
+    resetPageInteractionState,
+    trackInFlightPageOperation,
+    waitForInFlightPageOperations
 } from '../engine/utils.js';
 import {
     normalizePageError,
@@ -937,6 +939,7 @@ export async function clickQwenControl(page, locator, options = {}) {
         verifyHit = true,
         pathStyle = 'default',
         corridor = null,
+        onClickSubmitted = null,
         signal = options.meta?.signal || null,
         meta = {}
     } = options;
@@ -977,6 +980,7 @@ export async function clickQwenControl(page, locator, options = {}) {
             verifyHit,
             pathStyle,
             corridor,
+            onClickSubmitted,
             signal
         });
         throwIfAborted(signal);
@@ -2273,85 +2277,144 @@ async function findActiveQwenStopButton(page) {
  * - 仅允许当前页面拥有者且本任务确已发送请求时执行；
  * - 使用与发送按钮完全互斥的 `button.stop-button` 作用域 Locator，配合 `verifyHit: true`，
  *   即使移动鼠标途中 Stop 切回 Send，Locator 立即失效并阻断点击，严禁误点 Send；
- * - 至多点击 1 次、绝不使用 Enter；若仍持续生成则隔离独占页面（绝不关闭共享 Browser/Context）。
+ * - 延长停止按钮出现等待窗口（默认 1400ms）；仅在确认响应已完成（streamCompleted）且无在途操作时，
+ *   未见到停止按钮才可视为已停止；否则绝不伪报 stopped=true，必须升级为独占页面安全隔离；
+ * - 隔离失败时严禁吞错伪造成功，诚实返回 stopped=false, isolated=false。
  * @param {import('playwright-core').Page} page
  * @param {object} [options={}]
- * @returns {Promise<{ attempted: boolean, clicked: boolean, stopped: boolean, isolated: boolean }>}
+ * @returns {Promise<{ attempted: boolean, clicked: boolean, stopped: boolean, isolated: boolean, reason: string }>}
  */
 export async function stopQwenGeneration(page, options = {}) {
     const {
-        budgetMs = 2200,
+        budgetMs = 2600,
+        appearBudgetMs = null,
+        streamCompleted = false,
         isPageOwner = () => true,
         recreateIsolatedPage = null,
         meta = {}
     } = options;
 
     if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
-        return { attempted: false, clicked: false, stopped: true, isolated: false };
+        return { attempted: false, clicked: false, stopped: true, isolated: false, reason: 'page_closed' };
     }
     if (typeof isPageOwner === 'function' && !isPageOwner()) {
-        return { attempted: false, clicked: false, stopped: false, isolated: false };
+        return { attempted: false, clicked: false, stopped: false, isolated: false, reason: 'not_page_owner' };
     }
 
-    const deadline = Date.now() + Math.max(400, budgetMs);
+    const totalBudget = Math.max(500, budgetMs);
+    const deadline = Date.now() + totalBudget;
+    const effectiveAppearBudget = Number.isFinite(appearBudgetMs)
+        ? Math.max(150, appearBudgetMs)
+        : Math.min(1400, Math.max(700, Math.floor(totalBudget * 0.55)));
+
+    const initialDrain = await waitForInFlightPageOperations(page, Math.min(600, Math.max(200, Math.floor(totalBudget * 0.25))));
     resetPageInteractionState(page, { keepCursorPos: true });
 
     let stopBtn = await findActiveQwenStopButton(page);
-    const appearDeadline = Math.min(deadline, Date.now() + 650);
+    const appearDeadline = Math.min(deadline, Date.now() + effectiveAppearBudget);
     while (!stopBtn && Date.now() < appearDeadline) {
         await sleep(80, 120);
         stopBtn = await findActiveQwenStopButton(page);
     }
 
-    if (!stopBtn) {
-        return { attempted: true, clicked: false, stopped: true, isolated: false };
-    }
-
     let clicked = false;
-    try {
-        if (await isQwenStopButtonActive(stopBtn)) {
-            const clickBudget = Math.max(400, Math.min(1200, deadline - Date.now()));
-            logger.info('适配器', '客户端已取消，正在点击 Qwen「停止生成」按钮...', meta);
-            await safeClick(page, stopBtn, {
-                bias: 'button',
-                waitStable: false,
-                timeout: clickBudget,
-                cursorSpeed: QWEN_CONTROL_CURSOR_SPEED,
-                verifyHit: true
-            });
-            clicked = true;
+    let isolationReason = '';
+
+    if (!stopBtn) {
+        if (streamCompleted && initialDrain.drained) {
+            return { attempted: true, clicked: false, stopped: true, isolated: false, reason: 'already_completed' };
         }
-    } catch (e) {
-        logger.debug('适配器', `点击 Qwen「停止生成」按钮异常（若 Stop 已自动切回 Send 则已安全拦截未误点）: ${e.message}`, meta);
-    }
+        isolationReason = 'stop_button_not_observed';
+        logger.warn('适配器', 'Qwen 取消后在观察窗口内未检测到停止按钮且无法确认生成已结束，升级为独占页面安全隔离', {
+            ...meta,
+            streamCompleted,
+            inFlightDrained: initialDrain.drained,
+            appearBudgetMs: effectiveAppearBudget
+        });
+    } else {
+        try {
+            if (await isQwenStopButtonActive(stopBtn)) {
+                const clickBudget = Math.max(400, Math.min(1200, deadline - Date.now()));
+                logger.info('适配器', '客户端已取消，正在点击 Qwen「停止生成」按钮...', meta);
+                await safeClick(page, stopBtn, {
+                    bias: 'button',
+                    waitStable: false,
+                    timeout: clickBudget,
+                    cursorSpeed: QWEN_CONTROL_CURSOR_SPEED,
+                    verifyHit: true
+                });
+                clicked = true;
+            }
+        } catch (e) {
+            logger.debug('适配器', `点击 Qwen「停止生成」按钮异常（若 Stop 已自动切回 Send 则已安全拦截未误点）: ${e.message}`, meta);
+        }
 
-    let stopped = !(await findActiveQwenStopButton(page));
-    while (!stopped && Date.now() < deadline) {
-        await sleep(90, 140);
-        stopped = !(await findActiveQwenStopButton(page));
-    }
+        let stopped = !(await findActiveQwenStopButton(page));
+        while (!stopped && Date.now() < deadline) {
+            await sleep(90, 140);
+            stopped = !(await findActiveQwenStopButton(page));
+        }
 
-    if (stopped) {
-        resetPageInteractionState(page, { keepCursorPos: true });
-        logger.info('适配器', 'Qwen 网页端流式生成已确认停止', { ...meta, clicked });
-        return { attempted: true, clicked, stopped: true, isolated: false };
+        if (stopped) {
+            await sleep(100, 140);
+            const stillInactive = !(await findActiveQwenStopButton(page));
+            const postDrain = await waitForInFlightPageOperations(page, 400);
+            if (stillInactive && postDrain.drained) {
+                resetPageInteractionState(page, { keepCursorPos: true });
+                const reason = clicked ? 'stop_clicked' : 'stop_exited_before_click';
+                logger.info('适配器', 'Qwen 网页端流式生成已确认停止', { ...meta, clicked, reason });
+                return { attempted: true, clicked, stopped: true, isolated: false, reason };
+            }
+            isolationReason = stillInactive ? 'in_flight_ops_not_drained' : 'stop_button_reappeared';
+            logger.warn('适配器', `Qwen 停止复核未通过 (${isolationReason})，升级为独占页面安全隔离`, meta);
+        } else {
+            isolationReason = 'stop_button_still_active';
+            logger.warn('适配器', 'Qwen 停止按钮点击后仍处于生成态，执行独占页面安全隔离', meta);
+        }
     }
 
     let isolated = false;
-    logger.warn('适配器', 'Qwen 停止按钮点击后仍处于生成态，执行独占页面安全隔离', meta);
     if (typeof recreateIsolatedPage === 'function') {
         try {
             isolated = Boolean(await recreateIsolatedPage());
-        } catch {
+        } catch (isoErr) {
+            logger.warn('适配器', `Qwen 独占页面重建隔离抛错: ${isoErr.message}`, meta);
             isolated = false;
         }
     } else if (typeof page.goto === 'function') {
-        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 }).catch(() => { });
-        resetPageInteractionState(page);
-        isolated = true;
+        const preIsoDrain = await waitForInFlightPageOperations(page, 500);
+        if (!preIsoDrain.drained) {
+            logger.warn('适配器', `Qwen 仍有 ${preIsoDrain.remaining} 个未结束底层操作，无法通过轻量导航安全隔离`, meta);
+            isolated = false;
+        } else {
+            try {
+                await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 });
+                const currentUrl = typeof page.url === 'function' ? String(page.url() || '') : 'about:blank';
+                if (currentUrl === 'about:blank' || currentUrl === '') {
+                    resetPageInteractionState(page);
+                    isolated = true;
+                } else {
+                    logger.warn('适配器', `Qwen 隔离导航后 URL 未切换至 about:blank (${currentUrl})`, meta);
+                    isolated = false;
+                }
+            } catch (navErr) {
+                logger.warn('适配器', `Qwen 隔离导航 about:blank 失败: ${navErr.message}`, meta);
+                isolated = false;
+            }
+        }
     }
 
-    return { attempted: true, clicked, stopped: isolated, isolated };
+    if (!isolated) {
+        logger.warn('适配器', `Qwen 独占页面安全隔离失败 (${isolationReason})，页面清理未确认`, meta);
+    }
+
+    return {
+        attempted: true,
+        clicked,
+        stopped: isolated,
+        isolated,
+        reason: isolated ? `isolated:${isolationReason || 'fallback'}` : `isolation_failed:${isolationReason || 'fallback'}`
+    };
 }
 
 /**
@@ -2557,6 +2620,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     let routeAbortReason = null;
     let chatRequestObserved = false;
     let sendInitiated = false;
+    let streamCompleted = false;
     let responseWaiter = null;
 
     const onGenerateAbort = () => {
@@ -2745,6 +2809,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 allowDomFallback: false,
                 allowRetryOnUnchanged: false,
                 verifyHit: true,
+                onClickSubmitted: () => { sendInitiated = true; },
                 signal,
                 meta
             });
@@ -2760,8 +2825,8 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 };
             }
             throwIfAborted(signal);
-            await page.keyboard.press('Enter');
             sendInitiated = true;
+            await trackInFlightPageOperation(page, page.keyboard.press('Enter'));
         }
 
         // 7.5 发送后快速检查是否被拦截器 fail-closed 中止或弹出了年龄验证/登录弹窗
@@ -2787,6 +2852,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         let parsedResult = null;
         try {
             parsedResult = await responseWaiter.promise;
+            streamCompleted = Boolean(parsedResult && (parsedResult.isComplete || parsedResult.isTerminalError));
         } catch (e) {
             if (isClientAbortError(e, signal) || signal?.aborted) {
                 throw createClientAbortError();
@@ -2877,21 +2943,77 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     } catch (err) {
         if (isClientAbortError(err, signal) || signal?.aborted) {
             responseWaiter?.dispose();
+            let stopResult = null;
+            let pageCleanupConfirmed = false;
+
             if (sendInitiated || chatRequestObserved) {
-                await stopQwenGeneration(page, {
-                    isPageOwner,
-                    recreateIsolatedPage,
-                    meta
-                }).catch(() => { });
-            } else if (isPageOwner()) {
-                resetPageInteractionState(page, { keepCursorPos: true });
+                try {
+                    stopResult = await stopQwenGeneration(page, {
+                        isPageOwner,
+                        recreateIsolatedPage,
+                        streamCompleted,
+                        ...(Number.isFinite(meta?.stopBudgetMs) ? { budgetMs: meta.stopBudgetMs } : {}),
+                        ...(Number.isFinite(meta?.stopAppearBudgetMs) ? { appearBudgetMs: meta.stopAppearBudgetMs } : {}),
+                        meta
+                    });
+                    pageCleanupConfirmed = Boolean(stopResult?.stopped);
+                } catch (stopErr) {
+                    stopResult = {
+                        attempted: true,
+                        clicked: false,
+                        stopped: false,
+                        isolated: false,
+                        reason: 'stop_exception',
+                        error: stopErr.message
+                    };
+                    pageCleanupConfirmed = false;
+                    logger.warn('适配器', `Qwen 取消后停止清理异常: ${stopErr.message}`, meta);
+                }
+            } else {
+                const preDrain = await waitForInFlightPageOperations(page, 1000);
+                if (preDrain.drained) {
+                    if (isPageOwner()) {
+                        resetPageInteractionState(page, { keepCursorPos: true });
+                    }
+                    pageCleanupConfirmed = true;
+                } else {
+                    logger.warn('适配器', `Qwen 发送前取消时仍有 ${preDrain.remaining} 个底层操作未落地，尝试安全隔离独占页面`, meta);
+                    if (typeof recreateIsolatedPage === 'function') {
+                        try {
+                            pageCleanupConfirmed = Boolean(await recreateIsolatedPage());
+                        } catch (isoErr) {
+                            logger.warn('适配器', `Qwen 发送前取消页面隔离失败: ${isoErr.message}`, meta);
+                            pageCleanupConfirmed = false;
+                        }
+                    } else {
+                        pageCleanupConfirmed = false;
+                    }
+                }
             }
-            logger.info('适配器', 'Qwen 生成任务已响应客户端取消并完成清理', {
-                ...meta,
-                sendInitiated,
-                chatRequestObserved
-            });
-            return createClientAbortResult();
+
+            if (pageCleanupConfirmed) {
+                logger.info('适配器', 'Qwen 生成任务已响应客户端取消并完成清理', {
+                    ...meta,
+                    sendInitiated,
+                    chatRequestObserved,
+                    stopReason: stopResult?.reason || 'pre_send_clean',
+                    clicked: stopResult?.clicked ?? false,
+                    isolated: stopResult?.isolated ?? false
+                });
+            } else {
+                logger.warn('适配器', 'Qwen 取消后未能确认停止或隔离页面，已上报工作池禁止直接复用该页面', {
+                    ...meta,
+                    sendInitiated,
+                    chatRequestObserved,
+                    stopReason: stopResult?.reason || 'pre_send_not_drained'
+                });
+            }
+
+            return {
+                ...createClientAbortResult(),
+                pageCleanupConfirmed,
+                ...(stopResult ? { stopResult } : {})
+            };
         }
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
