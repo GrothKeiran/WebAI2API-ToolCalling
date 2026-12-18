@@ -231,6 +231,21 @@ export class PoolManager {
     }
 
     /**
+     * 刷新工作池内各 Worker 的动态模型目录（每个 Worker 保持独立作用域隔离）
+     * @param {object} [options={}]
+     * @returns {Promise<Record<string, object>>}
+     */
+    async refreshModels(options = {}) {
+        const results = {};
+        await Promise.all(this.workers.map(async (worker) => {
+            if (typeof worker.syncModels === 'function') {
+                results[worker.name] = await worker.syncModels(options);
+            }
+        }));
+        return results;
+    }
+
+    /**
      * 获取所有模型列表
      */
     getModels() {

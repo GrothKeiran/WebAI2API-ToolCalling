@@ -49,6 +49,7 @@ const {
     generate,
     TEMP_DIR,
     getModels,
+    refreshModels,
     getImagePolicy,
     getModelType
 } = backend;
@@ -116,6 +117,7 @@ const handleRequest = createGlobalRouter({
     authToken: AUTH_TOKEN,
     backendName,
     getModels,
+    refreshModels,
     getImagePolicy,
     getModelType,
     tempDir: TEMP_DIR,

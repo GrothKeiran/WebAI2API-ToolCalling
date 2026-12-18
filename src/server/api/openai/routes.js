@@ -18,6 +18,7 @@ export function createOpenAIRouter(context) {
     const {
         backendName,
         getModels,
+        refreshModels,
         getImagePolicy,
         getModelType,
         tempDir,
@@ -28,9 +29,18 @@ export function createOpenAIRouter(context) {
     } = context;
 
     /**
-     * 处理 GET /v1/models
+     * 处理 GET /v1/models（支持按 TTL 自动刷新及 ?refresh=1 强制刷新）
      */
-    function handleModels(res) {
+    async function handleModels(res, parsedUrl) {
+        if (typeof refreshModels === 'function') {
+            const refreshParam = parsedUrl?.searchParams?.get('refresh');
+            const force = refreshParam === '1' || refreshParam === 'true';
+            try {
+                await refreshModels({ force });
+            } catch (err) {
+                logger.debug('服务器', `动态刷新模型目录失败（将沿用现有有效目录）: ${err.message}`);
+            }
+        }
         const models = getModels();
         sendJson(res, 200, models);
     }
@@ -177,7 +187,7 @@ export function createOpenAIRouter(context) {
         const requestId = crypto.randomUUID().slice(0, 8);
 
         if (req.method === 'GET' && pathname === '/models') {
-            handleModels(res);
+            await handleModels(res, parsedUrl);
         } else if (req.method === 'GET' && pathname === '/cookies') {
             const workerName = parsedUrl.searchParams.get('name');
             const domain = parsedUrl.searchParams.get('domain');

@@ -25,6 +25,8 @@ export class Worker {
         this.proxyConfig = workerConfig.resolvedProxy;
         this.globalConfig = globalConfig;
         this.workerConfig = workerConfig;
+        // 每个 Worker 拥有独立模型目录作用域，避免不同账号权限的模型列表互相污染
+        this.modelScopeKey = `worker:${this.name}`;
 
         // Merge 模式专属
         this.mergeTypes = workerConfig.mergeTypes || [];
@@ -105,6 +107,11 @@ export class Worker {
         }
 
         this.initialized = true;
+
+        // 非登录模式下自动同步支持动态目录的适配器模型列表（失败不影响 Worker 启动）
+        if (!isLoginMode) {
+            await this.syncModels({ force: true }).catch(() => { });
+        }
     }
 
     /**
@@ -313,19 +320,52 @@ export class Worker {
     }
 
     /**
+     * 同步当前 Worker 对应适配器的动态模型目录（按 Worker 作用域隔离，避免跨账号权限污染）
+     * @param {object} [options={}]
+     * @returns {Promise<Record<string, object>>}
+     */
+    async syncModels(options = {}) {
+        const typesToSync = this.type === 'merge' ? this.mergeTypes : [this.type];
+        const results = {};
+
+        for (const adapterType of typesToSync) {
+            const prevMeta = registry.getCatalogMeta(adapterType, this.modelScopeKey);
+            results[adapterType] = await registry.syncAdapterModels(
+                adapterType,
+                {
+                    page: this.page,
+                    config: this.globalConfig,
+                    workerConfig: this.workerConfig,
+                    previousSource: prevMeta?.source || null,
+                    fetchImpl: options.fetchImpl,
+                    timeoutMs: options.timeoutMs
+                },
+                {
+                    scopeKey: this.modelScopeKey,
+                    force: options.force === true,
+                    minIntervalMs: options.minIntervalMs
+                }
+            );
+        }
+
+        return results;
+    }
+
+    /**
      * 检查是否支持指定模型
      */
     supports(modelId) {
+        const scope = { scopeKey: this.modelScopeKey };
         if (this.type === 'merge') {
             // 检查任一适配器是否支持该模型
             for (const type of this.mergeTypes) {
-                if (registry.supportsModel(type, modelId)) return true;
+                if (registry.supportsModel(type, modelId, scope)) return true;
             }
             // 支持 type/model 格式
             if (modelId.includes('/')) {
                 const [specifiedType, actualModel] = modelId.split('/', 2);
                 if (this.mergeTypes.includes(specifiedType)) {
-                    return registry.supportsModel(specifiedType, actualModel);
+                    return registry.supportsModel(specifiedType, actualModel, scope);
                 }
             }
             return false;
@@ -334,11 +374,11 @@ export class Worker {
             if (modelId.includes('/')) {
                 const [specifiedType, actualModel] = modelId.split('/', 2);
                 if (specifiedType === this.type) {
-                    return registry.supportsModel(this.type, actualModel);
+                    return registry.supportsModel(this.type, actualModel, scope);
                 }
                 return false;
             }
-            return registry.supportsModel(this.type, modelId);
+            return registry.supportsModel(this.type, modelId, scope);
         }
     }
 
@@ -347,6 +387,7 @@ export class Worker {
      * @private
      */
     _getAdapterType(modelKey) {
+        const scope = { scopeKey: this.modelScopeKey };
         if (this.type === 'merge') {
             if (modelKey.includes('/')) {
                 const [specifiedType] = modelKey.split('/', 2);
@@ -354,7 +395,7 @@ export class Worker {
             }
             // 找到第一个支持该模型的适配器
             for (const type of this.mergeTypes) {
-                if (registry.supportsModel(type, modelKey)) return type;
+                if (registry.supportsModel(type, modelKey, scope)) return type;
             }
             return this.mergeTypes[0];
         }
@@ -437,10 +478,11 @@ export class Worker {
      */
     _getCandidateTypes(modelKey) {
         const candidates = [];
+        const scope = { scopeKey: this.modelScopeKey };
 
         if (modelKey.includes('/')) {
             const [specifiedType, actualModel] = modelKey.split('/', 2);
-            if (this.mergeTypes.includes(specifiedType) && registry.supportsModel(specifiedType, actualModel)) {
+            if (this.mergeTypes.includes(specifiedType) && registry.supportsModel(specifiedType, actualModel, scope)) {
                 candidates.push({ type: specifiedType, modelId: actualModel });
             }
             return candidates;
@@ -448,7 +490,7 @@ export class Worker {
 
         // 收集所有支持该模型的适配器
         for (const type of this.mergeTypes) {
-            if (registry.supportsModel(type, modelKey)) {
+            if (registry.supportsModel(type, modelKey, scope)) {
                 candidates.push({ type, modelId: modelKey });
             }
         }
@@ -484,7 +526,8 @@ export class Worker {
             page: this.page,
             config: this.globalConfig,
             proxyConfig: this.proxyConfig,
-            userDataDir: this.userDataDir
+            userDataDir: this.userDataDir,
+            modelScopeKey: this.modelScopeKey
         };
 
         // 扩展 meta，添加 adapter 和 model 信息
@@ -511,6 +554,7 @@ export class Worker {
         // 使用保存的参数重新初始化
         await this._initNewBrowser(this._targetUrl || 'about:blank', this._navigationHandler || null);
         this.initialized = true;
+        await this.syncModels({ force: true }).catch(() => { });
         logger.info('工作池', `[${this.name}] 浏览器已成功重新初始化`);
     }
 
@@ -518,12 +562,13 @@ export class Worker {
      * 获取支持的模型列表
      */
     getModels() {
+        const scope = { scopeKey: this.modelScopeKey };
         if (this.type === 'merge') {
             const allModels = [];
             const seenIds = new Set();
 
             for (const type of this.mergeTypes) {
-                const result = registry.getModelsForAdapter(type);
+                const result = registry.getModelsForAdapter(type, scope);
                 if (result?.data) {
                     for (const m of result.data) {
                         if (!seenIds.has(m.id)) {
@@ -535,7 +580,7 @@ export class Worker {
             }
 
             for (const type of this.mergeTypes) {
-                const result = registry.getModelsForAdapter(type);
+                const result = registry.getModelsForAdapter(type, scope);
                 if (result?.data) {
                     for (const m of result.data) {
                         allModels.push({
@@ -549,7 +594,7 @@ export class Worker {
 
             return allModels;
         } else {
-            const result = registry.getModelsForAdapter(this.type);
+            const result = registry.getModelsForAdapter(this.type, scope);
             const models = result?.data || [];
             const allModels = [];
 
@@ -574,18 +619,19 @@ export class Worker {
      */
     getImagePolicy(modelKey) {
         const policies = new Set();
+        const scope = { scopeKey: this.modelScopeKey };
 
         if (this.type === 'merge') {
             if (modelKey.includes('/')) {
                 const [specifiedType, actualModel] = modelKey.split('/', 2);
                 if (this.mergeTypes.includes(specifiedType)) {
-                    return registry.getImagePolicy(specifiedType, actualModel);
+                    return registry.getImagePolicy(specifiedType, actualModel, scope);
                 }
             }
             // 收集所有支持该模型的适配器的 imagePolicy
             for (const type of this.mergeTypes) {
-                if (registry.supportsModel(type, modelKey)) {
-                    policies.add(registry.getImagePolicy(type, modelKey));
+                if (registry.supportsModel(type, modelKey, scope)) {
+                    policies.add(registry.getImagePolicy(type, modelKey, scope));
                 }
             }
         } else {
@@ -596,7 +642,7 @@ export class Worker {
                     actualModel = rest;
                 }
             }
-            return registry.getImagePolicy(this.type, actualModel);
+            return registry.getImagePolicy(this.type, actualModel, scope);
         }
 
         // 宽松策略：只要有一个 optional 就返回 optional
@@ -610,16 +656,17 @@ export class Worker {
      * 获取模型类型
      */
     getModelType(modelKey) {
+        const scope = { scopeKey: this.modelScopeKey };
         if (this.type === 'merge') {
             if (modelKey.includes('/')) {
                 const [specifiedType, actualModel] = modelKey.split('/', 2);
                 if (this.mergeTypes.includes(specifiedType)) {
-                    return registry.getModelType(specifiedType, actualModel);
+                    return registry.getModelType(specifiedType, actualModel, scope);
                 }
             }
             for (const type of this.mergeTypes) {
-                if (registry.supportsModel(type, modelKey)) {
-                    return registry.getModelType(type, modelKey);
+                if (registry.supportsModel(type, modelKey, scope)) {
+                    return registry.getModelType(type, modelKey, scope);
                 }
             }
             return 'image';
@@ -631,7 +678,7 @@ export class Worker {
                     actualModel = rest;
                 }
             }
-            return registry.getModelType(this.type, actualModel);
+            return registry.getModelType(this.type, actualModel, scope);
         }
     }
 

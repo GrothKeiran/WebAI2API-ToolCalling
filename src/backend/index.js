@@ -86,6 +86,18 @@ export function getBackend() {
         },
 
         /**
+         * 触发动态模型目录刷新
+         * @param {object} [options={}]
+         * @returns {Promise<object>}
+         */
+        refreshModels: async (options = {}) => {
+            if (!poolManager) {
+                return {};
+            }
+            return await poolManager.refreshModels(options);
+        },
+
+        /**
          * 获取图片策略
          * @param {string} modelKey - 模型 key
          * @returns {string}
