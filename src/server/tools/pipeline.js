@@ -11,6 +11,7 @@
 import { logger } from '../../utils/logger.js';
 import { validateToolCalls } from './schema.js';
 import { parseXmlToolCalls, stripThinkingBlocks, truncateFabricatedToolOutput } from './xmlParser.js';
+import { ANY_CALL_OPEN_RE, BRIDGE_CALL_TAG, createParamBlockRegex } from './xmlProtocol.js';
 import { buildSilentRetryPrompt } from './prompt.js';
 import { cleanToolCallsWithSmallModel } from './fallbackCleaner.js';
 
@@ -105,11 +106,11 @@ function extractExplicitXmlFragments(rawText) {
     }
 
     const explicitParams = new Map();
-    const paramRegex = /<param\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')\s*>([\s\S]*?)<\/param\s*>/gi;
+    const paramRegex = createParamBlockRegex();
     while ((m = paramRegex.exec(rawText)) !== null) {
-        const key = (m[1] ?? m[2] ?? '').trim();
+        const key = (m[2] ?? m[3] ?? '').trim();
         if (!key) continue;
-        const val = unwrapXmlParam(m[3]);
+        const val = unwrapXmlParam(m[4]);
         if (!explicitParams.has(key)) {
             explicitParams.set(key, []);
         }
@@ -135,7 +136,7 @@ export function verifyCleanedCallsAgainstRawOutput(cleanedCalls, rawOutput) {
     const errors = [];
     const fullRawStr = String(rawOutput || '');
     // 若原文已包含 <tool_call 块，则将溯源范围收紧到 <tool_call 区域内，防止前置闲聊中的偶然词（如 true/false/path）为幻觉补参背书
-    const firstToolCallIdx = fullRawStr.search(/<tool_call\b/i);
+    const firstToolCallIdx = fullRawStr.search(ANY_CALL_OPEN_RE);
     const rawStr = firstToolCallIdx !== -1 ? fullRawStr.slice(firstToolCallIdx) : fullRawStr;
     const unescapedRaw = decodeCommonEscapes(rawStr);
     const normalizedRaw = normalizeWhitespace(rawStr);
@@ -433,11 +434,11 @@ async function evaluateSingleAttempt({
         }
         if (failureReasons.length === 0) {
             if (nativeToolAttempted) {
-                failureReasons.push('检测到模型误调用网页平台原生工具/MCP，且回复正文中未输出合法的 <tool_call> XML 标签');
+                failureReasons.push(`检测到模型误调用网页平台原生工具/MCP，且回复正文中未输出合法的 <${BRIDGE_CALL_TAG}> XML 标签`);
             } else if (parsed.hasSuspectedUnformattedCall) {
-                failureReasons.push('检测到疑似裸 JSON 或非标准格式的工具调用，未按 <tool_call> XML 标签输出');
+                failureReasons.push(`检测到疑似裸 JSON 或非标准格式的工具调用，未按 <${BRIDGE_CALL_TAG}> XML 标签输出`);
             } else if (toolChoice?.mode === 'specific' && toolChoice.name) {
-                failureReasons.push(`当前要求必须调用工具 "${toolChoice.name}"，但回复中未检测到合法的 <tool_call> 标签`);
+                failureReasons.push(`当前要求必须调用工具 "${toolChoice.name}"，但回复中未检测到合法的 <${BRIDGE_CALL_TAG}> 标签`);
             } else if (toolChoice?.mode === 'required') {
                 failureReasons.push('当前 tool_choice 为 required，必须调用至少一个工具，但回复中未检测到 <tool_call> 标签');
             } else {

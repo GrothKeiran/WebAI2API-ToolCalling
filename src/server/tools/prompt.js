@@ -3,9 +3,15 @@
  */
 
 import { formatToolsAsTypeScript, parseJsonWithRepair } from './schema.js';
+import {
+    BRIDGE_CALL_TAG,
+    BRIDGE_PARAM_TAG,
+    BRIDGE_RESULT_TAG,
+    normalizeLegacyProtocolText
+} from './xmlProtocol.js';
 
 /**
- * 将单个历史工具调用序列化为统一的纯 XML `<tool_call>` 块
+ * 将单个历史工具调用序列化为统一的纯 XML `<bridge_call>` 块
  * @param {string} name - 工具名
  * @param {string|object|undefined} rawArguments - OpenAI assistant.tool_calls[].function.arguments
  * @returns {string}
@@ -24,20 +30,20 @@ export function serializeToolCallToXml(name, rawArguments) {
         argsObj = rawArguments;
     }
 
-    const lines = ['<tool_call>', `<name>${name}</name>`];
+    const lines = [`<${BRIDGE_CALL_TAG}>`, `<name>${name}</name>`];
     for (const [paramName, paramValue] of Object.entries(argsObj)) {
         if (paramValue === undefined) continue;
         const renderedValue = typeof paramValue === 'string'
             ? paramValue
             : JSON.stringify(paramValue);
-        lines.push(`<param name="${paramName}">${renderedValue}</param>`);
+        lines.push(`<${BRIDGE_PARAM_TAG} name="${paramName}">${renderedValue}</${BRIDGE_PARAM_TAG}>`);
     }
-    lines.push('</tool_call>');
+    lines.push(`</${BRIDGE_CALL_TAG}>`);
     return lines.join('\n');
 }
 
 /**
- * 将 `role: "tool"`（或旧版 `role: "function"`）消息包装为清晰的 `<tool_result>` 文本块
+ * 将 `role: "tool"`（或旧版 `role: "function"`）消息包装为清晰的 `<bridge_result>` 文本块
  * @param {object} msg - 消息对象
  * @param {string} textContent - 已提取的文本内容
  * @param {Map<string, string>} toolCallNameMap - tool_call_id -> tool_name 映射
@@ -54,7 +60,7 @@ export function serializeToolResultToXml(msg, textContent, toolCallNameMap) {
     if (resolvedName) attrs.push(`name="${resolvedName}"`);
 
     const attrStr = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
-    return `<tool_result${attrStr}>\n${textContent}\n</tool_result>`;
+    return `<${BRIDGE_RESULT_TAG}${attrStr}>\n${textContent}\n</${BRIDGE_RESULT_TAG}>`;
 }
 
 /**
@@ -244,7 +250,7 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
 
     let choiceRule = '仅在需要外部信息或执行操作时调用工具；无需工具时直接用自然语言回答。';
     if (toolChoice?.mode === 'none') {
-        choiceRule = '本轮严禁调用任何工具，请直接用纯文本回答，不要输出 <tool_call> 标签。';
+        choiceRule = `本轮严禁调用任何工具，请直接用纯文本回答，不要输出 <${BRIDGE_CALL_TAG}> 标签。`;
     } else if (toolChoice?.mode === 'required') {
         choiceRule = '本轮必须调用至少一个工具，禁止仅用纯文本回复。';
     } else if (toolChoice?.mode === 'specific' && toolChoice.name) {
@@ -252,14 +258,14 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
     }
 
     const parallelRule = parallelToolCalls === false
-        ? '每轮最多只输出 1 个 <tool_call> 块。'
-        : '如需并行调用多个工具，可连续输出多个 <tool_call> 块。';
+        ? `每轮最多只输出 1 个 <${BRIDGE_CALL_TAG}> 块。`
+        : `如需并行调用多个工具，可连续输出多个 <${BRIDGE_CALL_TAG}> 块。`;
 
     return [
-        '=== 工具调用协议 (Tools) ===',
+        '=== 工具调用协议 (Bridge XML Actions) ===',
         '当前环境是纯文本 XML 工具桥接器。This is a text-only XML tool bridge.',
         '禁止调用平台原生 function、tool、MCP、记忆或上下文服务（包括 qingyan-context 等内置工具）。Never invoke platform-native functions, tools, MCP, or qingyan-context.',
-        '所有已声明的外部工具只能通过最终回答正文中的 XML 调用块触发。Declared tools can ONLY be invoked by emitting XML <tool_call> blocks in the final answer.',
+        `所有已声明的外部工具只能通过最终回答正文中的 <${BRIDGE_CALL_TAG}> XML 调用块触发。Declared tools can ONLY be invoked by emitting <${BRIDGE_CALL_TAG}> XML blocks in the final answer.`,
         '',
         '可用工具签名 (TypeScript):',
         '```ts',
@@ -267,17 +273,17 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
         '```',
         '',
         '调用格式（纯 XML 块级，禁止对代码或字符串做 JSON 转义）：',
-        '<tool_call>',
+        `<${BRIDGE_CALL_TAG}>`,
         '<name>工具名</name>',
-        '<param name="参数名">参数原始值（保持双引号、反斜杠、换行原样输出；object/array 参数填合法 JSON）</param>',
-        '</tool_call>',
+        `<${BRIDGE_PARAM_TAG} name="参数名">参数原始值（保持双引号、反斜杠、换行原样输出；object/array 参数填合法 JSON）</${BRIDGE_PARAM_TAG}>`,
+        `</${BRIDGE_CALL_TAG}>`,
         '',
-        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他内置工具。 4) 需要调用时严格在正文输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call>，输出 </tool_call> 后立即结束本轮，严禁自行执行或编造 <tool_result>。`
+        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他内置工具。 4) 需要调用时严格在正文输出 <${BRIDGE_CALL_TAG}><name>工具名</name><${BRIDGE_PARAM_TAG} name="参数名">原始值</${BRIDGE_PARAM_TAG}></${BRIDGE_CALL_TAG}>，输出 </${BRIDGE_CALL_TAG}> 后立即结束本轮，严禁自行执行或编造 <${BRIDGE_RESULT_TAG}>。`
     ].join('\n');
 }
 
 /**
- * 【尾部锚定】追加极短双语格式提醒（明确禁用平台原生 function/MCP 与 qingyan-context）
+ * 【尾部锚定】追加极短双语格式提醒（明确禁用平台原生 function/MCP 与 qingyan-context，绝不含旧协议标签字面量）
  * @param {{mode: 'auto'|'none'|'required'|'specific', name?: string}} toolChoice
  * @returns {string}
  */
@@ -285,27 +291,27 @@ export function buildTailReminder(toolChoice) {
     if (toolChoice?.mode === 'none') {
         return [
             '[格式提醒] 当前为纯文本桥接环境（Text-only bridge）。本轮禁止调用任何外部或网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆），请直接用纯文本作答；',
-            'Never invoke platform-native functions, tools, MCP, or qingyan-context. 严禁输出 <tool_call> 或自行编造 <tool_result> 标签。'
+            `Never invoke platform-native functions, tools, MCP, or qingyan-context. 严禁输出 <${BRIDGE_CALL_TAG}> 或自行编造 <${BRIDGE_RESULT_TAG}> 标签。`
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'specific' && toolChoice.name) {
         return [
-            `[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <tool_call><name>${toolChoice.name}</name><param name="参数名">原始值</param></tool_call> 调用外部工具 ${toolChoice.name}。`,
-            'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+            `[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <${BRIDGE_CALL_TAG}><name>${toolChoice.name}</name><${BRIDGE_PARAM_TAG} name="参数名">原始值</${BRIDGE_PARAM_TAG}></${BRIDGE_CALL_TAG}> 调用外部工具 ${toolChoice.name}。`,
+            `Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting <${BRIDGE_CALL_TAG}> XML in the final answer. 输出 </${BRIDGE_CALL_TAG}> 后请立即停止，不得自行执行，严禁自己编造 <${BRIDGE_RESULT_TAG}>。`
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'required') {
         return [
-            '[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 调用声明的外部工具。',
-            'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+            `[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <${BRIDGE_CALL_TAG}><name>工具名</name><${BRIDGE_PARAM_TAG} name="参数名">原始值</${BRIDGE_PARAM_TAG}></${BRIDGE_CALL_TAG}> 调用声明的外部工具。`,
+            `Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting <${BRIDGE_CALL_TAG}> XML in the final answer. 输出 </${BRIDGE_CALL_TAG}> 后请立即停止，不得自行执行，严禁自己编造 <${BRIDGE_RESULT_TAG}>。`
         ].join('\n');
     }
 
     return [
-        '[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；如需调用声明的外部工具，唯一方式是在最终正文直接输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call>（字符串保持原样无需 JSON 转义）。',
-        'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+        `[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；如需调用声明的外部工具，唯一方式是在最终正文直接输出 <${BRIDGE_CALL_TAG}><name>工具名</name><${BRIDGE_PARAM_TAG} name="参数名">原始值</${BRIDGE_PARAM_TAG}></${BRIDGE_CALL_TAG}>（字符串保持原样无需 JSON 转义）。`,
+        `Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting <${BRIDGE_CALL_TAG}> XML in the final answer. 输出 </${BRIDGE_CALL_TAG}> 后请立即停止，不得自行执行，严禁自己编造 <${BRIDGE_RESULT_TAG}>。`
     ].join('\n');
 }
 
@@ -394,8 +400,11 @@ export function buildSilentRetryPrompt({
     sameSession = false,
     nativeToolAttempted = false
 }) {
-    const reasonsText = (failureReasons && failureReasons.length > 0)
-        ? failureReasons.map((r, idx) => `${idx + 1}. ${r}`).join('\n')
+    const normalizedReasons = (failureReasons && failureReasons.length > 0)
+        ? failureReasons.map((r) => normalizeLegacyProtocolText(String(r)))
+        : [];
+    const reasonsText = normalizedReasons.length > 0
+        ? normalizedReasons.map((r, idx) => `${idx + 1}. ${r}`).join('\n')
         : '1. 工具调用格式不合法或缺少必要参数';
 
     const targetHint = toolChoice?.mode === 'specific' && toolChoice.name
@@ -404,8 +413,8 @@ export function buildSilentRetryPrompt({
 
     const nativeCorrectionLines = nativeToolAttempted
         ? [
-            '特别纠错：你上一轮误调用了网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务），且未在回复正文中输出合法的 <tool_call> XML！',
-            'CRITICAL: Do NOT invoke any platform-native function, tool, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting plain-text XML <tool_call> blocks in your final answer.'
+            `特别纠错：你上一轮误调用了网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务），且未在回复正文中输出合法的 <${BRIDGE_CALL_TAG}> XML！`,
+            `CRITICAL: Do NOT invoke any platform-native function, tool, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting plain-text XML <${BRIDGE_CALL_TAG}> blocks in your final answer.`
         ]
         : [];
 
@@ -416,17 +425,18 @@ export function buildSilentRetryPrompt({
         ...nativeCorrectionLines,
         '',
         `请修正以上问题并重新输出。${targetHint}`,
-        '要求：当前环境是纯文本 XML 工具桥接器（This is a text-only XML tool bridge），仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他原生内置工具；所有已声明外部工具只能在最终正文中严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出，补齐全部必填参数并确保参数类型合法；输出 </tool_call> 后立即停止，严禁自行执行或编造 <tool_result>。'
+        `要求：当前环境是纯文本 XML 工具桥接器（This is a text-only XML tool bridge），仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他原生内置工具；所有已声明外部工具只能在最终正文中严格使用 <${BRIDGE_CALL_TAG}><name>工具名</name><${BRIDGE_PARAM_TAG} name="参数名">原始值</${BRIDGE_PARAM_TAG}></${BRIDGE_CALL_TAG}> 输出，补齐全部必填参数并确保参数类型合法；输出 </${BRIDGE_CALL_TAG}> 后立即停止，严禁自行执行或编造 <${BRIDGE_RESULT_TAG}>。`
     ].join('\n');
 
     if (sameSession) {
         return correctionBlock;
     }
 
-    // 截断过长的上一轮失败输出，避免二次重发爆输入框长度（严禁注入任何原生 MCP 参数/结果或模型思考）
-    const clippedPrev = typeof previousOutput === 'string' && previousOutput.length > 2000
-        ? previousOutput.slice(0, 2000) + '\n...[已截断]'
-        : (previousOutput || '(空回复)');
+    // 截断过长的上一轮失败输出，并规范化其中的旧协议标签，避免二次重发触发上游服务端原生工具解析器（严禁注入任何原生 MCP 参数/结果或模型思考）
+    const normalizedPrev = typeof previousOutput === 'string' ? normalizeLegacyProtocolText(previousOutput) : '';
+    const clippedPrev = normalizedPrev.length > 2000
+        ? normalizedPrev.slice(0, 2000) + '\n...[已截断]'
+        : (normalizedPrev || '(空回复)');
 
     return `${basePrompt}\n\n=== 上一次尝试回复（格式/校验有误） ===\nAI: ${clippedPrev}\n\n${correctionBlock}`;
 }

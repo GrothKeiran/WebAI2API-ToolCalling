@@ -1,19 +1,25 @@
 /**
  * @fileoverview 纯 XML 块级工具调用解析器、思考块隔离与流式防泄漏/防抢答状态机
+ * @description 主协议支持 `<bridge_call>` / `<bridge_param>` / `<bridge_result>`，
+ * 同时向后兼容 `<tool_call>` / `<param>` / `<tool_result>`，并严格禁止跨协议标签错配闭合。
  */
 
-// 触发前缀监听标签（全部小写比较）
-const TOOL_CALL_OPEN_TAG = '<tool_call';
-const TOOL_RESULT_OPEN_TAG = '<tool_result';
-const THINK_OPEN_TAG = '<think>';
-const DETAILS_REASONING_PREFIX = '<details';
-
-const STREAM_TRIGGER_PREFIXES = [
-    TOOL_CALL_OPEN_TAG,
-    TOOL_RESULT_OPEN_TAG,
+import {
+    BRIDGE_CALL_OPEN_PREFIX,
+    LEGACY_CALL_OPEN_PREFIX,
+    BRIDGE_RESULT_OPEN_PREFIX,
+    LEGACY_RESULT_OPEN_PREFIX,
     THINK_OPEN_TAG,
-    DETAILS_REASONING_PREFIX
-];
+    STREAM_TRIGGER_PREFIXES,
+    MAX_STREAM_TRIGGER_PREFIX_LENGTH,
+    ANY_CALL_OPEN_RE,
+    ANY_RESULT_OPEN_RE,
+    ANY_PARAM_OPEN_RE,
+    ANY_PARAM_CLOSE_RE,
+    createCallTagTokenRegex,
+    createCallCloseTagRegex,
+    createParamBlockRegex
+} from './xmlProtocol.js';
 
 /**
  * 思考块隔离：剥离可能混入正文中的 `<think>...</think>` 与 `<details type="reasoning">...</details>`
@@ -29,7 +35,7 @@ export function stripThinkingBlocks(text) {
 }
 
 /**
- * 判断闭合 `</tool_call>` 之后的尾随内容是否属于疑似伪造的 `<tool_result>` 或多余复读/抢答
+ * 判断闭合 `</bridge_call>` / `</tool_call>` 之后的尾随内容是否属于疑似伪造的 `<bridge_result>` / `<tool_result>` 或多余复读/抢答
  * @param {string} trailingText
  * @returns {boolean}
  */
@@ -40,22 +46,32 @@ export function isFabricatedTrailingContent(trailingText) {
 
     const lower = trimmed.toLowerCase();
 
-    // 1. 如果尾随内容本身就是下一个 <tool_call> 的合法起始或其不完整前缀，不算伪造
-    if (lower.startsWith('<tool_call') || '<tool_call>'.startsWith(lower)) {
+    // 1. 如果尾随内容本身就是下一个 <bridge_call> / <tool_call> 的合法起始或其不完整前缀，不算伪造
+    if (
+        lower.startsWith(BRIDGE_CALL_OPEN_PREFIX)
+        || '<bridge_call>'.startsWith(lower)
+        || lower.startsWith(LEGACY_CALL_OPEN_PREFIX)
+        || '<tool_call>'.startsWith(lower)
+    ) {
         return false;
     }
 
-    // 2. 明确出现 <tool_result（或前缀），必然是模型抢答编造工具返回
-    if (lower.includes('<tool_result') || '<tool_result'.startsWith(lower)) {
+    // 2. 明确出现 <bridge_result / <tool_result（或其前缀），必然是模型抢答编造工具返回
+    if (
+        lower.includes(BRIDGE_RESULT_OPEN_PREFIX)
+        || BRIDGE_RESULT_OPEN_PREFIX.startsWith(lower)
+        || lower.includes(LEGACY_RESULT_OPEN_PREFIX)
+        || LEGACY_RESULT_OPEN_PREFIX.startsWith(lower)
+    ) {
         return true;
     }
 
     // 3. 出现常见伪造工具输出/观测标签或非空续写复读
-    if (/^(?:tool\s*result|observation|output|result|返回结果|执行结果|工具结果)\s*[:：]/i.test(trimmed)) {
+    if (/^(?:tool\s*result|bridge\s*result|observation|output|result|返回结果|执行结果|工具结果)\s*[:：]/i.test(trimmed)) {
         return true;
     }
 
-    // 4. 在已经闭合的 </tool_call> 后方如果输出了超过 16 字符且非新 <tool_call> 的多余正文，视为抢答/复读并截断
+    // 4. 在已经闭合的 </bridge_call> / </tool_call> 后方如果输出了超过 16 字符且非新调用块的多余正文，视为抢答/复读并截断
     if (trimmed.length >= 16) {
         return true;
     }
@@ -65,8 +81,8 @@ export function isFabricatedTrailingContent(trailingText) {
 
 /**
  * 对整段文本执行防抢答截断：
- * - 若包含闭合的 `</tool_call>` 且后方出现疑似伪造的 `<tool_result>` 或多余复读，截断到最后一个合法 `</tool_call>`；
- * - 若无 `<tool_call>` 却出现伪造 `<tool_result>...</tool_result>`，予以剥离。
+ * - 若包含闭合的 `</bridge_call>` / `</tool_call>` 且后方出现疑似伪造的 `<bridge_result>` / `<tool_result>` 或多余复读，截断到最后一个合法闭合标签；
+ * - 若无调用闭合标签却出现伪造 `<bridge_result>` / `<tool_result>`，予以剥离。
  * @param {string} text
  * @returns {{text: string, truncated: boolean}}
  */
@@ -75,7 +91,7 @@ export function truncateFabricatedToolOutput(text) {
         return { text: '', truncated: false };
     }
 
-    const closeRegex = /<\/tool_call\s*>/gi;
+    const closeRegex = createCallCloseTagRegex();
     let lastCloseEnd = -1;
     let match;
     while ((match = closeRegex.exec(text)) !== null) {
@@ -84,8 +100,8 @@ export function truncateFabricatedToolOutput(text) {
 
     if (lastCloseEnd !== -1) {
         const trailing = text.slice(lastCloseEnd);
-        // 如果尾随里还有未闭合的 <tool_call>，保留它让解析器报 malformed（触发清洗或重试），仅切掉其后的 <tool_result>
-        const hasNextOpenCall = /<tool_call\b/i.test(trailing);
+        // 如果尾随里还有未闭合的调用块，保留它让解析器报 malformed（触发清洗或重试），仅切掉其后的伪造结果
+        const hasNextOpenCall = ANY_CALL_OPEN_RE.test(trailing);
         if (!hasNextOpenCall && isFabricatedTrailingContent(trailing)) {
             return {
                 text: text.slice(0, lastCloseEnd),
@@ -93,8 +109,8 @@ export function truncateFabricatedToolOutput(text) {
             };
         }
 
-        // 若尾随有未闭合 <tool_call> 且后面跟了 <tool_result>，切掉 <tool_result> 部分
-        const fakeResultIdx = trailing.search(/<tool_result\b/i);
+        // 若尾随有未闭合调用块且后面跟了伪造结果标签，切掉伪造结果部分
+        const fakeResultIdx = trailing.search(ANY_RESULT_OPEN_RE);
         if (fakeResultIdx !== -1) {
             return {
                 text: text.slice(0, lastCloseEnd + fakeResultIdx).trimEnd(),
@@ -105,8 +121,8 @@ export function truncateFabricatedToolOutput(text) {
         return { text, truncated: false };
     }
 
-    // 未出现 </tool_call>，但出现了 <tool_result>
-    const resultIdx = text.search(/<tool_result\b/i);
+    // 未出现闭合调用块，但出现了 <bridge_result> / <tool_result>
+    const resultIdx = text.search(ANY_RESULT_OPEN_RE);
     if (resultIdx !== -1) {
         return {
             text: text.slice(0, resultIdx).trimEnd(),
@@ -118,7 +134,8 @@ export function truncateFabricatedToolOutput(text) {
 }
 
 /**
- * 解析单个 `<tool_call>...</tool_call>` 内部体
+ * 解析单个 `<bridge_call>...</bridge_call>` 或 `<tool_call>...</tool_call>` 内部体
+ * 支持 `<bridge_param name="...">...</bridge_param>` 与向后兼容 `<param name="...">...</param>`（要求开闭同名）
  * @param {string} innerBody
  * @returns {{ok: boolean, name?: string, rawParams?: Record<string, string>, errors: string[]}}
  */
@@ -128,36 +145,36 @@ function parseSingleToolCallBody(innerBody) {
     // 1. 提取 <name>...</name>
     const nameMatch = innerBody.match(/<name\s*>([\s\S]*?)<\/name\s*>/i);
     if (!nameMatch) {
-        errors.push('tool_call 块缺少 <name>...</name> 标签');
+        errors.push('XML 调用块缺少 <name>...</name> 标签');
         return { ok: false, errors };
     }
 
     const name = nameMatch[1].trim();
     if (!name) {
-        errors.push('tool_call 块中的 <name> 为空');
+        errors.push('XML 调用块中的 <name> 为空');
         return { ok: false, errors };
     }
 
     // 去掉已匹配的 <name>...</name> 片段后扫描剩余参数
     const afterName = innerBody.slice(0, nameMatch.index) + innerBody.slice(nameMatch.index + nameMatch[0].length);
 
-    // 2. 提取所有 <param name="...">...</param>（支持双引号或单引号）
+    // 2. 提取所有同名闭合的 <bridge_param name="...">...</bridge_param> 或 <param name="...">...</param>
     const rawParams = {};
-    const paramRegex = /<param\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')\s*>([\s\S]*?)<\/param\s*>/gi;
+    const paramRegex = createParamBlockRegex();
     let remaining = afterName;
     let paramMatch;
     const matchedRanges = [];
 
     while ((paramMatch = paramRegex.exec(afterName)) !== null) {
-        const paramName = (paramMatch[1] ?? paramMatch[2] ?? '').trim();
-        const paramVal = paramMatch[3];
+        const paramName = (paramMatch[2] ?? paramMatch[3] ?? '').trim();
+        const paramVal = paramMatch[4];
         if (paramName) {
             rawParams[paramName] = paramVal;
         }
         matchedRanges.push([paramMatch.index, paramMatch.index + paramMatch[0].length]);
     }
 
-    // 拼出未匹配残余文本以检测未闭合 <param> 或非法结构（如裸 JSON / <arguments>）
+    // 拼出未匹配残余文本以检测未闭合、错配闭合或非法结构（如裸 JSON / <arguments>）
     if (matchedRanges.length > 0) {
         let cursor = 0;
         let leftover = '';
@@ -171,12 +188,12 @@ function parseSingleToolCallBody(innerBody) {
 
     const trimmedRemaining = remaining.trim();
     if (trimmedRemaining) {
-        if (/<param\b/i.test(trimmedRemaining)) {
-            errors.push(`工具 "${name}" 存在未闭合或缺少 name 属性的 <param> 标签`);
-        } else if (/<\/param\s*>/i.test(trimmedRemaining)) {
-            errors.push(`工具 "${name}" 存在多余的 </param> 闭合标签`);
+        if (ANY_PARAM_OPEN_RE.test(trimmedRemaining)) {
+            errors.push(`工具 "${name}" 存在未闭合、错配闭合或缺少 name 属性的 <bridge_param> 标签`);
+        } else if (ANY_PARAM_CLOSE_RE.test(trimmedRemaining)) {
+            errors.push(`工具 "${name}" 存在多余的 </bridge_param> 闭合标签`);
         } else if (/<arguments\b/i.test(trimmedRemaining) || /^[\[{]/.test(trimmedRemaining)) {
-            errors.push(`工具 "${name}" 未使用 <param name="..."> 格式传递参数`);
+            errors.push(`工具 "${name}" 未使用 <bridge_param name="..."> 格式传递参数`);
         }
     }
 
@@ -189,7 +206,85 @@ function parseSingleToolCallBody(innerBody) {
 }
 
 /**
- * 检测纯文本是否像“模型想调工具但未包裹 <tool_call> 的裸 JSON / 伪标签”
+ * 扫描并校验所有 `<bridge_call>` / `<tool_call>` 块的配对、嵌套与顺序
+ * @param {string} text
+ * @returns {{
+ *   hasCallTags: boolean,
+ *   blocks: Array<{tag: string, start: number, end: number, innerBody: string, rawBlock: string}>,
+ *   firstTagIndex: number,
+ *   errors: string[],
+ *   hasUnclosed: boolean
+ * }}
+ */
+function scanCallBlocks(text) {
+    const tokenRegex = createCallTagTokenRegex();
+    const stack = [];
+    const blocks = [];
+    const errors = [];
+    let hasCallTags = false;
+    let firstTagIndex = -1;
+    let match;
+
+    while ((match = tokenRegex.exec(text)) !== null) {
+        hasCallTags = true;
+        if (firstTagIndex === -1) {
+            firstTagIndex = match.index;
+        }
+        const isClosing = match[1] === '/';
+        const tagName = match[2].toLowerCase();
+        const tokenEnd = match.index + match[0].length;
+
+        if (!isClosing) {
+            if (stack.length > 0) {
+                errors.push(`检测到嵌套或未先闭合的 <${tagName}> 标签`);
+            }
+            stack.push({
+                tag: tagName,
+                start: match.index,
+                bodyStart: tokenEnd,
+                nested: stack.length > 0
+            });
+            continue;
+        }
+
+        if (stack.length === 0) {
+            errors.push(`检测到多余的闭合标签 </${tagName}>`);
+            continue;
+        }
+
+        const top = stack.pop();
+        if (top.tag !== tagName) {
+            errors.push(`XML 标签配对错误: <${top.tag}> 与 </${tagName}> 不匹配`);
+            continue;
+        }
+
+        if (!top.nested) {
+            blocks.push({
+                tag: tagName,
+                start: top.start,
+                end: tokenEnd,
+                innerBody: text.slice(top.bodyStart, match.index),
+                rawBlock: text.slice(top.start, tokenEnd)
+            });
+        }
+    }
+
+    const hasUnclosed = stack.length > 0;
+    for (const unclosed of stack) {
+        errors.push(`XML 标签未闭合: 缺少与 <${unclosed.tag}> 对应的 </${unclosed.tag}>`);
+    }
+
+    return {
+        hasCallTags,
+        blocks,
+        firstTagIndex,
+        errors,
+        hasUnclosed
+    };
+}
+
+/**
+ * 检测纯文本是否像“模型想调工具但未包裹 XML 调用块的裸 JSON / 伪标签”
  * @param {string} text
  * @param {string[]} knownToolNames
  * @returns {boolean}
@@ -215,7 +310,7 @@ function detectSuspectedUnformattedCall(text, knownToolNames) {
 }
 
 /**
- * 解析上游模型输出中的所有 `<tool_call>` XML 块
+ * 解析上游模型输出中的所有 `<bridge_call>`（及向后兼容 `<tool_call>`）XML 块
  * @param {string} rawText - 模型正文输出（不含 reasoning_content）
  * @param {string[]} [knownToolNames=[]] - 当前请求注册的工具名列表
  * @returns {{
@@ -233,14 +328,13 @@ export function parseXmlToolCalls(rawText, knownToolNames = []) {
     // 1. 思考块隔离
     const withoutThinking = stripThinkingBlocks(rawText);
 
-    // 2. 防抢答截断（移除 </tool_call> 后伪造的 <tool_result> 或多余复读）
+    // 2. 防抢答截断（移除闭合标签后伪造的 <bridge_result>/<tool_result> 或多余复读）
     const { text: cleanedText, truncated: truncatedFabrication } = truncateFabricatedToolOutput(withoutThinking);
 
-    const openMatches = cleanedText.match(/<tool_call\b[^>]*>/gi) || [];
-    const closeMatches = cleanedText.match(/<\/tool_call\s*>/gi) || [];
-    const hasToolCallTags = openMatches.length > 0 || closeMatches.length > 0;
+    const scan = scanCallBlocks(cleanedText);
+    const hasToolCallTags = scan.hasCallTags;
 
-    const malformedReasons = [];
+    const malformedReasons = [...scan.errors];
     const rawCalls = [];
 
     if (!hasToolCallTags) {
@@ -257,40 +351,25 @@ export function parseXmlToolCalls(rawText, knownToolNames = []) {
         };
     }
 
-    if (openMatches.length !== closeMatches.length) {
-        malformedReasons.push(
-            `XML 标签未正确配对: 检测到 ${openMatches.length} 个 <tool_call> 与 ${closeMatches.length} 个 </tool_call>`
-        );
-    }
-
-    // 匹配所有完整闭合的 <tool_call>...</tool_call>
-    const blockRegex = /<tool_call\b[^>]*>([\s\S]*?)<\/tool_call\s*>/gi;
-    let firstBlockIndex = -1;
-    let blockMatch;
-
-    while ((blockMatch = blockRegex.exec(cleanedText)) !== null) {
-        if (firstBlockIndex === -1) {
-            firstBlockIndex = blockMatch.index;
-        }
-        const parsedBody = parseSingleToolCallBody(blockMatch[1]);
+    for (const block of scan.blocks) {
+        const parsedBody = parseSingleToolCallBody(block.innerBody);
         if (parsedBody.ok) {
             rawCalls.push({
                 name: parsedBody.name,
                 rawParams: parsedBody.rawParams,
-                rawBlock: blockMatch[0]
+                rawBlock: block.rawBlock
             });
         } else {
             malformedReasons.push(...parsedBody.errors);
         }
     }
 
-    // 如果有 <tool_call> 但一个完整闭合块都没匹配到
+    // 如果有调用标签但一个完整闭合块都没匹配到
     if (rawCalls.length === 0 && malformedReasons.length === 0) {
-        malformedReasons.push('检测到 <tool_call> 标签但未能解析出有效工具调用');
+        malformedReasons.push('检测到 XML 工具调用标签但未能解析出有效工具调用');
     }
 
-    const firstOpenIdx = cleanedText.search(/<tool_call\b/i);
-    const cutIdx = firstBlockIndex !== -1 ? firstBlockIndex : (firstOpenIdx !== -1 ? firstOpenIdx : cleanedText.length);
+    const cutIdx = scan.firstTagIndex !== -1 ? scan.firstTagIndex : cleanedText.length;
     const leadingText = cleanedText.slice(0, cutIdx).trim();
 
     return {
@@ -313,7 +392,7 @@ export function parseXmlToolCalls(rawText, knownToolNames = []) {
 function getPotentialTagPrefixLength(buffer) {
     if (!buffer) return 0;
     const lower = buffer.toLowerCase();
-    const maxCheck = Math.min(lower.length, 16);
+    const maxCheck = Math.min(lower.length, MAX_STREAM_TRIGGER_PREFIX_LENGTH);
 
     for (let len = maxCheck; len >= 1; len--) {
         const suffix = lower.slice(lower.length - len);
@@ -336,8 +415,10 @@ function findEarliestTrigger(buffer) {
     let best = null;
 
     const candidates = [
-        { idx: lower.indexOf(TOOL_CALL_OPEN_TAG), type: 'tool_call' },
-        { idx: lower.indexOf(TOOL_RESULT_OPEN_TAG), type: 'tool_result' },
+        { idx: lower.indexOf(BRIDGE_CALL_OPEN_PREFIX), type: 'tool_call' },
+        { idx: lower.indexOf(LEGACY_CALL_OPEN_PREFIX), type: 'tool_call' },
+        { idx: lower.indexOf(BRIDGE_RESULT_OPEN_PREFIX), type: 'tool_result' },
+        { idx: lower.indexOf(LEGACY_RESULT_OPEN_PREFIX), type: 'tool_result' },
         { idx: lower.indexOf(THINK_OPEN_TAG), type: 'think' }
     ];
 
@@ -358,10 +439,10 @@ function findEarliestTrigger(buffer) {
 
 /**
  * 【流式防泄漏与防抢答状态机】
- * - 正文正常流式透传，末尾保留极短前缀窗口防止 `<tool_call>` 半截标签泄漏；
- * - 一旦检测到 `<tool_call` 起始，立即暂停向客户端推送正文并缓存后续所有分片；
+ * - 正文正常流式透传，末尾保留极短前缀窗口防止 `<bridge_call>` / `<tool_call>` 半截标签泄漏；
+ * - 一旦检测到 `<bridge_call` 或 `<tool_call` 起始，立即暂停向客户端推送正文并缓存后续所有分片；
  * - 一旦检测到内联 `<think>` / `<details type="reasoning">`，静默跳过，不把草稿里的标签当成工具调用；
- * - 待检测到 `</tool_call>` 闭合且后方出现疑似伪造 `<tool_result>` 或多余复读时，立即截断本轮并通知上游中止。
+ * - 待检测到完整闭合且后方出现疑似伪造 `<bridge_result>` / `<tool_result>` 或多余复读时，立即截断本轮并通知上游中止。
  *
  * @param {object} [options]
  * @param {{mode: string, name?: string}} [options.toolChoice] - 工具选择策略
@@ -404,18 +485,11 @@ export function createToolStreamFilter(options = {}) {
     };
 
     const checkAndTruncateAfterToolClose = () => {
-        const opens = (bufferedToolText.match(/<tool_call\b[^>]*>/gi) || []).length;
-        const closes = (bufferedToolText.match(/<\/tool_call\s*>/gi) || []).length;
-        if (closes === 0 || opens > closes) return;
+        const scan = scanCallBlocks(bufferedToolText);
+        if (scan.blocks.length === 0 || scan.hasUnclosed) return;
 
-        const closeRegex = /<\/tool_call\s*>/gi;
-        let lastCloseEnd = -1;
-        let m;
-        while ((m = closeRegex.exec(bufferedToolText)) !== null) {
-            lastCloseEnd = m.index + m[0].length;
-        }
-        if (lastCloseEnd === -1) return;
-
+        const lastBlock = scan.blocks[scan.blocks.length - 1];
+        const lastCloseEnd = lastBlock.end;
         const trailing = bufferedToolText.slice(lastCloseEnd);
         if (isFabricatedTrailingContent(trailing)) {
             bufferedToolText = bufferedToolText.slice(0, lastCloseEnd);
@@ -464,7 +538,7 @@ export function createToolStreamFilter(options = {}) {
             }
 
             if (trigger.type === 'tool_result') {
-                // 尚未调用工具就直接输出 <tool_result>，立即截断防抢答
+                // 尚未调用工具就直接输出伪造结果标签，立即截断防抢答
                 pending = '';
                 truncatedFabrication = true;
                 state = 'TRUNCATED';
@@ -518,7 +592,7 @@ export function createToolStreamFilter(options = {}) {
 
             if (state === 'HOLD_ALL') {
                 rawHoldText += chunk;
-                // HOLD_ALL 模式下也实时检测 </tool_call> 后伪造 <tool_result> 以便提前中止上游流
+                // HOLD_ALL 模式下也实时检测闭合后伪造结果以便提前中止上游流
                 const { text: cut, truncated } = truncateFabricatedToolOutput(stripThinkingBlocks(rawHoldText));
                 if (truncated) {
                     rawHoldText = cut;
@@ -567,7 +641,7 @@ export function createToolStreamFilter(options = {}) {
                     emittedText: '',
                     bufferedToolText: rawHoldText,
                     fullText: rawHoldText,
-                    hadToolCallCandidate: /<tool_call\b/i.test(rawHoldText),
+                    hadToolCallCandidate: ANY_CALL_OPEN_RE.test(rawHoldText),
                     truncatedFabrication
                 };
             }
@@ -581,7 +655,7 @@ export function createToolStreamFilter(options = {}) {
                 emittedText,
                 bufferedToolText,
                 fullText,
-                hadToolCallCandidate: bufferedToolText.length > 0 || /<tool_call\b/i.test(fullText),
+                hadToolCallCandidate: bufferedToolText.length > 0 || ANY_CALL_OPEN_RE.test(fullText),
                 truncatedFabrication
             };
         },

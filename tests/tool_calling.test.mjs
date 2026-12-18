@@ -690,9 +690,10 @@ test('6. Multi-turn serialization, raw code XML + jsonrepair, thinking isolation
         parallelToolCalls: true,
         processContent: async (c) => (typeof c === 'string' ? c : '')
     });
-    assert.ok(prompt.includes('<tool_call>\n<name>get_weather</name>\n<param name="city">Beijing</param>'));
-    assert.ok(prompt.includes('<tool_result tool_call_id="call_1" name="get_weather">'));
-    assert.ok(prompt.trim().endsWith('严禁自己编造 <tool_result>。'));
+    assert.ok(prompt.includes('<bridge_call>\n<name>get_weather</name>\n<bridge_param name="city">Beijing</bridge_param>'));
+    assert.ok(prompt.includes('<bridge_result tool_call_id="call_1" name="get_weather">'));
+    assert.ok(prompt.trim().endsWith('严禁自己编造 <bridge_result>。'));
+    assert.equal(/<\/?tool_(?:call|result)\b/i.test(prompt), false, '发射的提示词不得包含任何旧 <tool_call>/<tool_result> 标签');
 
     // Raw code + multiple tool calls + jsonrepair
     const rawXml = [
@@ -1231,13 +1232,15 @@ test('10. parseRequest preserves structured tool history when tools[] is absent,
     assert.equal(resHistory.data.toolContext, undefined, '无 tools[] 定义时不得额外创建 toolContext');
     const prompt = resHistory.data.prompt;
     // 完整保留并行调用结构、call_id 与名称关联、以及末尾全部 tool 消息与搜索结果原文
+    assert.ok(prompt.includes('<bridge_call>'));
     assert.ok(prompt.includes('<name>get_weather</name>'));
-    assert.ok(prompt.includes('<param name="city">新都</param>'));
+    assert.ok(prompt.includes('<bridge_param name="city">新都</bridge_param>'));
     assert.ok(prompt.includes('<name>get_news</name>'));
-    assert.ok(prompt.includes('<tool_result tool_call_id="call_w1" name="get_weather">'));
+    assert.ok(prompt.includes('<bridge_result tool_call_id="call_w1" name="get_weather">'));
     assert.ok(prompt.includes('新都-天气预报'));
-    assert.ok(prompt.includes('<tool_result tool_call_id="call_n2" name="get_news">'));
+    assert.ok(prompt.includes('<bridge_result tool_call_id="call_n2" name="get_news">'));
     assert.ok(prompt.includes('今日要闻'));
+    assert.equal(/<\/?tool_(?:call|result)\b/i.test(prompt), false, '无 tools[] 历史序列化也不得发射旧 <tool_call>/<tool_result>');
     assert.ok(prompt.indexOf('call_w1') < prompt.indexOf('call_n2'), '应保持并行调用与结果顺序');
     // 严禁生成空 AI: 行、错误归类为 AI: [...] 或 [object Object]
     assert.equal(/(?:^|\n)AI:\s*(?:\n|$)/.test(prompt), false, '不得生成空 AI: 行');
@@ -1255,7 +1258,7 @@ test('10. parseRequest preserves structured tool history when tools[] is absent,
     assert.equal(resLegacy.success, true);
     assert.equal(resLegacy.data.toolContext, undefined);
     assert.ok(resLegacy.data.prompt.includes('<name>lookup_price</name>'));
-    assert.ok(resLegacy.data.prompt.includes('<tool_result name="lookup_price">'));
+    assert.ok(resLegacy.data.prompt.includes('<bridge_result name="lookup_price">'));
     assert.ok(resLegacy.data.prompt.includes('{"price":99}'));
     assert.equal(resLegacy.data.prompt.includes('[object Object]'), false);
     assert.ok(resLegacy.data.prompt.includes('=== 当前输入 ===\nUser: 总结一下'));
@@ -1287,7 +1290,8 @@ test('11. Tool-calling prompt forbids native web tools across modes and converts
     // 验证 system prompt / tail reminder / silent retry 均携带禁止网页平台内置工具约束
     const sysPrompt = buildToolSystemPrompt(normalized.tools, { mode: 'auto' }, true);
     assert.ok(sysPrompt.includes('禁止使用网页平台内置搜索'));
-    assert.ok(sysPrompt.includes('严禁自行执行或编造 <tool_result>'));
+    assert.ok(sysPrompt.includes('严禁自行执行或编造 <bridge_result>'));
+    assert.equal(/<\/?tool_(?:call|result)\b/i.test(sysPrompt), false);
 
     for (const choice of [
         { mode: 'auto' },
@@ -1345,7 +1349,8 @@ test('12. Bilingual XML protocol & nativeToolAttempted silent retry recovery (au
     const sysPrompt = buildToolSystemPrompt(normalized.tools, { mode: 'auto' }, true);
     assert.ok(sysPrompt.includes('This is a text-only XML tool bridge.'));
     assert.ok(sysPrompt.includes('qingyan-context'));
-    assert.ok(sysPrompt.includes('Declared tools can ONLY be invoked by emitting XML'));
+    assert.ok(sysPrompt.includes('Declared tools can ONLY be invoked by emitting <bridge_call> XML blocks in the final answer.'));
+    assert.equal(/<\/?tool_(?:call|result)\b/i.test(sysPrompt), false);
 
     for (const choice of [
         { mode: 'auto' },
@@ -1582,4 +1587,217 @@ test('12. Bilingual XML protocol & nativeToolAttempted silent retry recovery (au
     assert.equal(fakeResultDisabled.mode, 'error');
     assert.equal(fakeResultDisabled.path, 'degraded_empty_failed');
     assert.equal(fakeResultDisabled.content, null);
+});
+
+// =========================================================================
+// 13. Bridge XML protocol emission (<bridge_call>/<bridge_param>/<bridge_result>)
+//     & strict dual-protocol parsing / streaming anti-leakage compatibility
+// =========================================================================
+test('13. Bridge XML protocol emission (zero legacy literals) & dual-protocol strict parsing, slicing, and JSON/SSE E2E', async () => {
+    const norm = normalizeToolDefinitions({ tools: SAMPLE_TOOLS, tool_choice: 'auto', parallel_tool_calls: true });
+    assert.equal(norm.valid, true);
+    const knownNames = norm.tools.map(t => t.name);
+
+    // 13a. 发射端零旧标签字面量（系统指令、四种 tool_choice 尾部锚定、历史序列化、静默纠错含旧标签规范化）
+    for (const choice of [
+        { mode: 'auto' },
+        { mode: 'none' },
+        { mode: 'required' },
+        { mode: 'specific', name: 'get_weather' }
+    ]) {
+        const sys = buildToolSystemPrompt(norm.tools, choice, true);
+        const tail = buildTailReminder(choice);
+        assert.equal(/<\/?tool_(?:call|result)\b/i.test(sys), false, `system prompt (${choice.mode}) 不得含旧协议标签`);
+        assert.equal(/<\/?tool_(?:call|result)\b/i.test(tail), false, `tail reminder (${choice.mode}) 不得含旧协议标签`);
+        assert.ok(sys.includes('<bridge_call>'), `system prompt (${choice.mode}) 必须发射 <bridge_call>`);
+        assert.ok(sys.includes('<bridge_param'), `system prompt (${choice.mode}) 必须发射 <bridge_param>`);
+    }
+
+    const retryNorm = buildSilentRetryPrompt({
+        basePrompt: 'BASE_SAFE_PROMPT',
+        previousOutput: '<tool_call><name>get_weather</name><param name="city">Beijing</param></tool_call><tool_result>fake</tool_result>',
+        failureReasons: ['未闭合 <tool_call> 且含 <tool_result>'],
+        toolChoice: { mode: 'required' },
+        nativeToolAttempted: true
+    });
+    assert.equal(/<\/?tool_(?:call|result)\b/i.test(retryNorm), false, '静默纠错提示词必须规范化旧标签，不得重注入 <tool_call>/<tool_result>');
+    assert.ok(retryNorm.includes('<bridge_call>'));
+    assert.ok(retryNorm.includes('<bridge_param name="city">Beijing</bridge_param>'));
+
+    // 用户原始代码中的 <tool_call> 绝不被无差别篡改
+    const userCode = 'const demo = "<tool_call><name>keep_user_code</name></tool_call>";';
+    const userPrompt = await buildToolConversationPrompt([
+        { role: 'user', content: userCode }
+    ], {
+        tools: norm.tools,
+        toolChoice: { mode: 'auto' },
+        parallelToolCalls: true,
+        processContent: async (c) => (typeof c === 'string' ? c : '')
+    });
+    assert.ok(userPrompt.includes(userCode), '用户原始消息内容中的代码绝不得被篡改');
+
+    // 13b. 新旧协议块连续出现 + 混合参数标签（bridge_param 与 param）均按顺序合法解析
+    const mixedOutput = [
+        '先执行两步：',
+        '<bridge_call>',
+        '<name>write_file</name>',
+        '<bridge_param name="path">src/a.js</bridge_param>',
+        '<param name="content">const x = "hi";</param>',
+        '<bridge_param name="overwrite">true</bridge_param>',
+        '<bridge_param name="tags">["x", "y",]</bridge_param>',
+        '</bridge_call>',
+        '<tool_call>',
+        '<name>get_weather</name>',
+        '<bridge_param name="city">Chengdu</bridge_param>',
+        '</tool_call>',
+        '<bridge_result name="get_weather">{"temp":20}</bridge_result>'
+    ].join('\n');
+    const parsedMixed = parseXmlToolCalls(mixedOutput, knownNames);
+    assert.equal(parsedMixed.malformed, false);
+    assert.equal(parsedMixed.truncatedFabrication, true);
+    assert.equal(parsedMixed.leadingText, '先执行两步：');
+    assert.equal(parsedMixed.rawCalls.length, 2);
+    assert.equal(parsedMixed.rawCalls[0].name, 'write_file');
+    assert.equal(parsedMixed.rawCalls[1].name, 'get_weather');
+    const validatedMixed = validateToolCalls(parsedMixed.rawCalls, norm.tools, { fromXml: true });
+    assert.equal(validatedMixed.valid, true);
+    assert.deepEqual(JSON.parse(validatedMixed.toolCalls[0].function.arguments), {
+        path: 'src/a.js',
+        content: 'const x = "hi";',
+        overwrite: true,
+        tags: ['x', 'y']
+    });
+    assert.deepEqual(JSON.parse(validatedMixed.toolCalls[1].function.arguments), { city: 'Chengdu' });
+
+    // 13c. 跨协议错配闭合、嵌套/交错标签、参数错配闭合必须严格判 malformed
+    const badCases = [
+        '<bridge_call><name>get_weather</name><bridge_param name="city">Beijing</bridge_param></tool_call>',
+        '<tool_call><name>get_weather</name><param name="city">Beijing</param></bridge_call>',
+        '<bridge_call><name>get_weather</name><bridge_param name="city">Beijing</param></bridge_call>',
+        '<bridge_call><name>get_weather</name><param name="city">Beijing</bridge_param></bridge_call>',
+        '<bridge_call><tool_call><name>get_weather</name><param name="city">Beijing</param></bridge_call></tool_call>',
+        '<bridge_call><name>get_weather</name><bridge_param name="city">Beijing</bridge_param>'
+    ];
+    for (const bad of badCases) {
+        const resBad = parseXmlToolCalls(bad, knownNames);
+        assert.equal(resBad.malformed, true, `非法 XML 必须判 malformed: ${bad}`);
+    }
+
+    // 13d. 原文来源一致性校验支持 <bridge_call> 与 <bridge_param>
+    const rawBridge = '前面有 true 和 false\n<bridge_call><name>get_weather</name><bridge_param name="city">Beijing</bridge_param></bridge_call>';
+    const provOk = verifyCleanedCallsAgainstRawOutput(
+        [{ function: { name: 'get_weather', arguments: '{"city":"Beijing"}' } }],
+        rawBridge
+    );
+    assert.equal(provOk.valid, true);
+    const provTampered = verifyCleanedCallsAgainstRawOutput(
+        [{ function: { name: 'get_weather', arguments: '{"city":"Shanghai"}' } }],
+        rawBridge
+    );
+    assert.equal(provTampered.valid, false);
+
+    // 13e. 流式状态机任意 1/2/3 字符切片（覆盖新旧调用/结果标签与 HOLD_ALL）零泄漏且准确截断伪造结果
+    for (const step of [1, 2, 3]) {
+        for (const [callTag, paramTag, resTag] of [
+            ['bridge_call', 'bridge_param', 'bridge_result'],
+            ['tool_call', 'param', 'tool_result']
+        ]) {
+            const emitted = [];
+            let abortReason = null;
+            const flt = createToolStreamFilter({
+                toolChoice: { mode: 'auto' },
+                onTextDelta: (c) => emitted.push(c),
+                onAbortStream: (r) => { abortReason = r; }
+            });
+            const streamText = `开始查询：<${callTag}><name>get_weather</name><${paramTag} name="city">Chengdu</${paramTag}></${callTag}><${resTag}>fake</${resTag}>`;
+            for (let i = 0; i < streamText.length; i += step) {
+                flt.push(streamText.slice(i, i + step));
+            }
+            const summary = flt.finish();
+            assert.equal(emitted.join(''), '开始查询：', `step=${step} tag=${callTag} 不得泄漏 XML 标签`);
+            assert.equal(abortReason, 'fabricated_tool_result');
+            assert.equal(summary.truncatedFabrication, true);
+            assert.equal(summary.hadToolCallCandidate, true);
+            assert.equal(summary.bufferedToolText.includes(`<${resTag}>`), false);
+        }
+    }
+
+    // HOLD_ALL 模式支持 <bridge_call> 与 <bridge_result> 实时截断
+    let holdAbort = null;
+    const holdFilter = createToolStreamFilter({
+        toolChoice: { mode: 'required' },
+        onAbortStream: (r) => { holdAbort = r; }
+    });
+    const holdStr = '<bridge_call><name>get_weather</name><bridge_param name="city">Xi\'an</bridge_param></bridge_call><bridge_result>fake</bridge_result>';
+    for (let i = 0; i < holdStr.length; i += 2) holdFilter.push(holdStr.slice(i, i + 2));
+    const holdSum = holdFilter.finish();
+    assert.equal(holdAbort, 'fabricated_tool_result');
+    assert.equal(holdSum.hadToolCallCandidate, true);
+    assert.equal(holdSum.truncatedFabrication, true);
+    assert.equal(holdSum.fullText.includes('<bridge_result>'), false);
+
+    // 13f. Router + Queue 端到端 JSON & SSE：模型输出 <bridge_call>+<bridge_param>，客户端拿到标准 OpenAI tool_calls 且零标签泄漏
+    for (const streamFlag of [false, true]) {
+        const qm = createQueueManager(
+            { maxConcurrent: 1, queueBuffer: 2, keepaliveMode: 'comment' },
+            {
+                initBrowser: async () => ({ poolManager: {} }),
+                config: { server: { imageMarkdown: false }, tool_calling: normalizeToolCallingConfig(undefined, {}) },
+                generate: async (_ctx, prompt) => {
+                    assert.equal(/<\/?tool_(?:call|result)\b/i.test(prompt), false, '发往上游的 prompt 严禁出现旧协议标签');
+                    return {
+                        text: '准备查询：<bridge_call>\n<name>get_weather</name>\n<bridge_param name="city">Chengdu</bridge_param>\n</bridge_call>'
+                    };
+                }
+            }
+        );
+        const router = createOpenAIRouter({
+            backendName: 'pool',
+            getModels: () => ({ data: [{ id: 'glm-5.4-thinking' }] }),
+            getImagePolicy: () => 'forbidden',
+            getModelType: () => 'text',
+            tempDir: process.cwd(),
+            imageLimit: 5,
+            queueManager: qm,
+            config: { tool_calling: normalizeToolCallingConfig(undefined, {}) }
+        });
+        const req = new EventEmitter();
+        req.method = 'POST';
+        req[Symbol.asyncIterator] = async function* () {
+            yield Buffer.from(JSON.stringify({
+                model: 'glm-5.4-thinking',
+                stream: streamFlag,
+                messages: [{ role: 'user', content: '查成都天气' }],
+                tools: SAMPLE_TOOLS
+            }));
+        };
+        const res = createMockRes();
+        await router(req, res, '/chat/completions', new URL('http://localhost/v1/chat/completions'));
+        const deadline = Date.now() + 2000;
+        while (!res.writableEnded && Date.now() < deadline) await new Promise(r => setTimeout(r, 15));
+
+        if (!streamFlag) {
+            const json = JSON.parse(res.body);
+            assert.equal(json.choices[0].finish_reason, 'tool_calls');
+            assert.equal(json.choices[0].message.content, '准备查询：');
+            assert.equal(json.choices[0].message.tool_calls[0].function.name, 'get_weather');
+            assert.equal(json.choices[0].message.tool_calls[0].function.arguments, '{"city":"Chengdu"}');
+        } else {
+            const events = parseSseEvents(res.body);
+            assert.equal(events[events.length - 1], '[DONE]');
+            assert.equal(events[events.length - 2].choices[0].finish_reason, 'tool_calls');
+            const textOut = events
+                .filter(e => typeof e === 'object' && e.choices?.[0]?.delta?.content)
+                .map(e => e.choices[0].delta.content)
+                .join('');
+            assert.equal(textOut, '准备查询：');
+            assert.equal(res.body.includes('<bridge_call'), false, 'SSE 不得泄漏 <bridge_call>');
+            const argsOut = events
+                .filter(e => typeof e === 'object' && Array.isArray(e.choices?.[0]?.delta?.tool_calls))
+                .flatMap(e => e.choices[0].delta.tool_calls)
+                .map(tc => tc.function?.arguments || '')
+                .join('');
+            assert.equal(argsOut, '{"city":"Chengdu"}');
+        }
+    }
 });

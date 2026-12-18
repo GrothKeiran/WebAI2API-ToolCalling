@@ -17,6 +17,20 @@ export {
 } from './schema.js';
 
 export {
+    BRIDGE_CALL_TAG,
+    BRIDGE_RESULT_TAG,
+    BRIDGE_PARAM_TAG,
+    LEGACY_CALL_TAG,
+    LEGACY_RESULT_TAG,
+    LEGACY_PARAM_TAG,
+    CALL_TAG_NAMES,
+    RESULT_TAG_NAMES,
+    PARAM_TAG_NAMES,
+    STREAM_TRIGGER_PREFIXES,
+    normalizeLegacyProtocolText
+} from './xmlProtocol.js';
+
+export {
     stripThinkingBlocks,
     isFabricatedTrailingContent,
     truncateFabricatedToolOutput,
