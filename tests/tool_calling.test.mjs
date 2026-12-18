@@ -1333,3 +1333,214 @@ test('11. Tool-calling prompt forbids native web tools across modes and converts
     assert.equal(pipelineRes.toolCalls[0].function.name, 'get_weather');
     assert.deepEqual(JSON.parse(pipelineRes.toolCalls[0].function.arguments), { city: '成都', unit: 'celsius' });
 });
+
+// =========================================================================
+// 12. Bilingual anti-native-MCP prompt & nativeToolAttempted silent retry recovery
+// =========================================================================
+test('12. Bilingual XML protocol & nativeToolAttempted silent retry recovery (auto/none/empty/exhausted + JSON/SSE E2E)', async () => {
+    const normalized = normalizeToolDefinitions({ tools: SAMPLE_TOOLS, tool_choice: 'auto', parallel_tool_calls: true });
+    assert.equal(normalized.valid, true);
+
+    // 12a. 双语协议与尾部锚定均明确禁止平台原生 MCP 与 qingyan-context
+    const sysPrompt = buildToolSystemPrompt(normalized.tools, { mode: 'auto' }, true);
+    assert.ok(sysPrompt.includes('This is a text-only XML tool bridge.'));
+    assert.ok(sysPrompt.includes('qingyan-context'));
+    assert.ok(sysPrompt.includes('Declared tools can ONLY be invoked by emitting XML'));
+
+    for (const choice of [
+        { mode: 'auto' },
+        { mode: 'none' },
+        { mode: 'required' },
+        { mode: 'specific', name: 'get_weather' }
+    ]) {
+        const tail = buildTailReminder(choice);
+        assert.ok(tail.includes('qingyan-context'), `tail (${choice.mode}) 必须明确禁止 qingyan-context`);
+        assert.ok(tail.includes('Never invoke platform-native functions, tools, MCP'), `tail (${choice.mode}) 必须包含英文禁止指令`);
+    }
+
+    // 12b. 核心实盘等价用例：tool_choice=auto 下，首次误调原生 MCP 只输出 8 字过渡话 -> 触发 1 次静默纠错并成功转 tool_calls（绝不走小模型猜参数）
+    let retryCalls = 0;
+    let capturedRetryPrompt = '';
+    let cleanerFetchCalls = 0;
+    const liveEquiv = await runToolCallingPipeline({
+        initialResult: {
+            text: '用命令行来查找这个文件：',
+            reasoning: 'I made a mistake and called qingyan-context',
+            nativeToolAttempted: true
+        },
+        toolContext: { ...normalized, prompt: 'BASE_PROMPT' },
+        toolConfig: {
+            force_disable_web_tools: true,
+            fallback_cleaner: { enabled: true, base_url: 'http://127.0.0.1:9', api_key: 'k', model: 'm', timeout_ms: 1000 },
+            silent_retry: { enabled: true, max_retries: 1 }
+        },
+        fetchImpl: async () => {
+            cleanerFetchCalls += 1;
+            throw new Error('should_not_call_cleaner_for_native_miscall');
+        },
+        retryGenerate: async (retryPrompt) => {
+            retryCalls += 1;
+            capturedRetryPrompt = retryPrompt;
+            return {
+                text: '<tool_call>\n<name>get_weather</name>\n<param name="city">Beijing</param>\n</tool_call>'
+            };
+        }
+    });
+    assert.equal(retryCalls, 1, '原生误调无合法 XML 时必须触发 1 次静默重试');
+    assert.equal(cleanerFetchCalls, 0, '原生误调不应交由小模型凭空推测参数');
+    assert.equal(liveEquiv.mode, 'tool_calls');
+    assert.equal(liveEquiv.path, 'silent_retry_1_ok');
+    assert.equal(liveEquiv.content, null, '重试成功不得泄漏首次过渡正文');
+    assert.equal(liveEquiv.toolCalls[0].function.name, 'get_weather');
+    assert.deepEqual(JSON.parse(liveEquiv.toolCalls[0].function.arguments), { city: 'Beijing' });
+    assert.ok(capturedRetryPrompt.includes('qingyan-context'), '纠错提示必须明确禁用 qingyan-context');
+    assert.equal(capturedRetryPrompt.includes('I made a mistake'), false, '纠错提示绝不得注入模型思考内容');
+
+    // 12c. 原生误调信号为 true 但正文已包含合法 XML -> 直接返回 tool_calls，不重复生成
+    let redundantRetry = 0;
+    const alreadyValidXml = await runToolCallingPipeline({
+        initialResult: {
+            text: '<tool_call><name>get_weather</name><param name="city">Shanghai</param></tool_call>',
+            nativeToolAttempted: true
+        },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: normalizeToolCallingConfig(undefined, {}),
+        retryGenerate: async () => { redundantRetry += 1; return { text: 'unexpected' }; }
+    });
+    assert.equal(redundantRetry, 0);
+    assert.equal(alreadyValidXml.mode, 'tool_calls');
+    assert.equal(alreadyValidXml.path, 'fast_path_ok');
+
+    // 12d. 普通短文本且无原生信号（auto） -> 保持 fast_path_plain_text，不误触发纠错
+    let plainRetry = 0;
+    const normalShort = await runToolCallingPipeline({
+        initialResult: { text: '好的，收到。' },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: normalizeToolCallingConfig(undefined, {}),
+        retryGenerate: async () => { plainRetry += 1; return { text: 'unexpected' }; }
+    });
+    assert.equal(plainRetry, 0);
+    assert.equal(normalShort.mode, 'plain_text');
+    assert.equal(normalShort.path, 'fast_path_plain_text');
+
+    // 12e. tool_choice=none 即使有 nativeToolAttempted 也禁止工具纠错
+    let noneRetry = 0;
+    const noneRes = await runToolCallingPipeline({
+        initialResult: { text: '纯文本回答', nativeToolAttempted: true },
+        toolContext: { ...normalized, toolChoice: { mode: 'none' }, prompt: 'BASE' },
+        toolConfig: normalizeToolCallingConfig(undefined, {}),
+        retryGenerate: async () => { noneRetry += 1; return { text: 'unexpected' }; }
+    });
+    assert.equal(noneRetry, 0);
+    assert.equal(noneRes.mode, 'plain_text');
+    assert.equal(noneRes.path, 'tool_choice_none_plain_text');
+
+    // 12f. 空正文 + nativeToolAttempted：重试成功返回 tool_calls；重试耗尽且无有效正文返回 mode='error'
+    let emptyRetryCount = 0;
+    const emptyRecovered = await runToolCallingPipeline({
+        initialResult: { text: '', nativeToolAttempted: true },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: { silent_retry: { enabled: true, max_retries: 1 }, fallback_cleaner: { enabled: false } },
+        retryGenerate: async () => {
+            emptyRetryCount += 1;
+            return { text: '<tool_call><name>get_weather</name><param name="city">Shenzhen</param></tool_call>' };
+        }
+    });
+    assert.equal(emptyRetryCount, 1);
+    assert.equal(emptyRecovered.mode, 'tool_calls');
+    assert.equal(emptyRecovered.path, 'silent_retry_1_ok');
+
+    const emptyExhausted = await runToolCallingPipeline({
+        initialResult: { text: '', nativeToolAttempted: true },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: { silent_retry: { enabled: true, max_retries: 1 }, fallback_cleaner: { enabled: false } },
+        retryGenerate: async () => ({ text: '', nativeToolAttempted: true })
+    });
+    assert.equal(emptyExhausted.mode, 'error');
+    assert.equal(emptyExhausted.path, 'degraded_empty_failed');
+
+    // 12g. 非空正文重试耗尽：降级透传首次安全正文，绝不泄漏临时纠错 Prompt
+    const exhaustedText = await runToolCallingPipeline({
+        initialResult: { text: '首次过渡回复', nativeToolAttempted: true },
+        toolContext: { ...normalized, prompt: 'BASE' },
+        toolConfig: { silent_retry: { enabled: true, max_retries: 1 }, fallback_cleaner: { enabled: false } },
+        retryGenerate: async () => ({ text: '二次仍未输出 XML', nativeToolAttempted: true })
+    });
+    assert.equal(exhaustedText.mode, 'plain_text');
+    assert.equal(exhaustedText.path, 'degraded_plain_text');
+    assert.equal(exhaustedText.content, '首次过渡回复');
+    assert.equal(exhaustedText.content.includes('格式纠错指令'), false);
+
+    // 12h. Router + Queue JSON 与 SSE 端到端一致性：首次返回 nativeToolAttempted + 短正文，队列重试返回合法 XML
+    for (const streamFlag of [false, true]) {
+        let genAttempt = 0;
+        const observedMetas = [];
+        const qm = createQueueManager(
+            { maxConcurrent: 1, queueBuffer: 2, keepaliveMode: 'comment' },
+            {
+                initBrowser: async () => ({ poolManager: {} }),
+                config: { server: { imageMarkdown: false }, tool_calling: normalizeToolCallingConfig(undefined, {}) },
+                generate: async (_ctx, _prompt, _paths, _modelId, meta) => {
+                    genAttempt += 1;
+                    observedMetas.push(meta);
+                    if (genAttempt === 1) {
+                        return { text: '用命令行来查找这个文件：', nativeToolAttempted: true };
+                    }
+                    return { text: '<tool_call><name>get_weather</name><param name="city">Chengdu</param></tool_call>' };
+                }
+            }
+        );
+        const router = createOpenAIRouter({
+            backendName: 'pool',
+            getModels: () => ({ data: [{ id: 'glm-5.4' }] }),
+            getImagePolicy: () => 'forbidden',
+            getModelType: () => 'text',
+            tempDir: process.cwd(),
+            imageLimit: 5,
+            queueManager: qm,
+            config: { tool_calling: normalizeToolCallingConfig(undefined, {}) }
+        });
+
+        const req = new EventEmitter();
+        req.method = 'POST';
+        req[Symbol.asyncIterator] = async function* () {
+            yield Buffer.from(JSON.stringify({
+                model: 'glm-5.4',
+                stream: streamFlag,
+                messages: [{ role: 'user', content: '查成都天气' }],
+                tools: SAMPLE_TOOLS
+            }));
+        };
+        const res = createMockRes();
+        await router(req, res, '/chat/completions', new URL('http://localhost/v1/chat/completions'));
+        const deadline = Date.now() + 2000;
+        while (!res.writableEnded && Date.now() < deadline) await new Promise(r => setTimeout(r, 15));
+
+        assert.equal(genAttempt, 2, `stream=${streamFlag}: 应自动静默重试 1 次`);
+        assert.equal(observedMetas[0].allowNativeToolRecovery, true);
+        assert.equal(observedMetas[1].allowNativeToolRecovery, true);
+
+        if (!streamFlag) {
+            const json = JSON.parse(res.body);
+            assert.equal(json.choices[0].finish_reason, 'tool_calls');
+            assert.equal(json.choices[0].message.content, null);
+            assert.equal(json.choices[0].message.tool_calls[0].function.name, 'get_weather');
+            assert.equal(json.choices[0].message.tool_calls[0].function.arguments, '{"city":"Chengdu"}');
+        } else {
+            const events = parseSseEvents(res.body);
+            assert.equal(events[events.length - 1], '[DONE]');
+            assert.equal(events[events.length - 2].choices[0].finish_reason, 'tool_calls');
+            const leakedContent = events
+                .filter(e => typeof e === 'object' && e.choices?.[0]?.delta?.content)
+                .map(e => e.choices[0].delta.content)
+                .join('');
+            assert.equal(leakedContent, '', 'SSE 模式也不得泄漏首次过渡正文');
+            const argsCombined = events
+                .filter(e => typeof e === 'object' && Array.isArray(e.choices?.[0]?.delta?.tool_calls))
+                .flatMap(e => e.choices[0].delta.tool_calls)
+                .map(tc => tc.function?.arguments || '')
+                .join('');
+            assert.equal(argsCombined, '{"city":"Chengdu"}');
+        }
+    }
+});

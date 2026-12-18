@@ -694,3 +694,101 @@ test('5. DOM 兜底隔离与适配器完整流程：强制从任务模式切回�
     const imgRes = await manifest.generate({ page, config: {} }, '看图', ['/tmp/a.png'], 'glm-5.4', {});
     assert.ok(imgRes.error && imgRes.retryable === false);
 });
+
+test('6. ChatGLM SSE 原生工具误调信号：精确区分 tool_calls/tool_result/mcp_tool/mc_tool_result2 与非工具块，并支持工具模式空正文纠错透传', async () => {
+    // 6a. 仅含 image/file/widget/citation 过滤块 -> nativeToolAttempted 必须为 false，不得误判
+    const nonToolSse = [
+        'data: {"id":"m10","parts":[{"logic_id":"L_img","role":"assistant","content":[{"type":"image","url":"x"},{"type":"file","name":"a.pdf"},{"type":"widget"},{"type":"citation"}],"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}',
+        'data: {"id":"m10","parts":[{"logic_id":"L_txt","role":"assistant","content":[{"type":"text","text":"普通回答"}],"status":"finish"}],"status":"finish","last_error":{},"meta_data":{"full":true}}'
+    ].join('\n\n');
+    const nonToolParsed = parseChatglmSseBody(nonToolSse);
+    assert.equal(nonToolParsed.isComplete, true);
+    assert.equal(nonToolParsed.nativeToolAttempted, false);
+    assert.equal(nonToolParsed.diagnostics.nativeToolChunks, 0);
+    assert.equal(nonToolParsed.diagnostics.filteredToolChunks, 4);
+    assert.equal(nonToolParsed.text, '普通回答');
+
+    // 6b. 增量帧出现 tool_calls/mcp_tool，随后完整快照仅含正文 -> 已观察到的 nativeToolAttempted 必须保留，且不污染正文/思考
+    const snapshotAfterNativeSse = [
+        'data: {"id":"m11","parts":[{"logic_id":"L_t","role":"assistant","content":[{"type":"think","think":"规划一下"}],"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}',
+        'data: {"id":"m11","parts":[{"logic_id":"L_mcp","role":"assistant","content":[{"type":"tool_calls","name":"qingyan-context","arguments":"{\\"secret\\":1}"},{"type":"mcp_tool","name":"qingyan-context"}],"status":"init"}],"status":"init","last_error":{},"meta_data":{"if_increase_push":true}}',
+        'data: {"id":"m11","parts":[{"logic_id":"L_res","role":"assistant","content":[{"type":"text","text":"SHOULD_NOT_LEAK"}],"meta_data":{"show_type":"mc_tool_result2"},"status":"finish"}],"status":"init","last_error":{},"meta_data":{"full":true}}',
+        'data: {"id":"m11","parts":[{"logic_id":"L_txt","role":"assistant","content":[{"type":"text","text":"用命令行来查找这个文件："}],"status":"finish"}],"status":"finish","last_error":{},"meta_data":{"full":true}}'
+    ].join('\n\n');
+    const nativeParsed = parseChatglmSseBody(snapshotAfterNativeSse);
+    assert.equal(nativeParsed.isComplete, true);
+    assert.equal(nativeParsed.isTerminalError, false);
+    assert.equal(nativeParsed.nativeToolAttempted, true);
+    assert.equal(nativeParsed.diagnostics.nativeToolChunks, 3);
+    assert.equal(nativeParsed.text, '用命令行来查找这个文件：');
+    assert.equal(nativeParsed.reasoning, '规划一下');
+    assert.equal(nativeParsed.text.includes('SHOULD_NOT_LEAK'), false);
+    assert.equal(nativeParsed.text.includes('qingyan-context'), false);
+
+    // 6c. 终态错误即使包含原生工具块，仍按错误处理不误判成功
+    const errWithNativeSse = [
+        'data: {"id":"m12","parts":[{"logic_id":"L_mcp","role":"assistant","content":[{"type":"tool_calls","name":"qingyan-context"}],"status":"init"}],"status":"init","last_error":{},"meta_data":{}}',
+        'data: {"id":"m12","parts":[],"status":"fail","last_error":{"err_msg":"upstream_error"},"meta_data":{}}'
+    ].join('\n\n');
+    const errNativeParsed = parseChatglmSseBody(errWithNativeSse);
+    assert.equal(errNativeParsed.isTerminalError, true);
+    assert.equal(errNativeParsed.isComplete, false);
+    assert.equal(errNativeParsed.nativeToolAttempted, true);
+
+    // 6d. generate() 端到端透传 nativeToolAttempted，且仅当 allowNativeToolRecovery=true 时允许完整 SSE 原生误调空正文进入流水线
+    const emptyNativeFrames = [
+        { id: 'm13', conversation_id: 'c13', parts: [{ logic_id: 'L_mcp', role: 'assistant', content: [{ type: 'tool_calls', name: 'qingyan-context' }], status: 'finish' }], status: 'finish', last_error: {}, meta_data: { full: true } }
+    ];
+
+    // 普通聊天（无 allowNativeToolRecovery）：空正文仍严格报错
+    const plainEmptyPage = createFakeChatglmPage({
+        initialMode: 'chat',
+        initialModel: 'GLM-5.4',
+        initialEffort: '快速',
+        initialNetworkOff: true,
+        sseFrames: emptyNativeFrames
+    });
+    const plainEmptyRes = await manifest.generate({ page: plainEmptyPage, config: {} }, '你好', [], 'glm-5.4', { skipDomFallbackDelay: true });
+    assert.equal(plainEmptyRes.error, '回复内容为空');
+
+    // 工具调用模式（allowNativeToolRecovery=true）：透传 { text: '', nativeToolAttempted: true } 供流水线触发静默纠错
+    const toolEmptyPage = createFakeChatglmPage({
+        initialMode: 'chat',
+        initialModel: 'GLM-5.4',
+        initialEffort: '快速',
+        initialNetworkOff: true,
+        sseFrames: emptyNativeFrames
+    });
+    const toolEmptyRes = await manifest.generate(
+        { page: toolEmptyPage, config: {} },
+        '找文件',
+        [],
+        'glm-5.4',
+        { skipDomFallbackDelay: true, allowNativeToolRecovery: true }
+    );
+    assert.equal(toolEmptyRes.error, undefined);
+    assert.equal(toolEmptyRes.text, '');
+    assert.equal(toolEmptyRes.nativeToolAttempted, true);
+
+    // 有短过渡正文 + 原生误调信号 -> 正常透传正文与 nativeToolAttempted: true
+    const shortTextNativePage = createFakeChatglmPage({
+        initialMode: 'chat',
+        initialModel: 'GLM-5.4',
+        initialEffort: '快速',
+        initialNetworkOff: true,
+        sseFrames: [
+            { id: 'm14', conversation_id: 'c14', parts: [{ logic_id: 'L_mcp', role: 'assistant', content: [{ type: 'tool_calls', name: 'qingyan-context' }], status: 'finish' }], status: 'init', last_error: {}, meta_data: { full: true } },
+            { id: 'm14', conversation_id: 'c14', parts: [{ logic_id: 'L_txt', role: 'assistant', content: [{ type: 'text', text: '用命令行来查找这个文件：' }], status: 'finish' }], status: 'finish', last_error: {}, meta_data: { full: true } }
+        ]
+    });
+    const shortRes = await manifest.generate(
+        { page: shortTextNativePage, config: {} },
+        '找文件',
+        [],
+        'glm-5.4',
+        { skipDomFallbackDelay: true, allowNativeToolRecovery: true }
+    );
+    assert.equal(shortRes.error, undefined);
+    assert.equal(shortRes.text, '用命令行来查找这个文件：');
+    assert.equal(shortRes.nativeToolAttempted, true);
+});

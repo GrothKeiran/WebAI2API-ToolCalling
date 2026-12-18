@@ -7,9 +7,15 @@
  * - 识别 `last_error.{intervene_text,err_msg,error_code}`、外层 `status: "error"|"fail"|"intervene"` 与分片 `status: "intervene"|"error"`，防止半截流或错误流误判成功。
  */
 
-const IGNORED_CONTENT_TYPES = new Set([
+const NATIVE_TOOL_CONTENT_TYPES = new Set([
     'tool_calls',
     'tool_result',
+    'mcp_tool',
+    'mc_tool_result2'
+]);
+
+const IGNORED_CONTENT_TYPES = new Set([
+    ...NATIVE_TOOL_CONTENT_TYPES,
     'image',
     'file',
     'dir',
@@ -18,8 +24,7 @@ const IGNORED_CONTENT_TYPES = new Set([
     'browser_result',
     'quote_result',
     'search_result',
-    'citation',
-    'mcp_tool'
+    'citation'
 ]);
 
 const TERMINAL_ERROR_STATUSES = new Set([
@@ -53,6 +58,7 @@ export function createChatglmSseState() {
         dataEventCount: 0,
         textChunkCount: 0,
         thinkChunkCount: 0,
+        nativeToolChunks: 0,
         filteredToolChunks: 0,
         unknownTypeChunks: 0
     };
@@ -162,8 +168,9 @@ function applyChatglmJsonFrame(state, frame) {
                 continue;
             }
 
-            // 特殊工具展示标记：show_type === 'mc_tool_result2' 绝不混入正文
+            // 特殊工具展示标记：show_type === 'mc_tool_result2' 绝不混入正文，并计为结构化原生工具误调信号
             if (part.meta_data?.show_type === 'mc_tool_result2') {
+                state.nativeToolChunks += 1;
                 state.filteredToolChunks += 1;
                 continue;
             }
@@ -209,6 +216,9 @@ function applyChatglmJsonFrame(state, frame) {
                     }
 
                     if (IGNORED_CONTENT_TYPES.has(itemType)) {
+                        if (NATIVE_TOOL_CONTENT_TYPES.has(itemType)) {
+                            state.nativeToolChunks += 1;
+                        }
                         state.filteredToolChunks += 1;
                         continue;
                     }
@@ -303,9 +313,12 @@ export function materializeChatglmResponse(state) {
         ? (state.finishStatus || 'ERROR')
         : (isComplete ? (state.finishStatus === 'NONE' ? 'FINISH' : state.finishStatus) : 'INCOMPLETE');
 
+    const nativeToolAttempted = state.nativeToolChunks > 0;
+
     return {
         text,
         reasoning,
+        nativeToolAttempted,
         isComplete,
         isTerminalError: state.isTerminalError,
         finishStatus,
@@ -318,6 +331,8 @@ export function materializeChatglmResponse(state) {
             partCount: state.partOrder.length,
             textChunkCount: state.textChunkCount,
             thinkChunkCount: state.thinkChunkCount,
+            nativeToolChunks: state.nativeToolChunks,
+            nativeToolAttempted,
             filteredToolChunks: state.filteredToolChunks,
             unknownTypeChunks: state.unknownTypeChunks,
             isComplete,

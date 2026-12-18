@@ -6,6 +6,7 @@ import {
     safeHover,
     getVisibleClickRect,
     buildSafeHumanPath,
+    buildSubmenuHumanPath,
     resetPageInteractionState,
     getPageInteractionSnapshot
 } from '../src/backend/engine/utils.js';
@@ -482,4 +483,140 @@ test('8. resetPageInteractionState 取消滞留轨迹并支持 Qwen -> ChatGLM -
     }
     assert.equal(multiPage.getMetrics().cdpCalled, false);
     assert.equal(multiPage.getMetrics().cursorClickCalled, false);
+});
+
+test('9. 悬停二级菜单走廊拟人轨迹（向右/向左展开、垂直错位、热区不越界、无走廊拒绝与移动后目标消失阻断点击）', async () => {
+    const inRect = (pt, r, tol = 2) =>
+        pt.x >= r.x - tol && pt.x <= r.x + r.width + tol &&
+        pt.y >= r.y - tol && pt.y <= r.y + r.height + tol;
+
+    // 9a. 向右展开（ChatGLM 联网搜索 -> 关闭）：所有移动点必须严格位于父项或子菜单热区内，无 NaN 且 <= 36 步
+    const parentRight = { x: 71, y: 412, width: 160, height: 40 };
+    const popupRight = { x: 234, y: 413, width: 240, height: 142 };
+    const destRight = { x: 354, y: 515 };
+    const rightPts = buildSafeHumanPath(
+        { x: 151, y: 432 },
+        destRight,
+        {
+            pathStyle: 'submenu',
+            corridor: { parentRect: parentRight, popupRect: popupRight },
+            viewport: { width: 1100, height: 640 },
+            maxPoints: 36
+        }
+    );
+    assert.ok(rightPts.length >= 6 && rightPts.length <= 36, `走廊步数应在 [6,36]，实际 ${rightPts.length}`);
+    assert.ok(rightPts.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '走廊坐标必须全部有限');
+    assert.ok(
+        rightPts.every(p => inRect(p, parentRight) || inRect(p, popupRight)),
+        `向右走廊所有点必须留在父项或子菜单热区内: ${JSON.stringify(rightPts.filter(p => !inRect(p, parentRight) && !inRect(p, popupRight)))}`
+    );
+    assert.deepEqual(rightPts[rightPts.length - 1], destRight);
+
+    // 9b. 向左展开（右侧贴边自动翻转的思考强度子菜单）：全程留在热区内且先向左跨越间隙
+    const parentLeft = { x: 720, y: 420, width: 210, height: 40 };
+    const popupLeft = { x: 540, y: 390, width: 170, height: 150 };
+    const destLeft = { x: 620, y: 500 };
+    const leftPts = buildSubmenuHumanPath(
+        { x: 825, y: 440 },
+        destLeft,
+        {
+            corridor: { parentRect: parentLeft, popupRect: popupLeft },
+            viewport: { width: 1100, height: 640 },
+            maxPoints: 36
+        }
+    );
+    assert.ok(leftPts.length >= 6 && leftPts.length <= 36);
+    assert.ok(leftPts.every(p => inRect(p, parentLeft) || inRect(p, popupLeft)), '向左走廊所有点必须留在父项或子菜单热区内');
+    assert.deepEqual(leftPts[leftPts.length - 1], destLeft);
+
+    // 9c. 垂直轻微错位（父项与子菜单无直接 Y 重叠但在允许阈值内）：单步直跨间隙后进入子菜单内部
+    const parentOffset = { x: 100, y: 360, width: 150, height: 34 };
+    const popupOffset = { x: 256, y: 406, width: 200, height: 110 };
+    const destOffset = { x: 340, y: 480 };
+    const offsetPts = buildSubmenuHumanPath(
+        { x: 175, y: 377 },
+        destOffset,
+        {
+            corridor: { parentRect: parentOffset, popupRect: popupOffset },
+            viewport: { width: 1100, height: 640 }
+        }
+    );
+    assert.ok(offsetPts.every(p => inRect(p, parentOffset) || inRect(p, popupOffset)), '轻微垂直错位走廊点也应全部落在父项或子菜单内');
+    assert.deepEqual(offsetPts[offsetPts.length - 1], destOffset);
+
+    // 9d. 无安全走廊（缺失矩形 / 间距过大 / 目标不在子菜单内）：拒绝执行，绝不回退随机大弧线
+    assert.throws(
+        () => buildSafeHumanPath({ x: 10, y: 10 }, { x: 300, y: 300 }, { pathStyle: 'submenu', corridor: { parentRect: null, popupRect: popupRight } }),
+        /SUBMENU_CORRIDOR_UNAVAILABLE/
+    );
+    assert.throws(
+        () => buildSubmenuHumanPath({ x: 150, y: 430 }, { x: 600, y: 430 }, {
+            corridor: { parentRect: parentRight, popupRect: { x: 500, y: 410, width: 180, height: 100 } }
+        }),
+        /SUBMENU_CORRIDOR_UNAVAILABLE/
+    );
+    assert.throws(
+        () => buildSubmenuHumanPath({ x: 150, y: 430 }, { x: 900, y: 100 }, {
+            corridor: { parentRect: parentRight, popupRect: popupRight }
+        }),
+        /SUBMENU_CORRIDOR_UNAVAILABLE/
+    );
+
+    // 9e. 移动结束后、点击前目标突然消失/被遮挡 -> safeClick 必须阻断，严禁发出 mouse.click
+    let movedSteps = 0;
+    const vanishPage = createMockClickPage({ humanizeCursorMode: true, viewport: { width: 1100, height: 640 } });
+    const origMove = vanishPage.mouse.move.bind(vanishPage.mouse);
+    vanishPage.mouse.move = async (x, y) => {
+        movedSteps += 1;
+        return await origMove(x, y);
+    };
+    const vanishingEl = {
+        asElement: () => vanishingEl,
+        async boundingBox() {
+            // 移动开始后子菜单收起 -> boundingBox 变为 null
+            return movedSteps > 0 ? null : { x: 250, y: 490, width: 200, height: 40 };
+        },
+        async evaluate(fn, arg) {
+            const box = movedSteps > 0 ? { x: 0, y: 0, width: 0, height: 0 } : { x: 250, y: 490, width: 200, height: 40 };
+            const fakeNode = {
+                tagName: 'BUTTON',
+                className: 'submenu-item',
+                parentElement: null,
+                getBoundingClientRect: () => ({ ...box, left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height }),
+                contains: (o) => o === fakeNode
+            };
+            const prevW = globalThis.window;
+            const prevD = globalThis.document;
+            const prevCS = globalThis.getComputedStyle;
+            globalThis.window = { innerWidth: 1100, height: 640, innerHeight: 640 };
+            globalThis.getComputedStyle = () => ({ overflow: 'visible', overflowX: 'visible', overflowY: 'visible' });
+            globalThis.document = {
+                body: {},
+                documentElement: {},
+                elementFromPoint: () => movedSteps > 0
+                    ? { tagName: 'DIV', className: 'underlying-page' }
+                    : fakeNode
+            };
+            try {
+                return await fn(fakeNode, arg);
+            } finally {
+                if (prevW === undefined) delete globalThis.window; else globalThis.window = prevW;
+                if (prevD === undefined) delete globalThis.document; else globalThis.document = prevD;
+                if (prevCS === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = prevCS;
+            }
+        }
+    };
+    await assert.rejects(
+        () => safeClick(vanishPage, vanishingEl, {
+            bias: 'center',
+            waitStable: false,
+            verifyHit: true,
+            pathStyle: 'submenu',
+            corridor: { parentRect: parentRight, popupRect: popupRight },
+            timeout: 2000
+        }),
+        /TARGET_NOT_VISIBLE|TARGET_OCCLUDED/
+    );
+    assert.ok(vanishPage.getMetrics().moves.length >= 4, '移动过程应已执行拟人轨迹');
+    assert.equal(vanishPage.getMetrics().mouseClicks.length, 0, '移动后目标消失绝不得发出 mouse.click');
 });

@@ -749,8 +749,262 @@ async function resolveClickPoint(el, visibleRect, viewport, options = {}) {
 }
 
 /**
+ * 纯函数：生成悬停二级菜单（Submenu）走廊式拟人鼠标移动轨迹
+ * - 先在父项有效高度（优先与子菜单垂直重叠区间）内横向缓动进入子菜单，跨越两菜单间隙时单步直跨不停留；
+ * - 进入子菜单内部后再纵向缓动滑向最终目标点，允许极小受限微抖动但严禁越出有效热区；
+ * - 同时支持向右展开与向左展开（如右侧贴边自动翻转的 popover）及上下错位子菜单；
+ * - 若父项或子菜单矩形非法、目标不在子菜单内或无法构建安全走廊，抛出 SUBMENU_CORRIDOR_UNAVAILABLE（绝不回退随机大弧线）。
+ * @param {{ x: number, y: number }} start
+ * @param {{ x: number, y: number }} destination
+ * @param {object} options
+ * @param {{ parentRect?: object, popupRect?: object }} options.corridor
+ * @param {{ width: number, height: number }} [options.viewport]
+ * @param {number} [options.maxPoints=36]
+ * @returns {Array<{ x: number, y: number }>}
+ */
+export function buildSubmenuHumanPath(start, destination, options = {}) {
+    const vw = Number.isFinite(options.viewport?.width) && options.viewport.width > 0 ? options.viewport.width : 1280;
+    const vh = Number.isFinite(options.viewport?.height) && options.viewport.height > 0 ? options.viewport.height : 720;
+    const maxX = Math.max(1, vw - 1);
+    const maxY = Math.max(1, vh - 1);
+    const maxPoints = Number.isInteger(options.maxPoints) && options.maxPoints >= 6 ? options.maxPoints : 36;
+
+    if (!destination || !Number.isFinite(destination.x) || !Number.isFinite(destination.y)) {
+        throw new Error('TARGET_INVALID_POINT: 目标点击坐标非有限数');
+    }
+
+    const viewportObj = { width: vw, height: vh };
+    const parentRect = getVisibleClickRect(options.corridor?.parentRect, viewportObj);
+    const popupRect = getVisibleClickRect(options.corridor?.popupRect, viewportObj);
+    if (!parentRect || !popupRect) {
+        throw new Error('SUBMENU_CORRIDOR_UNAVAILABLE: 缺少有效的父项或子菜单可见矩形');
+    }
+
+    const dest = {
+        x: clamp(destination.x, 1, maxX),
+        y: clamp(destination.y, 1, maxY)
+    };
+
+    const popupLeft = popupRect.x;
+    const popupRight = popupRect.x + popupRect.width;
+    const popupTop = popupRect.y;
+    const popupBottom = popupRect.y + popupRect.height;
+
+    // 校验目标确实落在子菜单矩形内（允许 2px 边界容差）
+    if (dest.x < popupLeft - 2 || dest.x > popupRight + 2 || dest.y < popupTop - 2 || dest.y > popupBottom + 2) {
+        throw new Error('SUBMENU_CORRIDOR_UNAVAILABLE: 目标坐标不在子菜单可见区域内');
+    }
+
+    const parentLeft = parentRect.x;
+    const parentRight = parentRect.x + parentRect.width;
+    const parentTop = parentRect.y;
+    const parentBottom = parentRect.y + parentRect.height;
+
+    const rawStart = sanitizeCursorPos(start, {
+        x: parentLeft + parentRect.width * 0.5,
+        y: parentTop + parentRect.height * 0.5
+    });
+    const safeStart = {
+        x: clamp(rawStart.x, 0, maxX),
+        y: clamp(rawStart.y, 0, maxY)
+    };
+
+    // 判断子菜单展开方向（向右 / 向左 / 水平重叠）
+    const parentCenterX = parentLeft + parentRect.width / 2;
+    const popupCenterX = popupLeft + popupRect.width / 2;
+    const opensRight = popupCenterX >= parentCenterX;
+
+    // 计算横向过渡间隙是否过大（> 64px 说明不是相邻悬停二级菜单，拒绝走走廊）
+    const horizontalGap = opensRight
+        ? Math.max(0, popupLeft - parentRight)
+        : Math.max(0, parentLeft - popupRight);
+    if (horizontalGap > 64) {
+        throw new Error(`SUBMENU_CORRIDOR_UNAVAILABLE: 父项与子菜单水平间距过大 (${horizontalGap.toFixed(0)}px)`);
+    }
+
+    const padYParent = Math.min(4, Math.max(1, parentRect.height * 0.15));
+    const padYPopup = Math.min(4, Math.max(1, popupRect.height * 0.15));
+    const padXPopup = Math.min(8, Math.max(2, popupRect.width * 0.08));
+
+    // 优先使用父项与子菜单垂直重叠区间；若完全无重叠（上下错位），检查垂直间距并沿父项最近边界安全入廊
+    const overlapTop = Math.max(parentTop + padYParent, popupTop + padYPopup);
+    const overlapBottom = Math.min(parentBottom - padYParent, popupBottom - padYPopup);
+    const hasVerticalOverlap = overlapBottom >= overlapTop;
+
+    const verticalGap = Math.max(0, popupTop - parentBottom, parentTop - popupBottom);
+    if (!hasVerticalOverlap && verticalGap > 48) {
+        throw new Error(`SUBMENU_CORRIDOR_UNAVAILABLE: 父项与子菜单垂直错位过大 (${verticalGap.toFixed(0)}px)`);
+    }
+
+    // 计算父项安全离开点与子菜单安全进入点
+    const safeParentExitX = opensRight
+        ? clamp(parentRight - Math.min(4, parentRect.width * 0.12), parentLeft + 1, parentRight - 1)
+        : clamp(parentLeft + Math.min(4, parentRect.width * 0.12), parentLeft + 1, parentRight - 1);
+
+    const safePopupEntryX = opensRight
+        ? clamp(Math.min(dest.x, popupLeft + Math.max(padXPopup, Math.min(18, popupRect.width * 0.2))), popupLeft + 1, popupRight - 1)
+        : clamp(Math.max(dest.x, popupRight - Math.max(padXPopup, Math.min(18, popupRect.width * 0.2))), popupLeft + 1, popupRight - 1);
+
+    let corridorY;
+    let popupEntryY;
+    if (hasVerticalOverlap) {
+        // 在重叠区间内优先贴近当前 Y 与目标 Y，最小化折返
+        const desiredY = (safeStart.y >= overlapTop && safeStart.y <= overlapBottom)
+            ? safeStart.y
+            : clamp(dest.y, overlapTop, overlapBottom);
+        corridorY = clamp(desiredY, overlapTop, overlapBottom);
+        popupEntryY = corridorY;
+    } else {
+        // 垂直轻微错位：先贴父项靠近子菜单的一侧内缘，再直接跨入子菜单靠近父项的内缘
+        const popupBelowParent = popupTop >= parentBottom;
+        corridorY = popupBelowParent
+            ? clamp(parentBottom - padYParent, parentTop + 1, parentBottom - 1)
+            : clamp(parentTop + padYParent, parentTop + 1, parentBottom - 1);
+        popupEntryY = popupBelowParent
+            ? clamp(popupTop + padYPopup, popupTop + 1, popupBottom - 1)
+            : clamp(popupBottom - padYPopup, popupTop + 1, popupBottom - 1);
+    }
+
+    const easeInOut = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+
+    /**
+     * 在给定包围盒内生成平滑缓动子段（带极小受限垂直/水平拟人微抖动，严禁越界）
+     */
+    const interpolateClamped = (fromPt, toPt, steps, bounds, jitterAxis = 'y') => {
+        const seg = [];
+        const n = Math.max(1, steps);
+        const jitterAmp = Math.min(1.5, jitterAxis === 'y'
+            ? Math.max(0, (bounds.bottom - bounds.top) * 0.08)
+            : Math.max(0, (bounds.right - bounds.left) * 0.04));
+
+        for (let i = 1; i <= n; i++) {
+            const t = i / n;
+            const e = easeInOut(t);
+            let x = fromPt.x + (toPt.x - fromPt.x) * e;
+            let y = fromPt.y + (toPt.y - fromPt.y) * e;
+            if (i < n && jitterAmp > 0.2) {
+                const wave = Math.sin(Math.PI * t) * (i % 2 === 0 ? 1 : -1) * jitterAmp;
+                if (jitterAxis === 'y') y += wave;
+                else x += wave;
+            }
+            seg.push({
+                x: clamp(x, Math.max(0, bounds.left), Math.min(maxX, bounds.right)),
+                y: clamp(y, Math.max(0, bounds.top), Math.min(maxY, bounds.bottom))
+            });
+        }
+        return seg;
+    };
+
+    const points = [];
+    const pushPoint = (pt) => {
+        const clamped = {
+            x: clamp(pt.x, 0, maxX),
+            y: clamp(pt.y, 0, maxY)
+        };
+        const prev = points[points.length - 1];
+        if (prev && Math.hypot(clamped.x - prev.x, clamped.y - prev.y) < 0.25) return;
+        points.push(clamped);
+    };
+
+    const startInsidePopup = safeStart.x >= popupLeft && safeStart.x <= popupRight
+        && safeStart.y >= popupTop && safeStart.y <= popupBottom;
+    const startInsideParent = safeStart.x >= parentLeft && safeStart.x <= parentRight
+        && safeStart.y >= parentTop && safeStart.y <= parentBottom;
+
+    const popupInnerBounds = {
+        left: popupLeft + 1,
+        right: Math.max(popupLeft + 1, popupRight - 1),
+        top: popupTop + 1,
+        bottom: Math.max(popupTop + 1, popupBottom - 1)
+    };
+    const parentInnerBounds = {
+        left: parentLeft + 1,
+        right: Math.max(parentLeft + 1, parentRight - 1),
+        top: parentTop + 1,
+        bottom: Math.max(parentTop + 1, parentBottom - 1)
+    };
+
+    if (startInsidePopup) {
+        // 已在子菜单内部：全程留在子菜单内部平滑滑向目标点
+        const d = Math.hypot(dest.x - safeStart.x, dest.y - safeStart.y);
+        const steps = Math.max(5, Math.min(18, Math.round(d / 12)));
+        for (const p of interpolateClamped(safeStart, dest, steps, popupInnerBounds, 'x')) {
+            pushPoint(p);
+        }
+    } else {
+        let cur = safeStart;
+        // 1. 若起点尚未在父项内，先直接对齐到父项走廊安全点（仅 2 步快切，避免在外部悬停触发关闭）
+        if (!startInsideParent) {
+            const alignPt = {
+                x: clamp(parentCenterX, parentInnerBounds.left, parentInnerBounds.right),
+                y: clamp(corridorY, parentInnerBounds.top, parentInnerBounds.bottom)
+            };
+            pushPoint(alignPt);
+            cur = alignPt;
+        }
+
+        // 2. 在父项内部水平缓动滑到靠子菜单一侧内缘（保持在父项高度内，绝不越界）
+        const parentExitPt = {
+            x: safeParentExitX,
+            y: clamp(corridorY, parentInnerBounds.top, parentInnerBounds.bottom)
+        };
+        const parentDist = Math.hypot(parentExitPt.x - cur.x, parentExitPt.y - cur.y);
+        if (parentDist >= 2) {
+            const steps1 = Math.max(3, Math.min(9, Math.round(parentDist / 14)));
+            for (const p of interpolateClamped(cur, parentExitPt, steps1, parentInnerBounds, 'y')) {
+                pushPoint(p);
+            }
+            cur = parentExitPt;
+        }
+
+        // 3. 单步直跨菜单间隙进入子菜单安全入口（绝不在间隙内停顿或产生多余中间点）
+        const popupEntryPt = {
+            x: safePopupEntryX,
+            y: clamp(popupEntryY, popupInnerBounds.top, popupInnerBounds.bottom)
+        };
+        pushPoint(popupEntryPt);
+        cur = popupEntryPt;
+
+        // 4. 在子菜单内部先对齐目标 X 或直接斜向平滑滑到目标点（每一步均严格钳位在子菜单矩形内）
+        const innerDist = Math.hypot(dest.x - cur.x, dest.y - cur.y);
+        if (innerDist >= 2) {
+            const steps2 = Math.max(5, Math.min(18, Math.round(innerDist / 12)));
+            for (const p of interpolateClamped(cur, dest, steps2, popupInnerBounds, 'x')) {
+                pushPoint(p);
+            }
+        }
+    }
+
+    if (points.length === 0) {
+        points.push(dest);
+    } else {
+        points[points.length - 1] = dest;
+    }
+
+    // 保障至少 2 步有限移动并遵守 maxPoints 上限
+    if (points.length === 1) {
+        const preX = clamp(dest.x + (opensRight ? -1 : 1), popupInnerBounds.left, popupInnerBounds.right);
+        const preY = clamp(dest.y, popupInnerBounds.top, popupInnerBounds.bottom);
+        points.unshift({ x: preX, y: preY });
+    }
+    if (points.length > maxPoints) {
+        const sampled = [];
+        const lastIdx = points.length - 1;
+        for (let i = 0; i < maxPoints - 1; i++) {
+            const idx = Math.round((i / (maxPoints - 1)) * lastIdx);
+            sampled.push(points[idx]);
+        }
+        sampled.push(dest);
+        return sampled;
+    }
+
+    return points;
+}
+
+/**
  * 生成安全的有限拟人化鼠标移动轨迹（防御 ghost-cursor 同点 NaN 污染、超短距离与过多步数超时）
  * - 起点或终点含 NaN/Infinity 时自动拒绝/复位，绝不输出非有限坐标；
+ * - 当 `options.pathStyle === 'submenu'` 时改用悬停二级菜单走廊拟人轨迹（严禁划出热区导致子菜单关闭）；
  * - 起点与终点距离 < 2px 时绕过 ghost-cursor（其在同点输入会产出 99 个 NaN），生成 2 步安全有限微移；
  * - 若 ghost-cursor 抛错或任一轨迹点为非有限数，自动改用有限二次贝塞尔弧线兜底，保留真实弧线轨迹；
  * - 限制最大点数（默认 36 点），避免高延迟 Xvfb/VNC 环境下单次点击因过多 IPC 往返超时退化为无动画点击。
@@ -760,10 +1014,16 @@ async function resolveClickPoint(el, visibleRect, viewport, options = {}) {
  * @param {number} [options.cursorSpeed=40]
  * @param {{ width: number, height: number }} [options.viewport]
  * @param {number} [options.maxPoints=36]
+ * @param {'default'|'submenu'} [options.pathStyle='default']
+ * @param {{ parentRect?: object, popupRect?: object }} [options.corridor]
  * @param {Function} [options.pathGenerator=generateGhostPath]
  * @returns {Array<{ x: number, y: number }>}
  */
 export function buildSafeHumanPath(start, destination, options = {}) {
+    if (options.pathStyle === 'submenu') {
+        return buildSubmenuHumanPath(start, destination, options);
+    }
+
     const vw = Number.isFinite(options.viewport?.width) && options.viewport.width > 0 ? options.viewport.width : 1280;
     const vh = Number.isFinite(options.viewport?.height) && options.viewport.height > 0 ? options.viewport.height : 720;
     const maxX = Math.max(1, vw - 1);
@@ -867,7 +1127,16 @@ export function buildSafeHumanPath(start, destination, options = {}) {
  * @param {{ x: number, y: number }} destination
  * @param {{ cursorSpeed?: number, deadline: number, isAborted: () => boolean, isStale?: () => boolean, viewport?: { width: number, height: number }, maxPoints?: number }} options
  */
-async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40, deadline, isAborted, isStale = () => false, viewport, maxPoints = 36 }) {
+async function moveCursorHumanized(page, state, destination, {
+    cursorSpeed = 40,
+    deadline,
+    isAborted,
+    isStale = () => false,
+    viewport,
+    maxPoints = 36,
+    pathStyle = 'default',
+    corridor = null
+}) {
     const vw = Number.isFinite(viewport?.width) && viewport.width > 0 ? viewport.width : 1280;
     const vh = Number.isFinite(viewport?.height) && viewport.height > 0 ? viewport.height : 720;
     const safeStart = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
@@ -876,7 +1145,9 @@ async function moveCursorHumanized(page, state, destination, { cursorSpeed = 40,
     const points = buildSafeHumanPath(safeStart, destination, {
         cursorSpeed,
         viewport: { width: vw, height: vh },
-        maxPoints
+        maxPoints,
+        pathStyle,
+        corridor
     });
     const dest = points[points.length - 1];
 
@@ -1007,29 +1278,70 @@ export async function safeClick(page, target, options = {}) {
                 throw new Error('TARGET_OUT_OF_VIEWPORT: 元素位于视口可视区域之外');
             }
 
-            // 5. 使用可取消的 ghost-cursor 拟人贝塞尔轨迹 (仅当 humanizeCursor=true)
+            // 5. 使用可取消的 ghost-cursor 拟人贝塞尔轨迹或悬停子菜单走廊轨迹 (仅当 humanizeCursor=true)
             if (useGhostCursor) {
                 if (!visibleRect) {
                     throw new Error('TARGET_NOT_VISIBLE: 无法获取有效元素边界框');
                 }
+                const pathStyle = options.pathStyle || 'default';
+                const corridor = options.corridor || null;
                 const pt = await resolveClickPoint(el, visibleRect, viewport, {
                     bias: options.bias || 'random',
                     verifyHit,
                     deadline
                 });
                 if (isAborted()) throw new Error('CLICK_TIMEOUT');
-                logger.debug('浏览器', `[safeClick] 拟人移动鼠标到 (${pt.x.toFixed(0)}, ${pt.y.toFixed(0)})...`);
+                logger.debug('浏览器', `[safeClick] 拟人移动鼠标到 (${pt.x.toFixed(0)}, ${pt.y.toFixed(0)}) [style=${pathStyle}]...`);
                 await moveCursorHumanized(page, state, pt, {
                     cursorSpeed,
                     deadline,
                     isAborted,
                     isStale,
-                    viewport
+                    viewport,
+                    pathStyle,
+                    corridor
                 });
                 if (isAborted() || isStale()) throw new Error('CLICK_TIMEOUT');
                 if (typeof page?.isClosed === 'function' && page.isClosed()) {
                     throw new Error('PAGE_CLOSED');
                 }
+
+                // 关键保护（特别是悬停二级菜单）：移动完成后、鼠标按下前再次确认目标仍存在且坐标仍命中，
+                // 防止移动途中子菜单关闭导致误点底层其他按钮
+                if (verifyHit || pathStyle === 'submenu') {
+                    const postRem = deadline - Date.now();
+                    if (postRem <= 0) throw new Error('CLICK_TIMEOUT');
+                    let postEl = el;
+                    if (target && typeof target.elementHandle === 'function') {
+                        try {
+                            postEl = await resolveClickElement(page, target, Math.min(postRem, 800));
+                        } catch {
+                            throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标已消失');
+                        }
+                    }
+                    if (typeof postEl?.boundingBox === 'function') {
+                        const postBox = await runWithTimeout(
+                            () => postEl.boundingBox(),
+                            Math.min(Math.max(1, deadline - Date.now()), 800),
+                            'CLICK_TIMEOUT'
+                        );
+                        if (!postBox || !(postBox.width > 0 && postBox.height > 0)) {
+                            throw new Error('TARGET_NOT_VISIBLE: 鼠标移动完成后目标不可见或尺寸为零');
+                        }
+                        if (pt.x < postBox.x - 1 || pt.x > postBox.x + postBox.width + 1 ||
+                            pt.y < postBox.y - 1 || pt.y > postBox.y + postBox.height + 1) {
+                            throw new Error('TARGET_MOVED: 鼠标移动完成后目标位置已变化');
+                        }
+                    }
+                    const postHit = await checkClickPointHit(postEl, pt.x, pt.y, Math.min(Math.max(1, deadline - Date.now()), 600));
+                    if (!postHit.ok) {
+                        const occluder = postHit.hitTag
+                            ? `${postHit.hitTag}${postHit.hitClass ? `.${postHit.hitClass.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
+                            : (postHit.reason || 'unknown');
+                        throw new Error(`TARGET_OCCLUDED: 鼠标移动完成后目标被遮挡或已收起 (${occluder})`);
+                    }
+                }
+
                 const clickRem = deadline - Date.now();
                 if (clickRem <= 0) throw new Error('CLICK_TIMEOUT');
                 logger.debug('浏览器', `[safeClick] 执行拟人鼠标点击...`);

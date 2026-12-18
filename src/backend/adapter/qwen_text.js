@@ -914,6 +914,8 @@ export async function clickQwenControl(page, locator, options = {}) {
         allowDomFallback = true,
         allowRetryOnUnchanged = false,
         verifyHit = true,
+        pathStyle = 'default',
+        corridor = null,
         meta = {}
     } = options;
 
@@ -946,7 +948,9 @@ export async function clickQwenControl(page, locator, options = {}) {
             waitStable: false,
             timeout,
             cursorSpeed,
-            verifyHit
+            verifyHit,
+            pathStyle,
+            corridor
         });
         if (typeof verify !== 'function') {
             return true;
@@ -1172,60 +1176,87 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
 
         // 4. 在桌面主菜单与移动菜单可见项中精确匹配
         let matchedOpt = await findPrimaryOrMobileModelOption(page, normalizedTargetSet);
+        let matchedFromSecondary = false;
+        let secondaryCorridor = null;
+
+        const measureSecondaryCorridor = async (entryLoc, popupLoc) => {
+            if (!entryLoc || !popupLoc) return null;
+            if (typeof entryLoc.boundingBox !== 'function' || typeof popupLoc.boundingBox !== 'function') return null;
+            try {
+                const parentRect = await entryLoc.boundingBox({ timeout: 800 }).catch(() => null);
+                const popupRect = await popupLoc.boundingBox({ timeout: 800 }).catch(() => null);
+                if (!parentRect || !(parentRect.width > 0 && parentRect.height > 0)) return null;
+                if (!popupRect || !(popupRect.width > 0 && popupRect.height > 0)) return null;
+                return { parentRect, popupRect };
+            } catch {
+                return null;
+            }
+        };
+
+        const openSecondaryAndFindOption = async () => {
+            const moreEntry = page.locator('.wms-more-entry').first();
+            if (await moreEntry.count().catch(() => 0) === 0 || !(await isLocatorVisibleSafe(moreEntry))) {
+                return { option: null, fromSecondary: false, corridor: null };
+            }
+            const secondaryPopup = page.locator('.wms-popup--secondary').first();
+            let secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
+                && await isLocatorVisibleSafe(secondaryPopup);
+
+            // 已展开则不重复点击；未展开时先拟人悬停，仍未展开再点击
+            if (!secondaryVisible) {
+                if (page?._humanizeCursorMode === true && (page?.cursor || typeof page?.mouse?.move === 'function')) {
+                    await safeHover(page, moreEntry, {
+                        bias: 'center',
+                        timeout: Math.min(clickTimeoutMs, 3500),
+                        cursorSpeed: QWEN_CONTROL_CURSOR_SPEED
+                    }).catch(() => { });
+                    await sleep(220, 350);
+                } else if (typeof moreEntry.hover === 'function') {
+                    await moreEntry.hover({ timeout: Math.min(clickTimeoutMs, 3000) }).catch(() => { });
+                    await sleep(220, 350);
+                }
+
+                secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
+                    && await isLocatorVisibleSafe(secondaryPopup);
+
+                if (!secondaryVisible) {
+                    await clickQwenControl(page, moreEntry, {
+                        stage: '展开更多模型',
+                        bias: 'button',
+                        timeout: clickTimeoutMs,
+                        verify: async () => (await secondaryPopup.count().catch(() => 0)) > 0
+                            && await isLocatorVisibleSafe(secondaryPopup),
+                        verifyTimeoutMs: 2000,
+                        meta
+                    });
+                    if (typeof secondaryPopup.waitFor === 'function') {
+                        await secondaryPopup.waitFor({ state: 'visible', timeout: 2000 }).catch(() => { });
+                    }
+                    secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
+                        && await isLocatorVisibleSafe(secondaryPopup);
+                }
+            }
+
+            if (secondaryVisible) {
+                const secondaryOptions = page.locator('.wms-popup--secondary div.wms-list__item[role="option"]');
+                const secOpt = await findExactVisibleModelOption(secondaryOptions, normalizedTargetSet);
+                if (secOpt) {
+                    const corridor = await measureSecondaryCorridor(moreEntry, secondaryPopup);
+                    return { option: secOpt, fromSecondary: true, corridor };
+                }
+            }
+
+            // 兜底在当前全部可见 option 中再次精确匹配（适配无 secondary 包裹类的变更）
+            const fallbackOpt = await findPrimaryOrMobileModelOption(page, normalizedTargetSet);
+            return { option: fallbackOpt, fromSecondary: false, corridor: null };
+        };
 
         // 5. 主菜单未命中时，展开「展开更多模型」(.wms-more-entry) 二级菜单
         if (!matchedOpt) {
-            const moreEntry = page.locator('.wms-more-entry').first();
-            if (await moreEntry.count().catch(() => 0) > 0 && await isLocatorVisibleSafe(moreEntry)) {
-                const secondaryPopup = page.locator('.wms-popup--secondary').first();
-                let secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
-                    && await isLocatorVisibleSafe(secondaryPopup);
-
-                // 已展开则不重复点击；未展开时先拟人悬停，仍未展开再点击
-                if (!secondaryVisible) {
-                    if (page?._humanizeCursorMode === true && (page?.cursor || typeof page?.mouse?.move === 'function')) {
-                        await safeHover(page, moreEntry, {
-                            bias: 'center',
-                            timeout: Math.min(clickTimeoutMs, 3500),
-                            cursorSpeed: QWEN_CONTROL_CURSOR_SPEED
-                        }).catch(() => { });
-                        await sleep(220, 350);
-                    } else if (typeof moreEntry.hover === 'function') {
-                        await moreEntry.hover({ timeout: Math.min(clickTimeoutMs, 3000) }).catch(() => { });
-                        await sleep(220, 350);
-                    }
-
-                    secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
-                        && await isLocatorVisibleSafe(secondaryPopup);
-
-                    if (!secondaryVisible) {
-                        await clickQwenControl(page, moreEntry, {
-                            stage: '展开更多模型',
-                            bias: 'button',
-                            timeout: clickTimeoutMs,
-                            verify: async () => (await secondaryPopup.count().catch(() => 0)) > 0
-                                && await isLocatorVisibleSafe(secondaryPopup),
-                            verifyTimeoutMs: 2000,
-                            meta
-                        });
-                        if (typeof secondaryPopup.waitFor === 'function') {
-                            await secondaryPopup.waitFor({ state: 'visible', timeout: 2000 }).catch(() => { });
-                        }
-                        secondaryVisible = (await secondaryPopup.count().catch(() => 0)) > 0
-                            && await isLocatorVisibleSafe(secondaryPopup);
-                    }
-                }
-
-                if (secondaryVisible) {
-                    const secondaryOptions = page.locator('.wms-popup--secondary div.wms-list__item[role="option"]');
-                    matchedOpt = await findExactVisibleModelOption(secondaryOptions, normalizedTargetSet);
-                }
-
-                // 兜底在当前全部可见 option 中再次精确匹配（适配无 secondary 包裹类的变更）
-                if (!matchedOpt) {
-                    matchedOpt = await findPrimaryOrMobileModelOption(page, normalizedTargetSet);
-                }
-            }
+            const secFound = await openSecondaryAndFindOption();
+            matchedOpt = secFound.option;
+            matchedFromSecondary = secFound.fromSecondary;
+            secondaryCorridor = secFound.corridor;
         }
 
         if (!matchedOpt) {
@@ -1234,12 +1265,73 @@ export async function selectQwenModel(page, modelConfig, meta = {}) {
         }
 
         logger.info('适配器', `切换 Qwen 模型 -> ${targetName}`, meta);
-        await clickQwenControl(page, matchedOpt, {
-            stage: '点击目标模型项',
-            bias: 'button',
-            timeout: clickTimeoutMs,
-            meta
-        });
+        if (matchedFromSecondary) {
+            // 二级悬停子菜单使用走廊拟人轨迹 + 严格命中复验；若移动途中菜单收起，收起浮层并重新悬停最多恢复一次
+            let secClickErr = null;
+            let secClicked = false;
+            let currentOpt = matchedOpt;
+            let currentCorridor = secondaryCorridor;
+
+            for (let attempt = 0; attempt < 2 && !secClicked; attempt++) {
+                if (attempt > 0) {
+                    logger.warn('适配器', `Qwen 更多模型二级菜单点击受阻 (${secClickErr?.message || 'submenu_closed'})，收起浮层并重新悬停重试一次...`, meta);
+                    const freshTrig = (await findVisibleQwenControl(page, QWEN_MODEL_TRIGGER_SELECTORS)) || trigger;
+                    await closeQwenModelMenus(page, { toggleTrigger: freshTrig, meta });
+                    await sleep(140, 220);
+                    if (await checkSelected()) {
+                        secClicked = true;
+                        break;
+                    }
+                    const reopenTrigger = (await findVisibleQwenControl(page, QWEN_MODEL_TRIGGER_SELECTORS)) || trigger;
+                    await clickQwenControl(page, reopenTrigger, {
+                        stage: '重新打开模型选择器',
+                        bias: 'button',
+                        timeout: clickTimeoutMs,
+                        allowRetryOnUnchanged: true,
+                        verify: hasAnyVisibleModelOptions,
+                        verifyTimeoutMs: 1800,
+                        meta
+                    });
+                    const reFound = await openSecondaryAndFindOption();
+                    if (!reFound.option) {
+                        throw new Error(`[查找目标模型项] 重试展开二级菜单后未找到目标模型: ${targetName}`);
+                    }
+                    currentOpt = reFound.option;
+                    currentCorridor = reFound.corridor;
+                }
+
+                try {
+                    await clickQwenControl(page, currentOpt, {
+                        stage: '点击目标模型项',
+                        bias: 'button',
+                        timeout: clickTimeoutMs,
+                        allowNativeFallback: false,
+                        allowDomFallback: false,
+                        allowRetryOnUnchanged: false,
+                        verifyHit: true,
+                        meta,
+                        ...(currentCorridor ? { pathStyle: 'submenu', corridor: currentCorridor } : {})
+                    });
+                    secClicked = true;
+                } catch (err) {
+                    secClickErr = err;
+                    if (await checkSelected()) {
+                        secClicked = true;
+                    }
+                }
+            }
+
+            if (!secClicked && secClickErr) {
+                throw secClickErr;
+            }
+        } else {
+            await clickQwenControl(page, matchedOpt, {
+                stage: '点击目标模型项',
+                bias: 'button',
+                timeout: clickTimeoutMs,
+                meta
+            });
+        }
         // 等待 React/DOM 完成切模后的重渲染与浮层收起过渡，再重定位最新 trigger（绝不复用旧句柄）
         await sleep(220, 340);
 

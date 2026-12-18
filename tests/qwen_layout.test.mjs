@@ -16,7 +16,9 @@ function buildQwenLayoutFixtureHtml({
     initialModel = 'Qwen3.7-Plus',
     initialThinkingMode = 'Auto',
     initialToolsChecked = true,
-    keepPopupOpenUntilEscape = false
+    keepPopupOpenUntilEscape = false,
+    strictSecondaryHover = true,
+    dropSecondaryTimes = 0
 } = {}) {
     const isZh = locale === 'zh';
     const modeLabel = isZh ? '选择模式' : 'Select Mode';
@@ -332,18 +334,47 @@ function buildQwenLayoutFixtureHtml({
     else closeAllModelPopups();
   });
 
+  let remainingSecondaryDrops = ${JSON.stringify(dropSecondaryTimes)};
+  const strictSecondaryHover = ${JSON.stringify(strictSecondaryHover)};
+  let secondaryMoveSteps = 0;
+
   wmsMore.addEventListener('mouseenter', () => {
     if (wmsPopup.classList.contains('open')) {
       positionWmsPopup();
+      secondaryMoveSteps = 0;
       wmsSecondary.classList.add('open');
     }
   });
   wmsMore.addEventListener('click', () => {
     if (wmsPopup.classList.contains('open')) {
       positionWmsPopup();
+      secondaryMoveSteps = 0;
       wmsSecondary.classList.toggle('open');
     }
   });
+
+  // 真实悬停二级菜单生命周期：离开父项与二级弹窗热区立即收起，并支持进入二级弹窗途中故障注入验证一次安全恢复
+  document.addEventListener('mousemove', (e) => {
+    if (!wmsSecondary.classList.contains('open')) return;
+    const pr = wmsMore.getBoundingClientRect();
+    const sr = wmsSecondary.getBoundingClientRect();
+    const inParent = e.clientX >= pr.left - 3 && e.clientX <= pr.right + 3 && e.clientY >= pr.top - 3 && e.clientY <= pr.bottom + 3;
+    const inSub = e.clientX >= sr.left - 3 && e.clientX <= sr.right + 3 && e.clientY >= sr.top - 3 && e.clientY <= sr.bottom + 3;
+    if (remainingSecondaryDrops > 0 && inSub) {
+      secondaryMoveSteps += 1;
+      if (secondaryMoveSteps >= 2) {
+        remainingSecondaryDrops -= 1;
+        wmsSecondary.classList.remove('open');
+        metrics.secondaryHoverClosed = (metrics.secondaryHoverClosed || 0) + 1;
+        return;
+      }
+    }
+    if (!strictSecondaryHover) return;
+    if (!inParent && !inSub) {
+      wmsSecondary.classList.remove('open');
+      metrics.secondaryHoverClosed = (metrics.secondaryHoverClosed || 0) + 1;
+    }
+  }, true);
 
   document.querySelectorAll('.wms-list__item, .mms-list__item').forEach((item) => {
     item.addEventListener('click', () => {
@@ -467,6 +498,8 @@ async function runSingleLayoutRound(browser, {
     initialModel = 'Qwen3.7-Plus',
     initialToolsChecked = true,
     keepPopupOpenUntilEscape = false,
+    strictSecondaryHover = true,
+    dropSecondaryTimes = 0,
     prompt = 'Please inspect layout and respond with XML tool call test prompt > 50 chars to exercise paste flow.'
 }) {
     const context = await browser.newContext({
@@ -480,7 +513,9 @@ async function runSingleLayoutRound(browser, {
         locale,
         initialModel,
         initialToolsChecked,
-        keepPopupOpenUntilEscape
+        keepPopupOpenUntilEscape,
+        strictSecondaryHover,
+        dropSecondaryTimes
     });
 
     await context.route('https://chat.qwen.ai/**', async (route) => {
@@ -880,6 +915,53 @@ test('同一 Qwen 页面连续切模 3 轮回归（1100x640：校验切模后第
 
         registry.resetDynamicModels('qwen_text', scopeKey);
         await context.close();
+    } finally {
+        await browser.close();
+    }
+});
+
+test('Qwen 真实 Chromium 悬停更多模型二级菜单走廊与中途关闭恢复回归（1080x640：首次收起恢复一次，连续收起阻止误发）', async () => {
+    assert.ok(fs.existsSync(CHROMIUM_PATH), `本地缺少 ${CHROMIUM_PATH}，不得静默跳过 Qwen 二级菜单恢复回归`);
+
+    const browser = await chromium.launch({
+        executablePath: CHROMIUM_PATH,
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage']
+    });
+
+    try {
+        // 1. 首次悬停移动到二级模型项途中弹窗意外收起 -> 收起浮层并重新悬停恢复成功，完成后续输入与单次发送
+        const recovered = await runSingleLayoutRound(browser, {
+            viewport: { width: 1080, height: 640 },
+            locale: 'en',
+            targetModelId: 'qwen3.8-omni-flash-thinking',
+            strictSecondaryHover: true,
+            dropSecondaryTimes: 1,
+            prompt: 'Qwen secondary hover submenu recovery check (> 50 chars) verifying corridor click and single send.'
+        });
+        assert.equal(recovered.res.error, undefined, `Qwen 二级菜单首次途中收起应恢复成功: ${recovered.res.error}`);
+        assert.equal(recovered.res.text, 'LAYOUT_OK');
+        assert.equal(recovered.domCheck.visiblePopups, 0);
+        assert.equal(recovered.domCheck.metrics.sidebarClicks, 0);
+        assert.equal(recovered.domCheck.metrics.domForceClicks, 0);
+        assert.equal(recovered.domCheck.metrics.sendCount, 1);
+        assert.equal(recovered.capturedPayloads.length, 1);
+        assert.equal(recovered.capturedPayloads[0].model, 'qwen3.8-omni-flash');
+        assert.ok((recovered.domCheck.metrics.secondaryHoverClosed || 0) >= 1, '应实际触发过一次中途关闭并成功恢复');
+
+        // 2. 连续两次悬停移动途中二级弹窗都收起 -> 严格阻断切模与发送，绝不退化为 DOM 强点或发错模型
+        const blocked = await runSingleLayoutRound(browser, {
+            viewport: { width: 1080, height: 640 },
+            locale: 'en',
+            targetModelId: 'qwen3.8-omni-flash-thinking',
+            strictSecondaryHover: true,
+            dropSecondaryTimes: 3,
+            prompt: 'Qwen secondary submenu repeated drop check (> 50 chars) must fail closed without sending.'
+        });
+        assert.ok(blocked.res.error && blocked.res.error.includes('切换 Qwen 模型失败'), `连续收起应中止并报错，实际: ${JSON.stringify(blocked.res)}`);
+        assert.equal(blocked.domCheck.metrics.domForceClicks, 0);
+        assert.equal(blocked.domCheck.metrics.sendCount, 0);
+        assert.equal(blocked.capturedPayloads.length, 0);
     } finally {
         await browser.close();
     }

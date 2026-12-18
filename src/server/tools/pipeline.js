@@ -345,6 +345,7 @@ async function evaluateSingleAttempt({
     const knownToolNames = tools.map(t => t.name);
     const rawText = typeof result?.text === 'string' ? result.text : '';
     const reasoning = result?.reasoning || null;
+    const nativeToolAttempted = result?.nativeToolAttempted === true;
 
     // tool_choice === "none"：明确禁止调用工具，仅剥离思考块并安全返回纯文本
     if (toolChoice?.mode === 'none') {
@@ -397,8 +398,8 @@ async function evaluateSingleAttempt({
         }
 
         failureReasons = validation.errors;
-    } else if (!parsed.hasToolCallTags && !parsed.hasSuspectedUnformattedCall && !toolRequired) {
-        // 合法纯文本回答（非工具调用、且 tool_choice 为 auto）
+    } else if (!nativeToolAttempted && !parsed.hasToolCallTags && !parsed.hasSuspectedUnformattedCall && !toolRequired) {
+        // 合法纯文本回答（非工具调用、未检测到平台原生工具误调、且 tool_choice 为 auto）
         const pathTag = attempt === 0 ? 'fast_path_plain_text' : `silent_retry_${attempt}_plain_text`;
         logger.info('工具调用', `[ToolCall] ${pathTag}`, {
             ...meta,
@@ -431,7 +432,9 @@ async function evaluateSingleAttempt({
             }
         }
         if (failureReasons.length === 0) {
-            if (parsed.hasSuspectedUnformattedCall) {
+            if (nativeToolAttempted) {
+                failureReasons.push('检测到模型误调用网页平台原生工具/MCP，且回复正文中未输出合法的 <tool_call> XML 标签');
+            } else if (parsed.hasSuspectedUnformattedCall) {
                 failureReasons.push('检测到疑似裸 JSON 或非标准格式的工具调用，未按 <tool_call> XML 标签输出');
             } else if (toolChoice?.mode === 'specific' && toolChoice.name) {
                 failureReasons.push(`当前要求必须调用工具 "${toolChoice.name}"，但回复中未检测到合法的 <tool_call> 标签`);
@@ -441,6 +444,26 @@ async function evaluateSingleAttempt({
                 failureReasons.push('工具调用格式不合法');
             }
         }
+    }
+
+    // 平台原生工具/MCP 误调且未能产出合法 XML：直接交由主模型静默纠错，
+    // 禁止通过 fast_path_plain_text 或 fallback_cleaner 误放行或由小模型凭空推测参数
+    if (nativeToolAttempted) {
+        const nativeFailureReasons = Array.from(new Set([
+            'native_tool_attempt_without_valid_xml',
+            ...failureReasons
+        ]));
+        logger.warn('工具调用', '[ToolCall] native_tool_attempt_detected', {
+            ...meta,
+            attempt,
+            reasons: nativeFailureReasons
+        });
+        return {
+            resolved: false,
+            nativeToolAttempted: true,
+            failureReasons: nativeFailureReasons,
+            cleanedText: parsed.cleanedText
+        };
     }
 
     logger.warn('工具调用', '[ToolCall] fast_path_failed', {
@@ -617,24 +640,29 @@ export async function runToolCallingPipeline({
         }
 
         const nextAttempt = attempt + 1;
+        const currentNativeAttempted = evalRes.nativeToolAttempted === true || currentResult?.nativeToolAttempted === true;
         const retryPrompt = buildSilentRetryPrompt({
             basePrompt: toolContext.prompt,
             previousOutput: evalRes.cleanedText,
             failureReasons: lastFailureReasons,
             toolChoice: toolContext.toolChoice,
-            sameSession: false
+            sameSession: false,
+            nativeToolAttempted: currentNativeAttempted
         });
 
         logger.info('工具调用', `[ToolCall] silent_retry_${nextAttempt}_start`, {
             ...meta,
             attempt: nextAttempt,
             maxRetries,
+            nativeToolAttempted: currentNativeAttempted,
             reasons: lastFailureReasons
         });
 
         try {
             const retryResult = await retryGenerate(retryPrompt, nextAttempt);
-            if (!retryResult || retryResult.error || !retryResult.text) {
+            const hasRetryText = typeof retryResult?.text === 'string' && retryResult.text.trim().length > 0;
+            const allowEmptyNativeRecovery = retryResult?.nativeToolAttempted === true && !retryResult?.error;
+            if (!retryResult || retryResult.error || (!hasRetryText && !allowEmptyNativeRecovery)) {
                 logger.warn('工具调用', `[ToolCall] silent_retry_${nextAttempt}_failed`, {
                     ...meta,
                     attempt: nextAttempt,
@@ -653,7 +681,25 @@ export async function runToolCallingPipeline({
         }
     }
 
-    // 达到上限仍失败：安全降级透传首次主模型原始正文，绝不让临时纠错提示污染客户端响应
+    // 达到上限仍失败：若有首次安全正文则安全降级透传（绝不让临时纠错提示污染客户端响应）；
+    // 若首次与重试均无有效正文（如纯原生误调且正文为空），明确返回错误避免向客户端吐出空成功响应。
+    const fallbackContent = (initialCleanText || initialRawText || '').trim();
+    if (!fallbackContent) {
+        logger.warn('工具调用', '[ToolCall] degraded_empty_failed', {
+            ...meta,
+            maxRetries,
+            reasons: lastFailureReasons
+        });
+        return {
+            mode: 'error',
+            error: '模型反复误调平台原生工具且未输出有效正文或合法 XML 工具调用',
+            content: null,
+            reasoning: initialReasoning,
+            path: 'degraded_empty_failed',
+            degraded: true
+        };
+    }
+
     logger.warn('工具调用', '[ToolCall] degraded_plain_text', {
         ...meta,
         maxRetries,

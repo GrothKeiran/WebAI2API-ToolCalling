@@ -26,7 +26,15 @@ const VIEWPORTS = [
  * - 发送按钮 `button.send-button[aria-label="发送"]`（空输入时使用 `send-button--disabled` 类，原生 `disabled` 为 false！）
  * - 页面内事件探针：记录 `mousemove`、`mousedown`、`mouseup`、`click`、侧栏误点次数与 `NaN` 坐标
  */
-function buildChatglmFixtureHtml({ initialMode = 'task', initialNetworkOn = true, forceTaskStreamBug = false } = {}) {
+function buildChatglmFixtureHtml({
+    initialMode = 'task',
+    initialNetworkOn = true,
+    forceTaskStreamBug = false,
+    sidebarCollapsed = false,
+    strictHoverClose = true,
+    dropNetSubmenuTimes = 0,
+    offsetSubmenuY = 0
+} = {}) {
     return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -37,15 +45,16 @@ function buildChatglmFixtureHtml({ initialMode = 'task', initialNetworkOn = true
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: sans-serif; }
   html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; color: #1f2329; }
   .app-shell { display: flex; width: 100vw; height: 100vh; }
-  aside.sidebar { width: 220px; flex-shrink: 0; border-right: 1px solid #eceef2; padding: 12px; display: flex; flex-direction: column; gap: 8px; background: #f8f9fb; }
+  aside.sidebar { width: ${sidebarCollapsed ? '0px' : '220px'}; flex-shrink: 0; border-right: ${sidebarCollapsed ? 'none' : '1px solid #eceef2'}; padding: ${sidebarCollapsed ? '0px' : '12px'}; display: ${sidebarCollapsed ? 'none' : 'flex'}; flex-direction: column; gap: 8px; background: #f8f9fb; }
   @media (max-width: 820px) {
-    aside.sidebar { width: 64px; padding: 8px; }
+    aside.sidebar { width: ${sidebarCollapsed ? '0px' : '64px'}; padding: ${sidebarCollapsed ? '0px' : '8px'}; }
     aside.sidebar .label { display: none; }
   }
   .sidebar-nav__item { height: 36px; border: 1px solid #e0e3eb; border-radius: 8px; background: #fff; cursor: pointer; padding: 0 10px; text-align: left; }
   main.chat-main { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; padding: 16px; position: relative; overflow: hidden; }
   .chat-list { flex: 1; width: 100%; max-width: 720px; overflow-y: auto; padding-bottom: 12px; }
-  .chat-sender { width: 100%; max-width: 720px; border: 1px solid #dce1eb; border-radius: 16px; padding: 12px 14px; background: #fff; position: relative; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }
+  .underlying-trap-btn { position: fixed; left: 260px; bottom: 96px; width: 140px; height: 36px; border: 1px dashed #d0d5dd; background: #fafafa; color: #999; font-size: 11px; z-index: 10; }
+  .chat-sender { width: 100%; max-width: 720px; border: 1px solid #dce1eb; border-radius: 16px; padding: 12px 14px; background: #fff; position: relative; box-shadow: 0 2px 10px rgba(0,0,0,0.04); z-index: 20; }
   textarea.el-textarea__inner { width: 100%; min-height: 54px; max-height: 120px; border: none; outline: none; resize: none; font-size: 14px; line-height: 1.5; }
   .sender-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: nowrap; }
   .toolbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -63,12 +72,14 @@ function buildChatglmFixtureHtml({ initialMode = 'task', initialNetworkOn = true
   .el-popper { position: fixed; z-index: 2000; background: #fff; border: 1px solid #dce1eb; border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); padding: 6px; display: none; }
   .el-popper.open { display: block; }
   .chat-sender-think-popover { right: 56px; bottom: 84px; width: 220px; }
-  .sender-think-sub-popover { right: 282px; bottom: 84px; width: 170px; }
-  .chat-sender-add-popover { left: 24px; bottom: 84px; width: 170px; }
-  .chat-sender-network-popover { left: 200px; bottom: 84px; width: 190px; }
+  .sender-think-sub-popover { right: 282px; bottom: ${84 + offsetSubmenuY}px; width: 170px; }
+  .chat-sender-add-popover { left: ${sidebarCollapsed ? 24 : 236}px; bottom: 84px; width: 170px; }
+  .chat-sender-network-popover { left: ${sidebarCollapsed ? 200 : 412}px; bottom: ${84 + offsetSubmenuY}px; width: 210px; }
   @media (max-width: 820px) {
     .chat-sender-think-popover { right: 12px; bottom: 84px; width: 200px; }
-    .sender-think-sub-popover { right: 218px; bottom: 84px; width: 150px; }
+    .sender-think-sub-popover { right: 218px; bottom: ${84 + offsetSubmenuY}px; width: 150px; }
+    .chat-sender-add-popover { left: ${sidebarCollapsed ? 16 : 74}px; bottom: 84px; width: 165px; }
+    .chat-sender-network-popover { left: ${sidebarCollapsed ? 186 : 244}px; bottom: ${84 + offsetSubmenuY}px; width: 200px; }
   }
   .sender-think-menu__row--model,
   .sender-think-menu__row--has-submenu,
@@ -92,6 +103,7 @@ function buildChatglmFixtureHtml({ initialMode = 'task', initialNetworkOn = true
     <button type="button" class="sidebar-nav__item" aria-label="搜索历史"><span class="label">搜索历史</span></button>
   </aside>
   <main class="chat-main">
+    <button type="button" class="underlying-trap-btn" id="trapBtn">底层不可误点按钮</button>
     <div class="chat-list"><div class="messages-wrapper" id="messages"></div></div>
     <div class="chat-sender" id="sender">
       <textarea class="el-textarea__inner" placeholder="${initialMode === 'task' ? '处理复杂工作' : '和我聊聊天吧～'}"></textarea>
@@ -155,6 +167,8 @@ window.__PROBE__ = {
   mouseups: [],
   clicks: [],
   sidebarClicks: 0,
+  trapClicks: 0,
+  submenuHoverClosedCount: 0,
   nanEvents: 0,
   sendCount: 0
 };
@@ -168,6 +182,7 @@ document.addEventListener('mouseup', e => rec(window.__PROBE__.mouseups, e), tru
 document.addEventListener('click', e => {
   rec(window.__PROBE__.clicks, e);
   if (e.target.closest('aside.sidebar')) window.__PROBE__.sidebarClicks += 1;
+  if (e.target.closest('#trapBtn')) window.__PROBE__.trapClicks += 1;
 }, true);
 
 const state = {
@@ -177,7 +192,9 @@ const state = {
   effort: 'low',
   effortLabel: '快速',
   isNetworking: ${JSON.stringify(initialNetworkOn)},
-  forceTaskStreamBug: ${JSON.stringify(forceTaskStreamBug)}
+  forceTaskStreamBug: ${JSON.stringify(forceTaskStreamBug)},
+  strictHoverClose: ${JSON.stringify(strictHoverClose)},
+  remainingNetDrops: ${JSON.stringify(dropNetSubmenuTimes)}
 };
 
 const textarea = document.querySelector('textarea.el-textarea__inner');
@@ -236,8 +253,82 @@ document.querySelectorAll('.sender-think-menu__row--model').forEach(btn => {
   });
 });
 
+// 真实 Element Plus el-popover 悬停二级菜单生命周期：离开父项与子菜单热区立即收起子菜单（严禁静态常开掩盖轨迹越界）
+function attachRealHoverSubmenu(parentEl, subPopEl, isParentPopOpen, options = {}) {
+  let hoveringParent = false;
+  let hoveringSub = false;
+  let closeTimer = null;
+  let moveStepsSinceOpen = 0;
+
+  const cancelClose = () => {
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  };
+  const scheduleClose = () => {
+    if (!state.strictHoverClose) return;
+    cancelClose();
+    closeTimer = setTimeout(() => {
+      if (!hoveringParent && !hoveringSub && subPopEl.classList.contains('open')) {
+        subPopEl.classList.remove('open');
+        window.__PROBE__.submenuHoverClosedCount += 1;
+      }
+    }, 35);
+  };
+
+  parentEl.addEventListener('mouseenter', () => {
+    hoveringParent = true;
+    cancelClose();
+    if (isParentPopOpen()) {
+      moveStepsSinceOpen = 0;
+      subPopEl.classList.add('open');
+    }
+  });
+  parentEl.addEventListener('mouseleave', () => {
+    hoveringParent = false;
+    scheduleClose();
+  });
+  subPopEl.addEventListener('mouseenter', () => {
+    hoveringSub = true;
+    cancelClose();
+  });
+  subPopEl.addEventListener('mouseleave', () => {
+    hoveringSub = false;
+    scheduleClose();
+  });
+
+  // 在任意 mousemove 上实时检查点位是否划出父项与子菜单之外（复现贝塞尔大弧线划出热区立即收起子菜单）
+  document.addEventListener('mousemove', (e) => {
+    if (!subPopEl.classList.contains('open')) return;
+    const pr = parentEl.getBoundingClientRect();
+    const sr = subPopEl.getBoundingClientRect();
+    const inParent = e.clientX >= pr.left - 3 && e.clientX <= pr.right + 3 && e.clientY >= pr.top - 3 && e.clientY <= pr.bottom + 3;
+    const inSub = e.clientX >= sr.left - 3 && e.clientX <= sr.right + 3 && e.clientY >= sr.top - 3 && e.clientY <= sr.bottom + 3;
+    // 可选故障注入：当鼠标从父项实际进入子菜单移动途中触发意外收起（避免在 safeHover 父项期间被提前消耗）
+    if (options.enableDropFault && state.remainingNetDrops > 0 && inSub) {
+      moveStepsSinceOpen += 1;
+      if (moveStepsSinceOpen >= 2) {
+        state.remainingNetDrops -= 1;
+        hoveringParent = false;
+        hoveringSub = false;
+        subPopEl.classList.remove('open');
+        window.__PROBE__.submenuHoverClosedCount += 1;
+        return;
+      }
+    }
+    if (!state.strictHoverClose) return;
+    if (!inParent && !inSub) {
+      hoveringParent = false;
+      hoveringSub = false;
+      subPopEl.classList.remove('open');
+      window.__PROBE__.submenuHoverClosedCount += 1;
+    }
+  }, true);
+}
+
 const effortEntry = document.getElementById('effortEntry');
-effortEntry.addEventListener('mouseenter', () => { if (thinkPop.classList.contains('open')) thinkSubPop.classList.add('open'); });
+attachRealHoverSubmenu(effortEntry, thinkSubPop, () => thinkPop.classList.contains('open'));
 effortEntry.addEventListener('click', (e) => { e.stopPropagation(); thinkSubPop.classList.add('open'); });
 
 document.querySelectorAll('.sender-think-sub-menu__row').forEach(btn => {
@@ -257,7 +348,7 @@ addBtn.addEventListener('click', (e) => {
 });
 
 const netEntry = document.getElementById('netEntry');
-netEntry.addEventListener('mouseenter', () => { if (addPop.classList.contains('open')) netPop.classList.add('open'); });
+attachRealHoverSubmenu(netEntry, netPop, () => addPop.classList.contains('open'), { enableDropFault: true });
 netEntry.addEventListener('click', (e) => { e.stopPropagation(); netPop.classList.add('open'); });
 
 document.querySelectorAll('.sender-network-menu__row').forEach(btn => {
@@ -421,6 +512,7 @@ test('ChatGLM 真实 Chromium 多视口离线布局与连续切模回归 (1280x7
                 assert.equal(probe.netBadgeActive, false, `${vp.name} R${i + 1}: 联网不得处于激活态`);
                 assert.equal(probe.openPopovers, 0, `${vp.name} R${i + 1}: 不得残留打开的浮层`);
                 assert.equal(probe.sidebarClicks, 0, `${vp.name} R${i + 1}: 不得误点侧边栏`);
+                assert.equal(probe.trapClicks, 0, `${vp.name} R${i + 1}: 不得误点底层按钮`);
                 assert.equal(probe.nanEvents, 0, `${vp.name} R${i + 1}: 不得产生任何 NaN 鼠标坐标`);
                 assert.equal(probe.sendCount, 1, `${vp.name} R${i + 1}: 每轮必须精确发送 1 次`);
                 assert.ok(probe.mousemoves.length >= 15, `${vp.name} R${i + 1}: 必须存在真实多步 mousemove 动画，实际 ${probe.mousemoves.length}`);
@@ -474,6 +566,142 @@ test('ChatGLM 真实 Chromium 多视口离线布局与连续切模回归 (1280x7
         assert.ok(guardRes.error && guardRes.error.includes('task_mode_stream_blocked'), `应拦截任务流，实际: ${JSON.stringify(guardRes)}`);
         assert.equal(leakedTaskStream, 0, '任务流请求绝不得放行至上游');
         await guardCtx.close();
+    } finally {
+        await browser.close();
+    }
+});
+
+test('ChatGLM 真实 Chromium 悬停二级菜单专项回归（侧栏收起/垂直错位/首次途中关闭恢复一次/连续两次关闭阻断发送且零底层误点）', async () => {
+    const browser = await chromium.launch({
+        executablePath: '/usr/bin/chromium',
+        headless: true,
+        args: ['--no-sandbox']
+    });
+
+    const runScenario = async ({ viewport, sidebarCollapsed, dropNetSubmenuTimes, offsetSubmenuY }) => {
+        const context = await browser.newContext({ viewport });
+        const page = await context.newPage();
+        page._humanizeCursorMode = true;
+        page.cursor = { getLocation: () => ({ x: 10, y: 10 }) };
+        const capturedPayloads = [];
+
+        await context.route(`${CHATGLM_ORIGIN}/**`, async (route) => {
+            const req = route.request();
+            if (req.url() === `${CHATGLM_ORIGIN}/` && req.method() === 'GET') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: buildChatglmFixtureHtml({
+                        initialMode: 'chat',
+                        initialNetworkOn: true,
+                        sidebarCollapsed,
+                        strictHoverClose: true,
+                        dropNetSubmenuTimes,
+                        offsetSubmenuY
+                    })
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async (overrides = {}) => {
+                                const req = target.request();
+                                const rawBody = overrides?.postData ?? req.postData();
+                                capturedPayloads.push(typeof rawBody === 'string' ? JSON.parse(rawBody) : req.postDataJSON());
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: makeMockSseBody('HOVER_RECOVER_OK')
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            const res = await chatglmManifest.generate(
+                { page, config: {} },
+                'Submenu corridor hover test prompt (> 50 chars) verifying sidebar collapse and safe recovery.',
+                [],
+                'glm-5.4-thinking',
+                { skipDomFallbackDelay: true, controlClickTimeoutMs: 6000 }
+            );
+            const probe = await page.evaluate(() => ({
+                ...window.__PROBE__,
+                openPopovers: document.querySelectorAll('.el-popper.open').length,
+                netBadgeVisible: document.querySelector('button.network-status-button')?.classList.contains('visible') || false
+            }));
+            return { res, probe, capturedPayloads };
+        } finally {
+            await context.close();
+        }
+    };
+
+    try {
+        // 1. 侧栏收起 + 1080x640 + 垂直错位（复现不开侧边栏时的真实悬停关闭场景）：走廊轨迹一次通过，零误点
+        const s1 = await runScenario({
+            viewport: { width: 1080, height: 640 },
+            sidebarCollapsed: true,
+            dropNetSubmenuTimes: 0,
+            offsetSubmenuY: 18
+        });
+        assert.equal(s1.res.error, undefined, `侧栏收起走廊测试不应报错: ${s1.res.error}`);
+        assert.equal(s1.res.text, 'HOVER_RECOVER_OK');
+        assert.equal(s1.probe.netBadgeVisible, true);
+        assert.equal(s1.probe.openPopovers, 0);
+        assert.equal(s1.probe.trapClicks, 0);
+        assert.equal(s1.probe.nanEvents, 0);
+        assert.equal(s1.probe.sendCount, 1);
+        assert.equal(s1.capturedPayloads[0].meta_data.is_networking, false);
+
+        // 2. 第一次移动途中子菜单意外收起 -> 不误点底层，收起浮层并重新悬停恢复成功
+        const s2 = await runScenario({
+            viewport: { width: 1100, height: 640 },
+            sidebarCollapsed: true,
+            dropNetSubmenuTimes: 1,
+            offsetSubmenuY: 0
+        });
+        assert.equal(s2.res.error, undefined, `首次途中收起应恢复成功: ${s2.res.error}`);
+        assert.equal(s2.res.text, 'HOVER_RECOVER_OK');
+        assert.equal(s2.probe.netBadgeVisible, true);
+        assert.equal(s2.probe.trapClicks, 0, '子菜单意外收起时绝不得误点底层按钮');
+        assert.equal(s2.probe.openPopovers, 0);
+        assert.equal(s2.probe.sendCount, 1);
+        assert.ok(s2.probe.submenuHoverClosedCount >= 1, '应实际经历一次中途收起再恢复');
+
+        // 3. 连续两次移动途中子菜单都收起 -> 严格阻断发送，零发送、零底层误点
+        const s3 = await runScenario({
+            viewport: { width: 1100, height: 640 },
+            sidebarCollapsed: true,
+            dropNetSubmenuTimes: 3,
+            offsetSubmenuY: 0
+        });
+        assert.ok(s3.res.error && s3.res.error.includes('禁用联网搜索'), `连续失败应阻断发送，实际: ${JSON.stringify(s3.res)}`);
+        assert.equal(s3.probe.sendCount, 0, '无法确认联网关闭时绝不得发送请求');
+        assert.equal(s3.capturedPayloads.length, 0);
+        assert.equal(s3.probe.trapClicks, 0, '连续失败也绝不得误点底层按钮');
+        assert.equal(s3.probe.nanEvents, 0);
     } finally {
         await browser.close();
     }

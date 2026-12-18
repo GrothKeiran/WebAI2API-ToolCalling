@@ -568,6 +568,8 @@ export async function clickChatglmControl(page, locator, options = {}) {
         allowDomFallback = false,
         allowRetryOnUnchanged = false,
         verifyHit = true,
+        pathStyle = 'default',
+        corridor = null,
         meta = {}
     } = options;
 
@@ -598,7 +600,9 @@ export async function clickChatglmControl(page, locator, options = {}) {
             waitStable: false,
             timeout,
             cursorSpeed,
-            verifyHit
+            verifyHit,
+            pathStyle,
+            corridor
         });
         if (typeof verify !== 'function') {
             return true;
@@ -910,20 +914,47 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
             resetPageInteractionState(page);
         }
 
-        // 2. 复核思考强度，若未匹配则展开二级菜单 .sender-think-sub-popover 切换
+        // 2. 复核思考强度，若未匹配则展开二级菜单 .sender-think-sub-popover 切换（走廊拟人轨迹 + 至多一次安全恢复）
         const refreshedTriggerForEffort = (await findTrigger()) || trigger;
         const postModelState = await readChatglmTriggerState(refreshedTriggerForEffort);
         const needEffortSwitch = Boolean(desiredEffortLabel) && !postModelState.effortText.includes(desiredEffortLabel);
 
         if (needEffortSwitch) {
-            await openThinkMenu();
+            const checkEffortApplied = async () => {
+                const latestTrigger = await findTrigger();
+                if (!latestTrigger) return false;
+                const latestState = await readChatglmTriggerState(latestTrigger);
+                return Boolean(desiredEffortLabel) && latestState.effortText.includes(desiredEffortLabel);
+            };
 
-            const subEntry = await findVisibleChatglmControl(page, [
-                'button.sender-think-menu__row--has-submenu',
-                '.sender-think-menu button:has-text("思考强度")'
-            ]);
+            let effortDone = false;
+            let lastEffortError = null;
+            for (let attempt = 0; attempt < 2 && !effortDone; attempt++) {
+                if (attempt > 0) {
+                    logger.debug('适配器', `ChatGLM 思考强度二级菜单首次切换未完成，收起浮层后重试一次 -> ${desiredEffortLabel}`, meta);
+                    await closeChatglmPopups(page, {
+                        popupSelectors: CHATGLM_THINK_POPUP_SELECTORS,
+                        toggleTrigger: (await findTrigger()) || trigger,
+                        alwaysEscape: true,
+                        meta
+                    });
+                    await sleep(140, 220);
+                    if (await checkEffortApplied()) {
+                        effortDone = true;
+                        break;
+                    }
+                }
 
-            if (subEntry) {
+                await openThinkMenu();
+
+                const subEntry = await findVisibleChatglmControl(page, [
+                    'button.sender-think-menu__row--has-submenu',
+                    '.sender-think-menu button:has-text("思考强度")'
+                ]);
+                if (!subEntry) {
+                    break;
+                }
+
                 const isSubOpen = async () => await hasVisibleChatglmPopup(page, ['.sender-think-sub-popover']);
                 if (!(await isSubOpen())) {
                     await safeHover(page, subEntry, {
@@ -959,21 +990,44 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
                     }
                 }
 
-                if (matchedEffortRow) {
-                    logger.info('适配器', `切换 ChatGLM 思考强度 -> ${desiredEffortLabel} (${desiredEffort})`, meta);
-                    await clickChatglmControl(page, matchedEffortRow, {
-                        stage: '选择 ChatGLM 思考强度',
-                        bias: 'button',
-                        timeout: clickTimeoutMs,
-                        allowNativeFallback: false,
-                        allowDomFallback: false,
-                        verifyHit: true,
-                        meta
-                    });
-                    await sleep(160, 260);
-                } else {
+                if (!matchedEffortRow) {
                     logger.debug('适配器', `ChatGLM 思考强度子菜单中未找到 "${desiredEffortLabel}"，将由请求级路由强制对齐 ${desiredEffort}`, meta);
+                    break;
                 }
+
+                const corridor = await measureChatglmSubmenuCorridor(page, subEntry, ['.sender-think-sub-popover']);
+                const clickOpts = {
+                    stage: '选择 ChatGLM 思考强度',
+                    bias: 'button',
+                    timeout: clickTimeoutMs,
+                    allowNativeFallback: false,
+                    allowDomFallback: false,
+                    allowRetryOnUnchanged: false,
+                    verifyHit: true,
+                    meta,
+                    ...(corridor ? { pathStyle: 'submenu', corridor } : {})
+                };
+
+                try {
+                    if (attempt === 0) {
+                        logger.info('适配器', `切换 ChatGLM 思考强度 -> ${desiredEffortLabel} (${desiredEffort})`, meta);
+                    }
+                    await clickChatglmControl(page, matchedEffortRow, clickOpts);
+                    await sleep(160, 260);
+                    effortDone = await waitForChatglmControlState(checkEffortApplied, 800, 100);
+                    if (!effortDone) {
+                        lastEffortError = new Error(`思考强度未切换为 ${desiredEffortLabel}`);
+                    }
+                } catch (err) {
+                    lastEffortError = err;
+                    if (await checkEffortApplied()) {
+                        effortDone = true;
+                    }
+                }
+            }
+
+            if (!effortDone && lastEffortError) {
+                logger.debug('适配器', `ChatGLM 思考强度 UI 切换重试后未确认生效 (${lastEffortError.message})，继续校验菜单关闭并由请求级路由强制对齐 ${desiredEffort}`, meta);
             }
         }
 
@@ -1012,22 +1066,159 @@ export async function selectChatglmModelAndEffort(page, modelConfig, meta = {}) 
 }
 
 /**
- * 检测 ChatGLM 联网状态按钮是否已显示为“已关闭”状态
+ * 测量悬停二级菜单走廊矩形（父项与当前可见子菜单的真实视口盒模型；任一缺失则返回 null）
  * @param {import('playwright-core').Page} page
- * @returns {Promise<{ badgeVisible: boolean, isOff: boolean }>}
+ * @param {import('playwright-core').Locator} parentLocator
+ * @param {string[]} popupSelectors
+ * @returns {Promise<{ parentRect: object, popupRect: object }|null>}
+ */
+async function measureChatglmSubmenuCorridor(page, parentLocator, popupSelectors) {
+    if (!parentLocator || typeof parentLocator.boundingBox !== 'function') return null;
+    try {
+        const parentRect = await parentLocator.boundingBox({ timeout: 800 }).catch(() => null);
+        if (!parentRect || !(parentRect.width > 0 && parentRect.height > 0)) return null;
+        const popupLoc = await findVisibleChatglmControl(page, popupSelectors);
+        if (!popupLoc || typeof popupLoc.boundingBox !== 'function') return null;
+        const popupRect = await popupLoc.boundingBox({ timeout: 800 }).catch(() => null);
+        if (!popupRect || !(popupRect.width > 0 && popupRect.height > 0)) return null;
+        return { parentRect, popupRect };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 精确判断 ChatGLM 联网子菜单选项（如「关闭」）是否明确可见且处于已勾选态（避免隐藏 svg 误判）
+ * @param {import('playwright-core').Locator} optionLocator
+ * @returns {Promise<boolean>}
+ */
+async function isChatglmNetworkOptionChecked(optionLocator) {
+    if (!optionLocator) return false;
+    if (typeof optionLocator.locator === 'function') {
+        const checks = optionLocator.locator('svg.sender-network-menu__check, .sender-network-menu__check');
+        const candidates = await enumerateLocatorCandidates(checks, 4);
+        for (const icon of candidates) {
+            if (await isLocatorClickableVisible(icon)) {
+                return true;
+            }
+        }
+    }
+    if (typeof optionLocator.getAttribute === 'function') {
+        const ariaChecked = ((await optionLocator.getAttribute('aria-checked').catch(() => '')) || '').trim().toLowerCase();
+        const ariaSelected = ((await optionLocator.getAttribute('aria-selected').catch(() => '')) || '').trim().toLowerCase();
+        if (ariaChecked === 'true' || ariaSelected === 'true') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 检测 ChatGLM 联网状态按钮是否已显示为“已关闭”状态（同时暴露是否存在矛盾的 active 状态）
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<{ badgeVisible: boolean, isOff: boolean, isActive: boolean }>}
  */
 async function checkChatglmNetworkOffBadge(page) {
     const badge = await findVisibleChatglmControl(page, ['button.network-status-button']);
     if (!badge) {
-        return { badgeVisible: false, isOff: false };
+        return { badgeVisible: false, isOff: false, isActive: false };
     }
     const cls = ((await badge.getAttribute?.('class').catch(() => '')) || '');
     const active = /(?:^|\s)network-status-button--active(?:\s|$)/.test(cls);
-    return { badgeVisible: true, isOff: !active };
+    return { badgeVisible: true, isOff: !active, isActive: active };
 }
 
 /**
- * 通过页面 `+` 菜单强制关闭 ChatGLM 联网搜索（幂等跳过已关闭状态，并在关闭后验证无残留浮层）
+ * 打开 `+` 菜单 -> 悬停/展开「联网搜索」二级菜单 -> 定位「关闭」选项与父项矩形
+ * @param {import('playwright-core').Page} page
+ * @param {number} clickTimeoutMs
+ * @param {object} meta
+ */
+async function openChatglmNetworkSubmenu(page, clickTimeoutMs, meta) {
+    const addBtn = await findVisibleChatglmControl(page, CHATGLM_ADD_MENU_SELECTORS);
+    if (!addBtn) {
+        return { ok: false, addBtn: null, error: '[禁用联网搜索] 未找到可见的 ChatGLM `+` 工具菜单按钮' };
+    }
+
+    await clickChatglmControl(page, addBtn, {
+        stage: '打开 ChatGLM 工具菜单',
+        bias: 'button',
+        timeout: clickTimeoutMs,
+        allowNativeFallback: false,
+        allowDomFallback: false,
+        allowRetryOnUnchanged: true,
+        verifyHit: true,
+        verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-add-popover', '.chat-sender-add-popover']),
+        verifyTimeoutMs: 1400,
+        meta
+    });
+
+    const addRows = page.locator('button.sender-add-menu__row');
+    const addCandidates = await enumerateLocatorCandidates(addRows, 10);
+    let networkRow = null;
+    for (const row of addCandidates) {
+        if (!(await isLocatorClickableVisible(row))) continue;
+        const txt = ((await row.innerText?.().catch(() => '')) || '').trim();
+        if (/联网搜索|联网|网络搜索|Web\s*Search/i.test(txt)) {
+            networkRow = row;
+            break;
+        }
+    }
+
+    if (!networkRow) {
+        await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta });
+        return { ok: false, addBtn, error: '[禁用联网搜索] ChatGLM `+` 菜单中未找到「联网搜索」项' };
+    }
+
+    const isNetworkMenuOpen = async () => await hasVisibleChatglmPopup(page, ['.chat-sender-network-popover']);
+    if (!(await isNetworkMenuOpen())) {
+        await safeHover(page, networkRow, {
+            bias: 'center',
+            timeout: Math.min(clickTimeoutMs, 3500),
+            cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED
+        }).catch(() => { });
+        await sleep(180, 280);
+    }
+    if (!(await isNetworkMenuOpen())) {
+        await clickChatglmControl(page, networkRow, {
+            stage: '展开 ChatGLM 联网搜索子菜单',
+            bias: 'button',
+            timeout: clickTimeoutMs,
+            allowNativeFallback: false,
+            allowDomFallback: false,
+            verifyHit: true,
+            verify: isNetworkMenuOpen,
+            verifyTimeoutMs: 1400,
+            meta
+        });
+    }
+
+    const netRows = page.locator('button.sender-network-menu__row');
+    const netCandidates = await enumerateLocatorCandidates(netRows, 8);
+    let closeOption = null;
+    for (const row of netCandidates) {
+        if (!(await isLocatorClickableVisible(row))) continue;
+        const txt = ((await row.innerText?.().catch(() => '')) || '').trim();
+        if (/关闭|不再联网/.test(txt)) {
+            closeOption = row;
+            break;
+        }
+    }
+
+    if (!closeOption) {
+        await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta });
+        return { ok: false, addBtn, error: '[禁用联网搜索] 联网子菜单中未找到「关闭」选项' };
+    }
+
+    return { ok: true, addBtn, networkRow, closeOption };
+}
+
+/**
+ * 通过页面 `+` 菜单强制关闭 ChatGLM 联网搜索：
+ * - 幂等跳过已确认关闭态；
+ * - 使用走廊拟人轨迹（pathStyle='submenu'）由「联网搜索」平滑进入二级菜单点击「关闭」，避免弧线划出热区导致子菜单收起；
+ * - 若首次移动/点击途中菜单收起或未确认生效，安全收起浮层后重新悬停并最多恢复一次；
+ * - 成功必须具备明确 UI 证据（关闭徽标非激活态，或重开菜单后「关闭」可见勾选且无矛盾激活态）；两次仍无法确认则阻止发送。
  * @param {import('playwright-core').Page} page
  * @param {object} [meta={}]
  * @returns {Promise<{ ok: boolean, alreadyDisabled?: boolean, updated?: boolean, error?: string }>}
@@ -1052,124 +1243,140 @@ export async function ensureChatglmWebSearchDisabled(page, meta = {}) {
             return { ok: true, alreadyDisabled: true };
         }
 
-        // 2. 点击 `+` 菜单按钮
-        addBtn = await findVisibleChatglmControl(page, CHATGLM_ADD_MENU_SELECTORS);
-        if (!addBtn) {
-            return { ok: false, error: '[禁用联网搜索] 未找到可见的 ChatGLM `+` 工具菜单按钮' };
-        }
+        let lastAttemptError = '';
+        for (let attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0) {
+                logger.warn('适配器', `ChatGLM 关闭联网搜索第 1 次尝试未确认生效 (${lastAttemptError || 'badge_unverified'})，收起浮层后重新悬停重试一次...`, meta);
+                const resetClose = await closeChatglmPopups(page, {
+                    popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+                    toggleTrigger: addBtn,
+                    alwaysEscape: true,
+                    meta
+                });
+                if (!resetClose.closed) {
+                    return { ok: false, error: '[禁用联网搜索] 重试前无法收起残留联网菜单，已阻止发送' };
+                }
+                await sleep(140, 220);
 
-        await clickChatglmControl(page, addBtn, {
-            stage: '打开 ChatGLM 工具菜单',
-            bias: 'button',
-            timeout: clickTimeoutMs,
-            allowNativeFallback: false,
-            allowDomFallback: false,
-            allowRetryOnUnchanged: true,
-            verifyHit: true,
-            verify: async () => await hasVisibleChatglmPopup(page, ['.el-popper.chat-sender-add-popover', '.chat-sender-add-popover']),
-            verifyTimeoutMs: 1400,
-            meta
-        });
-
-        // 3. 找到「联网搜索」入口并展开二级菜单
-        const addRows = page.locator('button.sender-add-menu__row');
-        const addCandidates = await enumerateLocatorCandidates(addRows, 10);
-        let networkRow = null;
-        for (const row of addCandidates) {
-            if (!(await isLocatorClickableVisible(row))) continue;
-            const txt = ((await row.innerText?.().catch(() => '')) || '').trim();
-            if (/联网搜索|联网|网络搜索|Web\s*Search/i.test(txt)) {
-                networkRow = row;
-                break;
+                // 重试前先检查是否其实已经关闭成功
+                const retryBadge = await checkChatglmNetworkOffBadge(page);
+                if (retryBadge.badgeVisible && retryBadge.isOff) {
+                    logger.info('适配器', 'ChatGLM 内置「联网搜索」已关闭并校验生效', meta);
+                    return { ok: true, updated: true };
+                }
             }
-        }
 
-        if (!networkRow) {
-            await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta });
-            return { ok: false, error: '[禁用联网搜索] ChatGLM `+` 菜单中未找到「联网搜索」项' };
-        }
+            const opened = await openChatglmNetworkSubmenu(page, clickTimeoutMs, meta);
+            addBtn = opened.addBtn || addBtn;
+            if (!opened.ok) {
+                lastAttemptError = opened.error;
+                continue;
+            }
 
-        const isNetworkMenuOpen = async () => await hasVisibleChatglmPopup(page, ['.chat-sender-network-popover']);
-        if (!(await isNetworkMenuOpen())) {
-            await safeHover(page, networkRow, {
-                bias: 'center',
-                timeout: Math.min(clickTimeoutMs, 3500),
-                cursorSpeed: CHATGLM_CONTROL_CURSOR_SPEED
-            }).catch(() => { });
-            await sleep(180, 280);
-        }
-        if (!(await isNetworkMenuOpen())) {
-            await clickChatglmControl(page, networkRow, {
-                stage: '展开 ChatGLM 联网搜索子菜单',
-                bias: 'button',
-                timeout: clickTimeoutMs,
-                allowNativeFallback: false,
-                allowDomFallback: false,
-                verifyHit: true,
-                verify: isNetworkMenuOpen,
-                verifyTimeoutMs: 1400,
+            const { networkRow, closeOption } = opened;
+
+            // 若「关闭」已明确可见勾选且工具栏无矛盾 active 徽标，幂等关闭菜单返回
+            const currentBadge = await checkChatglmNetworkOffBadge(page);
+            const alreadyChecked = !currentBadge.isActive && await isChatglmNetworkOptionChecked(closeOption);
+            if (alreadyChecked) {
+                const closedRes = await closeChatglmPopups(page, {
+                    popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+                    toggleTrigger: addBtn,
+                    alwaysEscape: true,
+                    meta
+                });
+                if (!closedRes.closed) {
+                    return { ok: false, error: '[禁用联网搜索] 联网菜单未能正常收起' };
+                }
+                if (attempt > 0) {
+                    logger.info('适配器', 'ChatGLM 内置「联网搜索」已通过重开菜单勾选态校验关闭生效', meta);
+                    return { ok: true, updated: true };
+                }
+                return { ok: true, alreadyDisabled: true };
+            }
+
+            const corridor = await measureChatglmSubmenuCorridor(page, networkRow, ['.chat-sender-network-popover']);
+            if (attempt === 0) {
+                logger.info('适配器', '关闭 ChatGLM 内置「联网搜索」...', meta);
+            }
+
+            try {
+                await clickChatglmControl(page, closeOption, {
+                    stage: '选择关闭联网搜索',
+                    bias: 'button',
+                    timeout: clickTimeoutMs,
+                    allowNativeFallback: false,
+                    allowDomFallback: false,
+                    allowRetryOnUnchanged: false,
+                    verifyHit: true,
+                    meta,
+                    ...(corridor ? { pathStyle: 'submenu', corridor } : {})
+                });
+            } catch (clickErr) {
+                lastAttemptError = clickErr?.message || 'close_option_click_failed';
+                // 即使点击抛错也检查是否已经达成关闭态（避免重复点击）
+                const postErrBadge = await checkChatglmNetworkOffBadge(page);
+                if (postErrBadge.badgeVisible && postErrBadge.isOff) {
+                    const closedAfterErr = await closeChatglmPopups(page, {
+                        popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+                        toggleTrigger: addBtn,
+                        meta
+                    });
+                    if (closedAfterErr.closed) {
+                        logger.info('适配器', 'ChatGLM 内置「联网搜索」已关闭并校验生效', meta);
+                        return { ok: true, updated: true };
+                    }
+                }
+                continue;
+            }
+
+            await sleep(160, 260);
+            const closedRes = await closeChatglmPopups(page, {
+                popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+                toggleTrigger: addBtn,
                 meta
             });
-        }
-
-        // 4. 在子菜单中查找「关闭 / 不再联网获取信息」
-        const netRows = page.locator('button.sender-network-menu__row');
-        const netCandidates = await enumerateLocatorCandidates(netRows, 8);
-        let closeOption = null;
-        for (const row of netCandidates) {
-            if (!(await isLocatorClickableVisible(row))) continue;
-            const txt = ((await row.innerText?.().catch(() => '')) || '').trim();
-            if (/关闭|不再联网/.test(txt)) {
-                closeOption = row;
-                break;
-            }
-        }
-
-        if (!closeOption) {
-            await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta });
-            return { ok: false, error: '[禁用联网搜索] 联网子菜单中未找到「关闭」选项' };
-        }
-
-        // 若「关闭」已带勾选图标，幂等关闭菜单返回
-        const alreadyChecked = typeof closeOption.locator === 'function'
-            ? (await closeOption.locator('svg.sender-network-menu__check, .sender-network-menu__check').count().catch(() => 0)) > 0
-            : false;
-        if (alreadyChecked) {
-            const closedRes = await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta });
             if (!closedRes.closed) {
-                return { ok: false, error: '[禁用联网搜索] 联网菜单未能正常收起' };
+                lastAttemptError = 'menu_not_closed';
+                continue;
             }
-            return { ok: true, alreadyDisabled: true };
+
+            const badgeVerified = await waitForChatglmControlState(async () => {
+                const st = await checkChatglmNetworkOffBadge(page);
+                return st.badgeVisible && st.isOff;
+            }, 1200, 100);
+
+            if (badgeVerified) {
+                logger.info('适配器', 'ChatGLM 内置「联网搜索」已关闭并校验生效', meta);
+                return { ok: true, updated: true };
+            }
+
+            lastAttemptError = 'network-status-button 未进入关闭态';
         }
 
-        logger.info('适配器', '关闭 ChatGLM 内置「联网搜索」...', meta);
-        await clickChatglmControl(page, closeOption, {
-            stage: '选择关闭联网搜索',
-            bias: 'button',
-            timeout: clickTimeoutMs,
-            allowNativeFallback: false,
-            allowDomFallback: false,
-            verifyHit: true,
-            meta
-        });
-
-        await sleep(160, 260);
-        const closedRes = await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, meta });
-        if (!closedRes.closed) {
-            return { ok: false, error: '[禁用联网搜索] 关闭联网后菜单未能正常收起，已阻止发送' };
+        // 两次点击后若仍未见关闭徽标，做一次只读重开菜单确认（兼容不渲染徽标但明确勾选「关闭」的 UI 变体，前提无矛盾激活态）
+        const finalBadge = await checkChatglmNetworkOffBadge(page);
+        if (!finalBadge.isActive) {
+            const verifyOpened = await openChatglmNetworkSubmenu(page, clickTimeoutMs, meta).catch(() => ({ ok: false }));
+            if (verifyOpened.ok) {
+                const confirmedChecked = await isChatglmNetworkOptionChecked(verifyOpened.closeOption);
+                const verifyClosed = await closeChatglmPopups(page, {
+                    popupSelectors: CHATGLM_ADD_POPUP_SELECTORS,
+                    toggleTrigger: verifyOpened.addBtn || addBtn,
+                    alwaysEscape: true,
+                    meta
+                });
+                if (confirmedChecked && verifyClosed.closed) {
+                    logger.info('适配器', 'ChatGLM 内置「联网搜索」已通过重开菜单勾选态校验关闭生效', meta);
+                    return { ok: true, updated: true };
+                }
+            }
         }
 
-        const badgeVerified = await waitForChatglmControlState(async () => {
-            const st = await checkChatglmNetworkOffBadge(page);
-            return st.badgeVisible && st.isOff;
-        }, 1200, 100);
-
-        if (!badgeVerified) {
-            return { ok: false, error: '[禁用联网搜索] 未能确认 ChatGLM 联网搜索已关闭 (network-status-button 未进入关闭态)' };
-        }
-
-        logger.info('适配器', 'ChatGLM 内置「联网搜索」已关闭并校验生效', meta);
-        return { ok: true, updated: true };
+        return {
+            ok: false,
+            error: `[禁用联网搜索] 未能确认 ChatGLM 联网搜索已关闭 (${lastAttemptError || 'network-status-button 未进入关闭态'})`
+        };
     } catch (e) {
         await closeChatglmPopups(page, { popupSelectors: CHATGLM_ADD_POPUP_SELECTORS, toggleTrigger: addBtn, alwaysEscape: true, meta }).catch(() => { });
         return { ok: false, error: `关闭 ChatGLM 联网搜索失败: ${e.message}` };
@@ -1882,6 +2089,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
         let textContent = parsedResult.text || '';
         const thinkingContent = parsedResult.reasoning || '';
+        const nativeToolAttempted = parsedResult.nativeToolAttempted === true;
 
         if (!textContent) {
             diagnostics.domAttempted = true;
@@ -1902,13 +2110,29 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
         }
 
+        if (nativeToolAttempted) {
+            logger.warn('适配器', `ChatGLM SSE 检测到平台原生工具/MCP 调用块 (nativeToolChunks=${diagnostics.nativeToolChunks ?? 0})，已过滤且不混入正文`, meta);
+        }
+
+        // 工具调用模式且 SSE 已明确正常完成、并检测到原生工具误调时，允许空正文透传给工具调用流水线触发静默纠错；
+        // 普通聊天或非原生误调空正文仍按原逻辑报错。
         if (!textContent || textContent.trim() === '') {
+            if (nativeToolAttempted && meta?.allowNativeToolRecovery === true) {
+                const recoveryResult = { text: '', nativeToolAttempted: true };
+                if (thinkingContent.trim()) {
+                    recoveryResult.reasoning = thinkingContent.trim();
+                }
+                return recoveryResult;
+            }
             logger.warn('适配器', `ChatGLM 回复内容为空 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
             return { error: '回复内容为空' };
         }
 
         logger.info('适配器', `已获取 ChatGLM 文本内容 (${textContent.length} 字符)`, meta);
         const result = { text: textContent.trim() };
+        if (nativeToolAttempted) {
+            result.nativeToolAttempted = true;
+        }
         if (thinkingContent.trim()) {
             logger.info('适配器', `已获取 ChatGLM 思考过程 (${thinkingContent.trim().length} 字符)`, meta);
             result.reasoning = thinkingContent.trim();

@@ -168,10 +168,12 @@ export function createQueueManager(queueConfig, callbacks) {
                     })
                     : null;
 
+                const allowNativeToolRecovery = toolContext.toolChoice?.mode !== 'none';
                 const generateMeta = {
                     id,
                     reasoning,
-                    disableWebTools: !!disableWebTools
+                    disableWebTools: !!disableWebTools,
+                    allowNativeToolRecovery
                 };
 
                 if (streamController) {
@@ -229,11 +231,35 @@ export function createQueueManager(queueConfig, callbacks) {
                             id,
                             reasoning,
                             disableWebTools: !!disableWebTools,
+                            allowNativeToolRecovery,
                             silentRetryAttempt: attempt
                         });
                     },
                     meta: { id, modelId, modelName }
                 });
+
+                if (pipelineResult.mode === 'error') {
+                    stopHeartbeat();
+                    await incrementFailed();
+                    const errMsg = pipelineResult.error || '工具调用生成结果为空';
+                    try {
+                        updateRecord(id, {
+                            status: 'failed',
+                            errorMessage: errMsg,
+                            reasoningContent: pipelineResult.reasoning || null,
+                            durationMs: Date.now() - startTime
+                        });
+                    } catch (e) {
+                        logger.debug('服务器', `更新历史记录失败: ${e.message}`);
+                    }
+                    sendApiError(res, {
+                        code: ERROR_CODES.GENERATION_FAILED,
+                        message: errMsg,
+                        status: 502,
+                        isStreaming
+                    });
+                    return;
+                }
 
                 stopHeartbeat();
                 await incrementSuccess();

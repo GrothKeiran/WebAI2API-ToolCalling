@@ -257,6 +257,10 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
 
     return [
         '=== 工具调用协议 (Tools) ===',
+        '当前环境是纯文本 XML 工具桥接器。This is a text-only XML tool bridge.',
+        '禁止调用平台原生 function、tool、MCP、记忆或上下文服务（包括 qingyan-context 等内置工具）。Never invoke platform-native functions, tools, MCP, or qingyan-context.',
+        '所有已声明的外部工具只能通过最终回答正文中的 XML 调用块触发。Declared tools can ONLY be invoked by emitting XML <tool_call> blocks in the final answer.',
+        '',
         '可用工具签名 (TypeScript):',
         '```ts',
         tsSignatures,
@@ -268,40 +272,40 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
         '<param name="参数名">参数原始值（保持双引号、反斜杠、换行原样输出；object/array 参数填合法 JSON）</param>',
         '</tool_call>',
         '',
-        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆或其他内置工具。 4) 需要调用时严格输出 XML <tool_call>，输出 </tool_call> 后立即结束本轮，严禁自行执行或编造 <tool_result>。`
+        `规则：1) ${choiceRule} 2) ${parallelRule} 3) 仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他内置工具。 4) 需要调用时严格在正文输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call>，输出 </tool_call> 后立即结束本轮，严禁自行执行或编造 <tool_result>。`
     ].join('\n');
 }
 
 /**
- * 【尾部锚定】追加极短格式提醒
+ * 【尾部锚定】追加极短双语格式提醒（明确禁用平台原生 function/MCP 与 qingyan-context）
  * @param {{mode: 'auto'|'none'|'required'|'specific', name?: string}} toolChoice
  * @returns {string}
  */
 export function buildTailReminder(toolChoice) {
     if (toolChoice?.mode === 'none') {
         return [
-            '[格式提醒] 本轮禁止调用任何外部或网页内置工具，请直接用纯文本作答；',
-            '严禁输出 <tool_call> 或自行编造 <tool_result> 标签。'
+            '[格式提醒] 当前为纯文本桥接环境（Text-only bridge）。本轮禁止调用任何外部或网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆），请直接用纯文本作答；',
+            'Never invoke platform-native functions, tools, MCP, or qingyan-context. 严禁输出 <tool_call> 或自行编造 <tool_result> 标签。'
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'specific' && toolChoice.name) {
         return [
-            `[格式提醒] 本轮必须调用外部工具 ${toolChoice.name}（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>${toolChoice.name}</name><param name="参数名">原始值</param></tool_call> 输出；`,
-            '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+            `[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <tool_call><name>${toolChoice.name}</name><param name="参数名">原始值</param></tool_call> 调用外部工具 ${toolChoice.name}。`,
+            'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
         ].join('\n');
     }
 
     if (toolChoice?.mode === 'required') {
         return [
-            '[格式提醒] 本轮必须调用声明的外部工具（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出；',
-            '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+            '[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；本轮必须通过在正文输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 调用声明的外部工具。',
+            'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
         ].join('\n');
     }
 
     return [
-        '[格式提醒] 如需调用工具，仅允许调用上述声明的外部工具（禁止使用网页内置搜索/代码解释器/记忆等内置工具），严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出（字符串保持原样无需 JSON 转义）；',
-        '输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
+        '[格式提醒] 当前为纯文本 XML 工具桥接器（This is a text-only XML tool bridge）。禁止使用网页内置工具及平台原生 function/tool/MCP（包括 qingyan-context、内置搜索/代码解释器/记忆）；如需调用声明的外部工具，唯一方式是在最终正文直接输出 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call>（字符串保持原样无需 JSON 转义）。',
+        'Never invoke platform-native functions, tools, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting XML in the final answer. 输出 </tool_call> 后请立即停止，不得自行执行，严禁自己编造 <tool_result>。'
     ].join('\n');
 }
 
@@ -379,9 +383,17 @@ export async function buildToolConversationPrompt(messages, options) {
  * @param {string[]} params.failureReasons - 精准的校验失败原因列表
  * @param {{mode: string, name?: string}} params.toolChoice - 工具选择策略
  * @param {boolean} [params.sameSession=false] - 若适配器支持同页续聊，则只返回追加纠错句，否则拼在完整上下文末尾
+ * @param {boolean} [params.nativeToolAttempted=false] - 上一轮是否误触发了网页平台原生 function/MCP 工具
  * @returns {string}
  */
-export function buildSilentRetryPrompt({ basePrompt, previousOutput, failureReasons, toolChoice, sameSession = false }) {
+export function buildSilentRetryPrompt({
+    basePrompt,
+    previousOutput,
+    failureReasons,
+    toolChoice,
+    sameSession = false,
+    nativeToolAttempted = false
+}) {
     const reasonsText = (failureReasons && failureReasons.length > 0)
         ? failureReasons.map((r, idx) => `${idx + 1}. ${r}`).join('\n')
         : '1. 工具调用格式不合法或缺少必要参数';
@@ -390,20 +402,28 @@ export function buildSilentRetryPrompt({ basePrompt, previousOutput, failureReas
         ? `请务必调用工具 "${toolChoice.name}"。`
         : (toolChoice?.mode === 'required' ? '本轮必须输出合法的工具调用。' : '如需调用工具，请输出完整合法的 XML 调用块。');
 
+    const nativeCorrectionLines = nativeToolAttempted
+        ? [
+            '特别纠错：你上一轮误调用了网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务），且未在回复正文中输出合法的 <tool_call> XML！',
+            'CRITICAL: Do NOT invoke any platform-native function, tool, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting plain-text XML <tool_call> blocks in your final answer.'
+        ]
+        : [];
+
     const correctionBlock = [
         '=== 格式纠错指令（请立即修正并重新输出） ===',
         '你上一条回复中的工具调用未通过严格校验，具体问题如下：',
         reasonsText,
+        ...nativeCorrectionLines,
         '',
         `请修正以上问题并重新输出。${targetHint}`,
-        '要求：仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆或其他内置工具；严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 格式，补齐全部必填参数并确保参数类型合法；输出 </tool_call> 后立即停止，严禁自行执行或编造 <tool_result>。'
+        '要求：当前环境是纯文本 XML 工具桥接器（This is a text-only XML tool bridge），仅允许调用本轮声明的外部工具，禁止使用网页平台内置搜索、浏览器、代码解释器、记忆、上下文 MCP（如 qingyan-context）或其他原生内置工具；所有已声明外部工具只能在最终正文中严格使用 <tool_call><name>工具名</name><param name="参数名">原始值</param></tool_call> 输出，补齐全部必填参数并确保参数类型合法；输出 </tool_call> 后立即停止，严禁自行执行或编造 <tool_result>。'
     ].join('\n');
 
     if (sameSession) {
         return correctionBlock;
     }
 
-    // 截断过长的上一轮失败输出，避免二次重发爆输入框长度
+    // 截断过长的上一轮失败输出，避免二次重发爆输入框长度（严禁注入任何原生 MCP 参数/结果或模型思考）
     const clippedPrev = typeof previousOutput === 'string' && previousOutput.length > 2000
         ? previousOutput.slice(0, 2000) + '\n...[已截断]'
         : (previousOutput || '(空回复)');
