@@ -83,6 +83,7 @@ backend:
             #   claude_text            (Claude.ai 文本生成)
             #   sora                   (Sora 视频生成)
             #   deepseek_text          (DeepSeek 文本生成)
+            #   qwen_text              (Qwen 官方网页文本生成)
             #   doubao                 (豆包 图片生成)
             #   doubao_text            (豆包 文本生成)
             #   test                   (浏览器检测，仅供调试使用)

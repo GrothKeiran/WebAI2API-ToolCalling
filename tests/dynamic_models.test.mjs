@@ -550,8 +550,8 @@ test('8. fetchQwenModels 回退链与真实适配器注册表无未核验占位�
     assert.equal(calledUrls.length, 2);
     assert.deepEqual(res.models.map(m => m.id), ['qwen3.7-plus']);
 
-    // 8b. 真实注册表不应包含未核验的 qwen_text 占位适配器，且既有 19 个适配器完整加载
+    // 8b. 真实注册表应自动发现 qwen_text 与既有 19 个适配器（共 20 个）
     await registry.loadAll();
-    assert.equal(registry.hasAdapter('qwen_text'), false);
-    assert.equal(registry.getAdapterIds().length, 19);
+    assert.equal(registry.hasAdapter('qwen_text'), true);
+    assert.equal(registry.getAdapterIds().length, 20);
 });
