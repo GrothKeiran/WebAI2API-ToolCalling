@@ -69,7 +69,9 @@ function getPageInteractionState(page) {
             activeOperation: null,
             cursorPos: sanitizeCursorPos(initLoc, { x: 0, y: 0 }),
             generation: 0,
-            inFlightOps: new Set()
+            inFlightOps: new Set(),
+            poisoned: false,
+            poisonReason: null
         };
         pageInteractionState.set(page, state);
     } else {
@@ -77,8 +79,48 @@ function getPageInteractionState(page) {
         if (!state.inFlightOps) {
             state.inFlightOps = new Set();
         }
+        if (typeof state.poisoned !== 'boolean') {
+            state.poisoned = false;
+            state.poisonReason = null;
+        }
     }
     return state;
+}
+
+/**
+ * 查询当前页面交互状态是否已被标记为毒化/隔离（禁止继续复用并发操作）
+ * @param {object} page
+ * @returns {boolean}
+ */
+export function isPageInteractionPoisoned(page) {
+    if (!page || typeof page !== 'object') return false;
+    return Boolean(pageInteractionState.get(page)?.poisoned);
+}
+
+/**
+ * 读取页面交互毒化原因（无毒化返回 null）
+ * @param {object} page
+ * @returns {string|null}
+ */
+export function getPageInteractionPoisonReason(page) {
+    if (!page || typeof page !== 'object') return null;
+    const state = pageInteractionState.get(page);
+    return state?.poisoned ? (state.poisonReason || 'interaction_stuck') : null;
+}
+
+/**
+ * 将页面交互状态标记为毒化（同时递增 generation 阻止旧轨迹继续，交由 Worker 强制隔离或重建新页）
+ * @param {object} page
+ * @param {string} [reason='interaction_stuck']
+ * @returns {boolean}
+ */
+export function markPageInteractionPoisoned(page, reason = 'interaction_stuck') {
+    if (!page || typeof page !== 'object') return false;
+    const state = getPageInteractionState(page);
+    state.poisoned = true;
+    state.poisonReason = String(reason || 'interaction_stuck');
+    state.generation += 1;
+    return true;
 }
 
 /**
@@ -162,6 +204,7 @@ export function resetPageInteractionState(page, options = {}) {
     if (!page || typeof page !== 'object') return null;
     const state = getPageInteractionState(page);
     state.generation += 1;
+    // 绝不盲目覆盖 state.queue = Promise.resolve()，防止滞留中的旧操作与后续新操作并发踩踏同一页面
     if (options.cursorPos) {
         state.cursorPos = sanitizeCursorPos(options.cursorPos, { x: 0, y: 0 });
     } else if (options.keepCursorPos === true) {
@@ -171,14 +214,76 @@ export function resetPageInteractionState(page, options = {}) {
     }
     return {
         generation: state.generation,
-        cursorPos: { ...state.cursorPos }
+        cursorPos: { ...state.cursorPos },
+        poisoned: Boolean(state.poisoned)
+    };
+}
+
+/**
+ * 异步有界排空并重置页面交互状态：
+ * - 先递增 generation 立即中止旧轨迹；
+ * - 在有界时间内等待 activeOperation 与全部 inFlightOps 真正结束；
+ * - 排空失败时将页面标记为 poisoned（严禁跳过队列并发复用该页），交由 Worker 隔离或重建干净标签页。
+ * @param {object} page
+ * @param {{ timeoutMs?: number, keepCursorPos?: boolean, cursorPos?: { x: number, y: number }, reason?: string }} [options={}]
+ * @returns {Promise<{ drained: boolean, poisoned: boolean, remaining: number, generation: number }>}
+ */
+export async function drainAndResetPageInteractionState(page, options = {}) {
+    if (!page || typeof page !== 'object') {
+        return { drained: true, poisoned: false, remaining: 0, generation: 0 };
+    }
+    const state = getPageInteractionState(page);
+    state.generation += 1;
+    const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(50, options.timeoutMs) : 1200;
+    const deadline = Date.now() + timeoutMs;
+
+    if (state.activeOperation) {
+        const rem = Math.max(1, deadline - Date.now());
+        let timerId = null;
+        try {
+            await Promise.race([
+                Promise.resolve(state.activeOperation).catch(() => { }),
+                new Promise((resolve) => { timerId = setTimeout(resolve, rem); })
+            ]);
+        } finally {
+            if (timerId) clearTimeout(timerId);
+        }
+    }
+
+    const drainRem = Math.max(50, deadline - Date.now());
+    const drain = await waitForInFlightPageOperations(page, drainRem);
+    const activeStillRunning = state.activeOperation !== null;
+
+    if (!drain.drained || activeStillRunning || state.poisoned) {
+        const poisonReason = state.poisonReason || options.reason || (activeStillRunning ? 'active_op_drain_timeout' : 'in_flight_ops_drain_timeout');
+        markPageInteractionPoisoned(page, poisonReason);
+        return {
+            drained: false,
+            poisoned: true,
+            remaining: drain.remaining + (activeStillRunning ? 1 : 0),
+            generation: state.generation
+        };
+    }
+
+    if (options.cursorPos) {
+        state.cursorPos = sanitizeCursorPos(options.cursorPos, { x: 0, y: 0 });
+    } else if (options.keepCursorPos === true) {
+        state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
+    } else {
+        state.cursorPos = { x: 0, y: 0 };
+    }
+    return {
+        drained: true,
+        poisoned: false,
+        remaining: 0,
+        generation: state.generation
     };
 }
 
 /**
  * 读取页面当前交互状态快照（只读，供测试与诊断使用）
  * @param {object} page
- * @returns {{ cursorPos: { x: number, y: number }, generation: number, hasActiveOperation: boolean }|null}
+ * @returns {{ cursorPos: { x: number, y: number }, generation: number, hasActiveOperation: boolean, poisoned: boolean, poisonReason: string|null, inFlightCount: number }|null}
  */
 export function getPageInteractionSnapshot(page) {
     if (!page || typeof page !== 'object') return null;
@@ -187,7 +292,10 @@ export function getPageInteractionSnapshot(page) {
     return {
         cursorPos: { ...sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 }) },
         generation: state.generation,
-        hasActiveOperation: state.activeOperation !== null
+        hasActiveOperation: state.activeOperation !== null,
+        poisoned: Boolean(state.poisoned),
+        poisonReason: state.poisonReason || null,
+        inFlightCount: state.inFlightOps ? state.inFlightOps.size : 0
     };
 }
 
@@ -197,9 +305,10 @@ export function getPageInteractionSnapshot(page) {
  * @param {Promise<T>|(() => Promise<T>)} promiseOrFactory
  * @param {number} ms
  * @param {string} [errorMessage='CLICK_TIMEOUT']
+ * @param {AbortSignal|null} [signal=null]
  * @returns {Promise<T>}
  */
-async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOUT', signal = null) {
+export async function runWithTimeout(promiseOrFactory, ms, errorMessage = 'CLICK_TIMEOUT', signal = null) {
     throwIfAborted(signal);
     const budget = Math.max(1, Math.floor(ms));
     const promise = typeof promiseOrFactory === 'function' ? promiseOrFactory() : promiseOrFactory;
@@ -252,6 +361,9 @@ async function runSerializedPageInteraction(page, deadline, taskFn, signal = nul
         );
     }
     const state = getPageInteractionState(page);
+    if (state.poisoned) {
+        throw new Error(`PAGE_INTERACTION_POISONED: ${state.poisonReason || 'interaction_stuck'}`);
+    }
     const prev = state.queue;
     let release;
     const current = new Promise((resolve) => {
@@ -262,17 +374,37 @@ async function runSerializedPageInteraction(page, deadline, taskFn, signal = nul
     try {
         const waitRemaining = deadline - Date.now();
         if (waitRemaining <= 0) {
-            throw new Error('CLICK_TIMEOUT');
+            throw new Error('CLICK_TIMEOUT(interaction_queue)');
         }
-        await runWithTimeout(() => prev.catch(() => { }), waitRemaining, 'CLICK_TIMEOUT', signal);
+        try {
+            await runWithTimeout(() => prev.catch(() => { }), waitRemaining, 'CLICK_TIMEOUT(interaction_queue)', signal);
+        } catch (waitErr) {
+            if (!isClientAbortError(waitErr, signal) && !signal?.aborted) {
+                if (state.activeOperation !== null || state.inFlightOps.size > 0) {
+                    markPageInteractionPoisoned(page, 'interaction_queue_timeout');
+                }
+            }
+            throw waitErr;
+        }
         throwIfAborted(signal);
+        if (state.poisoned) {
+            throw new Error(`PAGE_INTERACTION_POISONED: ${state.poisonReason || 'interaction_stuck'}`);
+        }
+        if (state.inFlightOps.size > 0) {
+            const drainBudget = Math.min(Math.max(50, deadline - Date.now()), 600);
+            const drain = await waitForInFlightPageOperations(page, drainBudget);
+            if (!drain.drained) {
+                markPageInteractionPoisoned(page, 'in_flight_ops_stuck');
+                throw new Error('PAGE_INTERACTION_POISONED: in_flight_ops_stuck');
+            }
+        }
         if (Date.now() >= deadline) {
-            throw new Error('CLICK_TIMEOUT');
+            throw new Error('CLICK_TIMEOUT(interaction_queue)');
         }
         state.activeOperation = current;
         state.cursorPos = sanitizeCursorPos(state.cursorPos, { x: 0, y: 0 });
         const myGeneration = state.generation;
-        return await taskFn(state, () => state.generation !== myGeneration);
+        return await taskFn(state, () => state.generation !== myGeneration || state.poisoned);
     } finally {
         if (state.activeOperation === current) {
             state.activeOperation = null;
@@ -330,28 +462,40 @@ export function getMimeType(filePath) {
  * @param {import('playwright-core').Page} page - Playwright 页面实例
  * @returns {Promise<{width: number, height: number, safeWidth: number, safeHeight: number}>} 视口尺寸及安全区域
  */
-export async function getRealViewport(page) {
+export async function getRealViewport(page, options = {}) {
+    const signal = options?.signal || null;
+    const timeoutMs = Number.isFinite(options?.timeoutMs)
+        ? Math.max(50, Math.min(options.timeoutMs, 3000))
+        : 2000;
     try {
         if (page && typeof page.evaluate === 'function') {
-            const res = await page.evaluate(() => {
-                if (typeof window === 'undefined') return null;
-                // 仅读取标准属性，不进行任何写入操作
-                const w = window.innerWidth;
-                const h = window.innerHeight;
-                if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-                    return null;
-                }
-                return {
-                    width: w,
-                    height: h,
-                    // 预留 20px 缓冲，防止鼠标移到滚动条上或贴边触发浏览器原生手势
-                    safeWidth: Math.max(1, w - 20),
-                    safeHeight: h
-                };
-            });
+            const res = await runWithTimeout(
+                () => page.evaluate(() => {
+                    if (typeof window === 'undefined') return null;
+                    // 仅读取标准属性，不进行任何写入操作
+                    const w = window.innerWidth;
+                    const h = window.innerHeight;
+                    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+                        return null;
+                    }
+                    return {
+                        width: w,
+                        height: h,
+                        // 预留 20px 缓冲，防止鼠标移到滚动条上或贴边触发浏览器原生手势
+                        safeWidth: Math.max(1, w - 20),
+                        safeHeight: h
+                    };
+                }),
+                timeoutMs,
+                'CLICK_TIMEOUT(viewport)',
+                signal
+            );
             if (res) return res;
         }
     } catch (e) {
+        if (isClientAbortError(e, signal) || signal?.aborted) {
+            throw createClientAbortError();
+        }
         // Fallback below
     }
     try {
@@ -1378,9 +1522,12 @@ export async function safeClick(page, target, options = {}) {
             logger.debug('浏览器', `[safeClick] 已找到 ${logKey}`);
 
             // 2. 获取真实视口并仅在必要时执行有界滚动
-            const viewport = await getRealViewport(page);
+            const viewport = await getRealViewport(page, {
+                timeoutMs: Math.min(Math.max(100, deadline - Date.now()), 2000),
+                signal
+            });
             throwIfAborted(signal);
-            if (isAborted()) throw new Error('CLICK_TIMEOUT');
+            if (isAborted()) throw new Error('CLICK_TIMEOUT(viewport)');
 
             let viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
             el = viewState.el;
@@ -1584,7 +1731,11 @@ export async function safeHover(page, target, options = {}) {
             throwIfAborted(signal);
             const el = await resolveClickElement(page, target, deadline - Date.now());
             throwIfAborted(signal);
-            const viewport = await getRealViewport(page);
+            const viewport = await getRealViewport(page, {
+                timeoutMs: Math.min(Math.max(100, deadline - Date.now()), 2000),
+                signal
+            });
+            if (isAborted()) throw new Error('CLICK_TIMEOUT(viewport)');
             const viewState = await ensureClickTargetInView(page, target, el, viewport, deadline);
             throwIfAborted(signal);
             if (useGhostCursor && viewState.visibleRect) {
@@ -1606,9 +1757,19 @@ export async function safeHover(page, target, options = {}) {
             }
             const rem = Math.max(1, deadline - Date.now());
             if (typeof viewState.el?.hover === 'function') {
-                await runWithTimeout(() => viewState.el.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT', signal);
+                await runWithTimeout(
+                    () => trackInFlightPageOperation(page, Promise.resolve(viewState.el.hover({ timeout: rem }))),
+                    rem,
+                    'CLICK_TIMEOUT(hover)',
+                    signal
+                );
             } else if (typeof target?.hover === 'function') {
-                await runWithTimeout(() => target.hover({ timeout: rem }), rem, 'CLICK_TIMEOUT', signal);
+                await runWithTimeout(
+                    () => trackInFlightPageOperation(page, Promise.resolve(target.hover({ timeout: rem }))),
+                    rem,
+                    'CLICK_TIMEOUT(hover)',
+                    signal
+                );
             }
         }, signal);
     } catch (err) {
@@ -1652,7 +1813,11 @@ export async function safeScroll(page, target, options = {}) {
             throwIfAborted(signal);
             const el = await resolveClickElement(page, target, deadline - Date.now());
             throwIfAborted(signal);
-            const viewport = await getRealViewport(page);
+            const viewport = await getRealViewport(page, {
+                timeoutMs: Math.min(Math.max(100, deadline - Date.now()), 2000),
+                signal
+            });
+            if (isAborted()) throw new Error('CLICK_TIMEOUT(viewport)');
             const box = typeof el.boundingBox === 'function'
                 ? await runWithTimeout(() => el.boundingBox(), Math.min(deadline - Date.now(), 1500), 'CLICK_TIMEOUT', signal)
                 : null;
@@ -1724,8 +1889,57 @@ export async function safeScroll(page, target, options = {}) {
  * @returns {Promise<void>}
  */
 export async function humanType(page, target, text, options = {}) {
-    const { skipFocus = false, signal = null } = options;
+    const {
+        skipFocus = false,
+        signal = null,
+        opTimeoutMs = 4000,
+        insertTimeoutMs = 12000
+    } = options;
     throwIfAborted(signal);
+    if (isPageInteractionPoisoned(page)) {
+        throw new Error(`PAGE_INTERACTION_POISONED: ${getPageInteractionPoisonReason(page) || 'interaction_stuck'}`);
+    }
+
+    const keyBudget = Number.isFinite(opTimeoutMs) && opTimeoutMs > 0 ? Math.floor(opTimeoutMs) : 4000;
+    const pasteBudget = Number.isFinite(insertTimeoutMs) && insertTimeoutMs > 0 ? Math.floor(insertTimeoutMs) : 12000;
+
+    const runBoundedInputOp = async (fn, stage = 'keyboard_type', timeoutMs = keyBudget) => {
+        throwIfAborted(signal);
+        if (isPageInteractionPoisoned(page)) {
+            throw new Error(`PAGE_INTERACTION_POISONED: ${getPageInteractionPoisonReason(page) || 'interaction_stuck'}`);
+        }
+        try {
+            return await runWithTimeout(
+                () => trackInFlightPageOperation(page, Promise.resolve().then(fn)),
+                timeoutMs,
+                `CLICK_TIMEOUT(${stage})`,
+                signal
+            );
+        } catch (err) {
+            if (!isClientAbortError(err, signal) && !signal?.aborted) {
+                const st = pageInteractionState.get(page);
+                if (st?.inFlightOps?.size > 0 && /CLICK_TIMEOUT/.test(String(err?.message || ''))) {
+                    markPageInteractionPoisoned(page, stage);
+                }
+            }
+            throw err;
+        }
+    };
+
+    const pressWithModifier = async (modifierKey, key) => {
+        await runBoundedInputOp(() => page.keyboard.down(modifierKey), 'keyboard_type');
+        try {
+            await runBoundedInputOp(() => page.keyboard.press(key), 'keyboard_type');
+        } finally {
+            if (!isPageInteractionPoisoned(page)) {
+                await runWithTimeout(
+                    () => trackInFlightPageOperation(page, Promise.resolve().then(() => page.keyboard.up(modifierKey))),
+                    Math.min(keyBudget, 1500),
+                    'CLICK_TIMEOUT(keyboard_type)'
+                ).catch(() => { });
+            }
+        }
+    };
 
     // 如果不跳过 focus，需要定位并聚焦元素
     if (!skipFocus) {
@@ -1733,7 +1947,7 @@ export async function humanType(page, target, text, options = {}) {
 
         // 判断是 selector 还是 ElementHandle
         if (typeof target === 'string') {
-            el = await page.$(target);
+            el = await runBoundedInputOp(() => page.$(target), 'keyboard_focus');
             if (!el) throw new Error(`Element not found: ${target}`);
         } else {
             el = target;
@@ -1741,7 +1955,7 @@ export async function humanType(page, target, text, options = {}) {
         }
 
         throwIfAborted(signal);
-        await el.focus();
+        await runBoundedInputOp(() => el.focus(), 'keyboard_focus');
     }
 
     throwIfAborted(signal);
@@ -1757,17 +1971,13 @@ export async function humanType(page, target, text, options = {}) {
             // 处理换行符 (避免触发发送)
             if (char === '\r' && nextChar === '\n') {
                 // Windows 换行符 (\r\n)
-                await page.keyboard.down('Shift');
-                await page.keyboard.press('Enter');
-                await page.keyboard.up('Shift');
+                await pressWithModifier('Shift', 'Enter');
                 i++; // 跳过 \n
                 await sleep(30, 100, signal);
                 continue;
             } else if (char === '\n' || char === '\r') {
                 // Unix/Mac 换行符 (\n 或 \r)
-                await page.keyboard.down('Shift');
-                await page.keyboard.press('Enter');
-                await page.keyboard.up('Shift');
+                await pressWithModifier('Shift', 'Enter');
                 await sleep(30, 100, signal);
                 continue;
             }
@@ -1775,13 +1985,13 @@ export async function humanType(page, target, text, options = {}) {
             // 模拟错字 (5% 概率)
             if (Math.random() < 0.05) {
                 throwIfAborted(signal);
-                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type('x', { delay: random(50, 150) })));
+                await runBoundedInputOp(() => page.keyboard.type('x', { delay: random(50, 150) }), 'keyboard_type');
                 await sleep(100, 300, signal);
                 throwIfAborted(signal);
-                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Backspace', { delay: random(50, 100) })));
+                await runBoundedInputOp(() => page.keyboard.press('Backspace', { delay: random(50, 100) }), 'keyboard_type');
             }
             throwIfAborted(signal);
-            await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type(char, { delay: random(30, 100) })));
+            await runBoundedInputOp(() => page.keyboard.type(char, { delay: random(30, 100) }), 'keyboard_type');
             // 随机击键间隔
             await sleep(30, 100, signal);
         }
@@ -1798,21 +2008,17 @@ export async function humanType(page, target, text, options = {}) {
 
             // 处理换行符 (避免触发发送)
             if (char === '\r' && nextChar === '\n') {
-                await page.keyboard.down('Shift');
-                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter')));
-                await page.keyboard.up('Shift');
+                await pressWithModifier('Shift', 'Enter');
                 i++; // 跳过 \n
                 await sleep(30, 100, signal);
                 continue;
             } else if (char === '\n' || char === '\r') {
-                await page.keyboard.down('Shift');
-                await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter')));
-                await page.keyboard.up('Shift');
+                await pressWithModifier('Shift', 'Enter');
                 await sleep(30, 100, signal);
                 continue;
             }
 
-            await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.type(char, { delay: random(30, 100) })));
+            await runBoundedInputOp(() => page.keyboard.type(char, { delay: random(30, 100) }), 'keyboard_type');
         }
 
         // 2. 停顿思考
@@ -1821,19 +2027,17 @@ export async function humanType(page, target, text, options = {}) {
 
         // 3. 全选删除 (macOS 使用 Meta/Command, Windows/Linux 使用 Control)
         const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
-        await page.keyboard.down(modifierKey);
-        await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('A')));
-        await page.keyboard.up(modifierKey);
+        await pressWithModifier(modifierKey, 'A');
         await sleep(100, 300, signal);
         throwIfAborted(signal);
-        await trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Backspace')));
+        await runBoundedInputOp(() => page.keyboard.press('Backspace'), 'keyboard_type');
         await sleep(100, 300, signal);
         throwIfAborted(signal);
 
         // 4. 瞬间粘贴全部文本 (始终使用已获取的 ElementHandle，支持 Shadow DOM)
-        await trackInFlightPageOperation(page, Promise.resolve(page.evaluate((content) => {
+        await runBoundedInputOp(() => page.evaluate((content) => {
             document.execCommand('insertText', false, content);
-        }, text)));
+        }, text), 'keyboard_type', pasteBudget);
     }
 }
 

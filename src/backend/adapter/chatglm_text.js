@@ -24,6 +24,8 @@ import {
     getRealViewport,
     getVisibleClickRect,
     resetPageInteractionState,
+    markPageInteractionPoisoned,
+    runWithTimeout,
     trackInFlightPageOperation,
     waitForInFlightPageOperations
 } from '../engine/utils.js';
@@ -311,27 +313,32 @@ export async function syncModels(context = {}) {
  * @param {import('playwright-core').Page} page
  * @returns {Promise<string|null>}
  */
-export async function detectChatglmBlockingDialog(page) {
+export async function detectChatglmBlockingDialog(page, options = {}) {
     if (!page || typeof page.evaluate !== 'function') return null;
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 2000;
     try {
-        const result = await page.evaluate(() => {
-            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .el-dialog, .el-overlay-dialog, .login-dialog, .captcha-dialog'));
-            for (const d of dialogs) {
-                const cs = typeof getComputedStyle === 'function' ? getComputedStyle(d) : null;
-                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
-                const rect = d.getBoundingClientRect?.();
-                if (rect && !(rect.width > 0 && rect.height > 0)) continue;
-                const text = (d.innerText || d.textContent || '').trim();
-                if (!text) continue;
-                if (/滑块验证|人机验证|安全验证|请完成验证|captcha|verify you are human/i.test(text)) {
-                    return 'CAPTCHA_REQUIRED';
+        const result = await runWithTimeout(
+            () => page.evaluate(() => {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .el-dialog, .el-overlay-dialog, .login-dialog, .captcha-dialog'));
+                for (const d of dialogs) {
+                    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(d) : null;
+                    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+                    const rect = d.getBoundingClientRect?.();
+                    if (rect && !(rect.width > 0 && rect.height > 0)) continue;
+                    const text = (d.innerText || d.textContent || '').trim();
+                    if (!text) continue;
+                    if (/滑块验证|人机验证|安全验证|请完成验证|captcha|verify you are human/i.test(text)) {
+                        return 'CAPTCHA_REQUIRED';
+                    }
+                    if (/扫码登录|手机号登录|验证码登录|登录后继续|请先登录|立即登录/i.test(text)) {
+                        return 'LOGIN_REQUIRED';
+                    }
                 }
-                if (/扫码登录|手机号登录|验证码登录|登录后继续|请先登录|立即登录/i.test(text)) {
-                    return 'LOGIN_REQUIRED';
-                }
-            }
-            return null;
-        });
+                return null;
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(blocking_dialog)'
+        );
         if (result === 'CAPTCHA_REQUIRED') {
             return 'ChatGLM 页面触发人机验证弹窗，请先在虚拟显示器中手动完成验证';
         }
@@ -347,7 +354,7 @@ export async function detectChatglmBlockingDialog(page) {
 async function isLocatorVisibleSafe(loc) {
     if (!loc) return false;
     if (typeof loc.isVisible === 'function') {
-        return await loc.isVisible().catch(() => false);
+        return await runWithTimeout(() => loc.isVisible(), 1200, 'CLICK_TIMEOUT(locator_visible)').catch(() => false);
     }
     return true;
 }
@@ -355,11 +362,11 @@ async function isLocatorVisibleSafe(loc) {
 async function isLocatorClickableVisible(loc) {
     if (!loc) return false;
     if (typeof loc.isVisible === 'function') {
-        const visible = await loc.isVisible().catch(() => false);
+        const visible = await runWithTimeout(() => loc.isVisible(), 1200, 'CLICK_TIMEOUT(locator_visible)').catch(() => false);
         if (!visible) return false;
     }
     if (typeof loc.boundingBox === 'function') {
-        const box = await loc.boundingBox({ timeout: 1000 }).catch(() => null);
+        const box = await runWithTimeout(() => loc.boundingBox({ timeout: 1000 }), 1400, 'CLICK_TIMEOUT(locator_box)').catch(() => null);
         if (!box || !(box.width > 0 && box.height > 0)) {
             return false;
         }
@@ -370,7 +377,7 @@ async function isLocatorClickableVisible(loc) {
 async function enumerateLocatorCandidates(group, maxItems = 16) {
     if (!group) return [];
     if (typeof group.count === 'function' && typeof group.nth === 'function') {
-        const total = await group.count().catch(() => 0);
+        const total = await runWithTimeout(() => group.count(), 1200, 'CLICK_TIMEOUT(locator_count)').catch(() => 0);
         const items = [];
         for (let i = 0; i < Math.min(total, maxItems); i++) {
             items.push(group.nth(i));
@@ -379,7 +386,7 @@ async function enumerateLocatorCandidates(group, maxItems = 16) {
     }
     if (typeof group.first === 'function') {
         const first = group.first();
-        if (first && (await first.count?.().catch(() => 0)) > 0) {
+        if (first && (await runWithTimeout(() => first.count?.(), 1200, 'CLICK_TIMEOUT(locator_count)').catch(() => 0)) > 0) {
             return [first];
         }
     }
@@ -1599,39 +1606,43 @@ async function isValidChatglmInputCandidate(cand) {
         return false;
     }
     if (typeof cand.evaluate === 'function') {
-        const metaCheck = await cand.evaluate((el) => {
-            if (!el || el.disabled || el.readOnly) return { valid: false };
-            if (typeof getComputedStyle === 'function') {
-                const cs = getComputedStyle(el);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0' || cs.pointerEvents === 'none') {
+        const metaCheck = await runWithTimeout(
+            () => cand.evaluate((el) => {
+                if (!el || el.disabled || el.readOnly) return { valid: false };
+                if (typeof getComputedStyle === 'function') {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0' || cs.pointerEvents === 'none') {
+                        return { valid: false };
+                    }
+                }
+                const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+                if (rect && !(rect.width > 0 && rect.height > 0)) return { valid: false };
+
+                const placeholder = (el.getAttribute?.('placeholder') || '').trim();
+                const aria = (el.getAttribute?.('aria-label') || '').trim();
+                if (/搜索历史|搜索对话|search\s*chats/i.test(`${placeholder} ${aria}`)) {
                     return { valid: false };
                 }
-            }
-            const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-            if (rect && !(rect.width > 0 && rect.height > 0)) return { valid: false };
 
-            const placeholder = (el.getAttribute?.('placeholder') || '').trim();
-            const aria = (el.getAttribute?.('aria-label') || '').trim();
-            if (/搜索历史|搜索对话|search\s*chats/i.test(`${placeholder} ${aria}`)) {
-                return { valid: false };
-            }
-
-            let cur = el.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const tag = (cur.tagName || '').toUpperCase();
-                const cls = typeof cur.className === 'string' ? cur.className : '';
-                const role = (cur.getAttribute?.('role') || '').toLowerCase();
-                if (
-                    tag === 'ASIDE' || tag === 'NAV' ||
-                    role === 'navigation' || role === 'dialog' || role === 'search' ||
-                    /(?:^|[\s_-])(sidebar|side-bar|el-popper|el-dialog|chat-sender-think-popover|chat-sender-add-popover)(?:$|[\s_-])/i.test(cls)
-                ) {
-                    return { valid: false };
+                let cur = el.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                    const tag = (cur.tagName || '').toUpperCase();
+                    const cls = typeof cur.className === 'string' ? cur.className : '';
+                    const role = (cur.getAttribute?.('role') || '').toLowerCase();
+                    if (
+                        tag === 'ASIDE' || tag === 'NAV' ||
+                        role === 'navigation' || role === 'dialog' || role === 'search' ||
+                        /(?:^|[\s_-])(sidebar|side-bar|el-popper|el-dialog|chat-sender-think-popover|chat-sender-add-popover)(?:$|[\s_-])/i.test(cls)
+                    ) {
+                        return { valid: false };
+                    }
+                    cur = cur.parentElement;
                 }
-                cur = cur.parentElement;
-            }
-            return { valid: true };
-        }).catch(() => ({ valid: true }));
+                return { valid: true };
+            }),
+            2000,
+            'CLICK_TIMEOUT(input_check)'
+        ).catch(() => ({ valid: true }));
         if (metaCheck && metaCheck.valid === false) return false;
     }
     return true;
@@ -1678,28 +1689,36 @@ export async function resolveChatglmMessageInput(page, options = {}) {
     }
 }
 
-async function isInputElementFocused(target) {
+async function isInputElementFocused(target, timeoutMs = 2000) {
     if (!target || typeof target.evaluate !== 'function') return true;
     try {
-        return await target.evaluate((el) => {
-            if (typeof document === 'undefined') return true;
-            return document.activeElement === el;
-        });
+        return await runWithTimeout(
+            () => target.evaluate((el) => {
+                if (typeof document === 'undefined') return true;
+                return document.activeElement === el;
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(input_focus)'
+        );
     } catch {
         return false;
     }
 }
 
-async function readInputElementValue(target) {
+async function readInputElementValue(target, timeoutMs = 2000) {
     if (!target || typeof target.evaluate !== 'function') {
         return { available: false, value: '' };
     }
     try {
-        const val = await target.evaluate((el) => {
-            if (!el) return null;
-            if (typeof el.value === 'string') return el.value;
-            return typeof el.textContent === 'string' ? el.textContent : null;
-        });
+        const val = await runWithTimeout(
+            () => target.evaluate((el) => {
+                if (!el) return null;
+                if (typeof el.value === 'string') return el.value;
+                return typeof el.textContent === 'string' ? el.textContent : null;
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(input_read)'
+        );
         if (typeof val === 'string') {
             return { available: true, value: val };
         }
@@ -1758,7 +1777,7 @@ export async function focusChatglmMessageInput(page, prompt, meta = {}) {
     throwIfAborted(signal);
     let focused = await isInputElementFocused(inputTarget);
     if (!focused && typeof inputTarget.focus === 'function') {
-        await inputTarget.focus().catch(() => { });
+        await runWithTimeout(() => inputTarget.focus(), 2000, 'CLICK_TIMEOUT(input_focus)', signal).catch(() => { });
         focused = await isInputElementFocused(inputTarget);
     }
     if (!focused) {
@@ -1811,21 +1830,25 @@ export async function resolveChatglmSendButton(page, options = {}) {
             if (disabledAttr !== null || ariaDisabled === 'true') return false;
         }
         if (typeof cand.evaluate === 'function') {
-            const ok = await cand.evaluate((el) => {
-                if (!el || el.disabled) return false;
-                if (el.classList?.contains('send-button--disabled') || el.classList?.contains('send-button--stop')) return false;
-                const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
-                if (/停止|stop/i.test(ariaLabel)) return false;
-                const aria = (el.getAttribute?.('aria-disabled') || '').toLowerCase();
-                if (aria === 'true') return false;
-                if (typeof getComputedStyle === 'function') {
-                    const cs = getComputedStyle(el);
-                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
-                        return false;
+            const ok = await runWithTimeout(
+                () => cand.evaluate((el) => {
+                    if (!el || el.disabled) return false;
+                    if (el.classList?.contains('send-button--disabled') || el.classList?.contains('send-button--stop')) return false;
+                    const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+                    if (/停止|stop/i.test(ariaLabel)) return false;
+                    const aria = (el.getAttribute?.('aria-disabled') || '').toLowerCase();
+                    if (aria === 'true') return false;
+                    if (typeof getComputedStyle === 'function') {
+                        const cs = getComputedStyle(el);
+                        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                            return false;
+                        }
                     }
-                }
-                return true;
-            }).catch(() => true);
+                    return true;
+                }),
+                1500,
+                'CLICK_TIMEOUT(send_check)'
+            ).catch(() => true);
             if (!ok) return false;
         }
         return true;
@@ -1865,20 +1888,24 @@ async function isChatglmStopButtonActive(cand) {
         if (/^(?:发送|send|语音|voice)$/i.test(ariaLabel)) return false;
     }
     if (typeof cand.evaluate === 'function') {
-        const valid = await cand.evaluate((el) => {
-            if (!el || el.disabled) return false;
-            if (!el.classList?.contains('send-button--stop')) return false;
-            if (el.classList?.contains('send-button--disabled')) return false;
-            const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
-            if (/^(?:发送|send|语音|voice)$/i.test(ariaLabel)) return false;
-            if (typeof getComputedStyle === 'function') {
-                const cs = getComputedStyle(el);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
-                    return false;
+        const valid = await runWithTimeout(
+            () => cand.evaluate((el) => {
+                if (!el || el.disabled) return false;
+                if (!el.classList?.contains('send-button--stop')) return false;
+                if (el.classList?.contains('send-button--disabled')) return false;
+                const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+                if (/^(?:发送|send|语音|voice)$/i.test(ariaLabel)) return false;
+                if (typeof getComputedStyle === 'function') {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                        return false;
+                    }
                 }
-            }
-            return true;
-        }).catch(() => false);
+                return true;
+            }),
+            1200,
+            'CLICK_TIMEOUT(stop_check)'
+        ).catch(() => false);
         if (!valid) return false;
     }
     return true;
@@ -1966,7 +1993,12 @@ export async function stopChatglmGeneration(page, options = {}) {
             // 最终点击前再次确认仍处于停止生成态（防止此时已结束切回发送按钮）
             if (await isChatglmStopButtonActive(stopBtn)) {
                 const clickBudget = Math.max(400, Math.min(1200, deadline - Date.now()));
-                logger.info('适配器', '客户端已取消，正在点击 ChatGLM「停止生成」按钮...', meta);
+                const triggerPrefix = meta?.stopTrigger === 'native_tool_loop_aborted'
+                    ? '检测到原生工具死循环'
+                    : (meta?.stopTrigger === 'response_wait_timeout'
+                        ? '响应等待超时'
+                        : (meta?.stopTrigger === 'generate_exception' ? '生成阶段异常' : '客户端已取消'));
+                logger.info('适配器', `${triggerPrefix}，正在点击 ChatGLM「停止生成」按钮...`, meta);
                 await safeClick(page, stopBtn, {
                     bias: 'button',
                     waitStable: false,
@@ -2010,7 +2042,11 @@ export async function stopChatglmGeneration(page, options = {}) {
     let isolated = false;
     if (typeof recreateIsolatedPage === 'function') {
         try {
-            isolated = Boolean(await recreateIsolatedPage());
+            isolated = Boolean(await runWithTimeout(
+                () => recreateIsolatedPage(),
+                Math.max(4000, totalBudget * 2),
+                'CLICK_TIMEOUT(page_isolation)'
+            ));
         } catch (isoErr) {
             logger.warn('适配器', `ChatGLM 独占页面重建隔离抛错: ${isoErr.message}`, meta);
             isolated = false;
@@ -2022,7 +2058,11 @@ export async function stopChatglmGeneration(page, options = {}) {
             isolated = false;
         } else {
             try {
-                await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 });
+                await runWithTimeout(
+                    () => page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 }),
+                    3000,
+                    'CLICK_TIMEOUT(page_isolation)'
+                );
                 const currentUrl = typeof page.url === 'function' ? String(page.url() || '') : 'about:blank';
                 if (currentUrl === 'about:blank' || currentUrl === '') {
                     resetPageInteractionState(page);
@@ -2054,11 +2094,12 @@ export async function stopChatglmGeneration(page, options = {}) {
 /**
  * 采集 ChatGLM 助手回答 DOM 快照（严格隔离 `.task-process` / `.process-node--think` / `.is-full-width` 思考块）
  */
-export async function collectChatglmDomSnapshot(page) {
+export async function collectChatglmDomSnapshot(page, options = {}) {
     if (!page || typeof page.evaluate !== 'function') {
         return { assistantTurns: [] };
     }
-    return await page.evaluate(() => {
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 2500;
+    return await runWithTimeout(() => page.evaluate(() => {
         const EXCLUDED_RE = /task-process|process-node|thought-flat|is-full-width|tool-status|search-result|sidebar|chat-sender|el-popper|el-dialog/i;
 
         const isExcluded = (el) => {
@@ -2102,7 +2143,7 @@ export async function collectChatglmDomSnapshot(page) {
         });
 
         return { assistantTurns };
-    });
+    }), timeoutMs, 'CLICK_TIMEOUT(dom_snapshot)');
 }
 
 export async function captureChatglmDomBaseline(page) {
@@ -2112,6 +2153,321 @@ export async function captureChatglmDomBaseline(page) {
     } catch {
         return { assistantTurnCount: 0 };
     }
+}
+
+/**
+ * 采集发送前 ChatGLM 原生工具节点 DOM 基线（严格隔离历史轮次，防止旧对话里的工具节点误触发看门狗）
+ * @param {import('playwright-core').Page} page
+ * @param {{ timeoutMs?: number }} [options={}]
+ * @returns {Promise<{ assistantTurnCount: number, existingMessageIds: string[] }>}
+ */
+export async function captureChatglmNativeToolBaseline(page, options = {}) {
+    if (!page || typeof page.evaluate !== 'function') {
+        return { assistantTurnCount: 0, existingMessageIds: [] };
+    }
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 1500;
+    try {
+        const res = await runWithTimeout(
+            () => page.evaluate(() => {
+                const rawTurns = Array.from(document.querySelectorAll('.chat-list__message-row[data-message-role="assistant"]'));
+                const topTurns = rawTurns.filter(n => !rawTurns.some(o => o !== n && o.contains(n)));
+                const existingMessageIds = topTurns
+                    .map(t => (t.getAttribute?.('data-message-id') || '').trim())
+                    .filter(Boolean);
+                return {
+                    assistantTurnCount: topTurns.length,
+                    existingMessageIds
+                };
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(native_tool_baseline)'
+        );
+        if (res && Number.isInteger(res.assistantTurnCount)) {
+            return {
+                assistantTurnCount: res.assistantTurnCount,
+                existingMessageIds: Array.isArray(res.existingMessageIds) ? res.existingMessageIds : []
+            };
+        }
+        if (res && Array.isArray(res.assistantTurns)) {
+            return {
+                assistantTurnCount: res.assistantTurns.length,
+                existingMessageIds: res.assistantTurns.map(t => t?.messageId).filter(Boolean)
+            };
+        }
+    } catch { /* ignore */ }
+    return { assistantTurnCount: 0, existingMessageIds: [] };
+}
+
+/**
+ * 有界采样当前新助手轮次中的平台原生工具/MCP 调用节点数（严格跳过历史轮次、思考正文与普通回答气泡）
+ * @param {import('playwright-core').Page} page
+ * @param {{ assistantTurnCount?: number, existingMessageIds?: string[] }} baseline
+ * @param {{ timeoutMs?: number, signal?: AbortSignal|null }} [options={}]
+ * @returns {Promise<{ newTurnCount: number, toolCount: number, qingyanContextCount: number }>}
+ */
+export async function sampleChatglmNativeToolDom(page, baseline = {}, options = {}) {
+    if (!page || typeof page.evaluate !== 'function') {
+        return { newTurnCount: 0, toolCount: 0, qingyanContextCount: 0 };
+    }
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 1000;
+    const signal = options?.signal || null;
+    const baselineTurnCount = Number.isInteger(baseline?.assistantTurnCount) ? baseline.assistantTurnCount : 0;
+    const existingIds = Array.isArray(baseline?.existingMessageIds) ? baseline.existingMessageIds : [];
+
+    const res = await runWithTimeout(
+        () => page.evaluate(({ baseCount, baseIds }) => {
+            const QINGYAN_RE = /qingyan[-_\s]?context|检索会话历史/i;
+            const TOOL_CLASS_RE = /process-node--tool|tool-status|mcp-tool|tool-call/i;
+            const idSet = new Set(Array.isArray(baseIds) ? baseIds : []);
+
+            const rawTurns = Array.from(document.querySelectorAll('.chat-list__message-row[data-message-role="assistant"]'));
+            const topTurns = rawTurns.filter(n => !rawTurns.some(o => o !== n && o.contains(n)));
+
+            const newTurns = topTurns.filter((turnEl, idx) => {
+                const msgId = (turnEl.getAttribute?.('data-message-id') || '').trim();
+                if (msgId && idSet.has(msgId)) return false;
+                if (msgId && !idSet.has(msgId) && idSet.size > 0) return true;
+                return idx >= baseCount;
+            });
+
+            if (newTurns.length === 0) {
+                return { newTurnCount: 0, toolCount: 0, qingyanContextCount: 0 };
+            }
+
+            let toolCount = 0;
+            let qingyanContextCount = 0;
+
+            for (const turnEl of newTurns) {
+                const explicitToolNodes = Array.from(turnEl.querySelectorAll(
+                    '.process-node--tool, [class*="process-node--tool"], [class*="tool-status"], [data-tool-name], [data-mcp-tool], .task-process [class*="mcp"]'
+                ));
+                const processCandidates = Array.from(turnEl.querySelectorAll('.task-process .process-node:not(.process-node--think)'));
+                const extraQingyanNodes = processCandidates.filter((node) => {
+                    const cls = typeof node.className === 'string' ? node.className : '';
+                    const toolAttr = (node.getAttribute?.('data-tool-name') || node.getAttribute?.('data-mcp-tool') || '');
+                    const txt = (node.innerText || node.textContent || '').trim();
+                    return TOOL_CLASS_RE.test(cls) || QINGYAN_RE.test(`${cls} ${toolAttr} ${txt}`);
+                });
+
+                const mergedSet = new Set([...explicitToolNodes, ...extraQingyanNodes]);
+                const merged = Array.from(mergedSet).filter((node) => {
+                    // 严格排除普通回答气泡（避免助手正文提及 qingyan-context 时误触发）
+                    const inNormalAnswerBubble = typeof node.closest === 'function'
+                        && Boolean(node.closest('.part-bubble-container:not(.is-full-width)'));
+                    if (inNormalAnswerBubble) return false;
+                    // 若位于思考节点内部，仅当其自身为显式原生工具节点（非思考段落）才计入
+                    const inThinkNode = typeof node.closest === 'function'
+                        && Boolean(node.closest('.process-node--think'));
+                    if (inThinkNode) {
+                        const selfCls = typeof node.className === 'string' ? node.className : '';
+                        const hasToolAttr = Boolean(node.getAttribute?.('data-tool-name') || node.getAttribute?.('data-mcp-tool'));
+                        if (!TOOL_CLASS_RE.test(selfCls) && !hasToolAttr) return false;
+                    }
+                    return true;
+                });
+
+                // 仅保留最外层工具节点，避免子节点重复计数
+                const outerToolNodes = merged.filter(n => !merged.some(o => o !== n && o.contains(n)));
+                toolCount += outerToolNodes.length;
+
+                for (const node of outerToolNodes) {
+                    const cls = typeof node.className === 'string' ? node.className : '';
+                    const attrs = `${node.getAttribute?.('data-tool-name') || ''} ${node.getAttribute?.('data-mcp-tool') || ''} ${node.getAttribute?.('aria-label') || ''}`;
+                    const txt = (node.innerText || node.textContent || '').trim();
+                    if (QINGYAN_RE.test(`${cls} ${attrs} ${txt}`)) {
+                        qingyanContextCount += 1;
+                    }
+                }
+            }
+
+            return {
+                newTurnCount: newTurns.length,
+                toolCount,
+                qingyanContextCount
+            };
+        }, { baseCount: baselineTurnCount, baseIds: existingIds }),
+        timeoutMs,
+        'CLICK_TIMEOUT(native_tool_watch)',
+        signal
+    );
+
+    if (res && Number.isInteger(res.toolCount)) {
+        return {
+            newTurnCount: Number.isInteger(res.newTurnCount) ? res.newTurnCount : 0,
+            toolCount: res.toolCount,
+            qingyanContextCount: Number.isInteger(res.qingyanContextCount) ? res.qingyanContextCount : 0
+        };
+    }
+
+    // 兼容仅返回 { assistantTurns } 的轻量单测 mock
+    if (res && Array.isArray(res.assistantTurns)) {
+        const newTurns = res.assistantTurns.slice(baselineTurnCount);
+        let toolCount = 0;
+        let qingyanContextCount = 0;
+        for (const t of newTurns) {
+            const nodes = Array.isArray(t?.nativeToolNodes) ? t.nativeToolNodes : [];
+            toolCount += nodes.length;
+            for (const n of nodes) {
+                const desc = typeof n === 'string' ? n : `${n?.name || ''} ${n?.text || ''} ${n?.className || ''}`;
+                if (/qingyan[-_\s]?context|检索会话历史/i.test(desc)) {
+                    qingyanContextCount += 1;
+                }
+            }
+        }
+        return { newTurnCount: newTurns.length, toolCount, qingyanContextCount };
+    }
+
+    return { newTurnCount: 0, toolCount: 0, qingyanContextCount: 0 };
+}
+
+/**
+ * 启动 ChatGLM 原生工具死循环 DOM 看门狗：
+ * - 仅用于工具调用模式（allowNativeToolRecovery=true），普通聊天绝不启动；
+ * - 允许 1~2 次原生误调留出模型自恢复空间，累计达到阈值（默认 3 次）立即触发熔断；
+ * - 绑定 AbortSignal、页面拥有者 isPageOwner 与单次 evaluate 超时，退出时彻底清理定时器。
+ * @param {import('playwright-core').Page} page
+ * @param {object} [options={}]
+ * @returns {{ promise: Promise<object>, stop: () => void, getStats: () => object }}
+ */
+export function watchChatglmNativeToolLoop(page, options = {}) {
+    const {
+        baseline = { assistantTurnCount: 0, existingMessageIds: [] },
+        threshold = 3,
+        pollIntervalMs = 1200,
+        evalTimeoutMs = 1000,
+        signal = null,
+        isPageOwner = () => true
+    } = options;
+
+    const effectiveThreshold = Number.isInteger(threshold) && threshold > 0 ? threshold : 3;
+    const effectiveInterval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? Math.max(25, Math.floor(pollIntervalMs)) : 1200;
+    const effectiveEvalTimeout = Number.isFinite(evalTimeoutMs) && evalTimeoutMs > 0 ? Math.max(50, Math.floor(evalTimeoutMs)) : 1000;
+
+    let stopped = false;
+    let timerId = null;
+    let onAbort = null;
+    let resolveDone = null;
+
+    const stats = {
+        triggered: false,
+        reason: 'stopped',
+        toolCount: 0,
+        qingyanContextCount: 0,
+        pollCount: 0,
+        firstDetectedAt: null
+    };
+
+    const cleanup = () => {
+        if (timerId) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+        if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort);
+            onAbort = null;
+        }
+    };
+
+    const finish = (triggered, reason) => {
+        if (stopped) return;
+        stopped = true;
+        stats.triggered = Boolean(triggered);
+        stats.reason = reason;
+        cleanup();
+        resolveDone?.({ ...stats });
+    };
+
+    const promise = new Promise((resolve) => {
+        resolveDone = resolve;
+
+        if (signal?.aborted) {
+            finish(false, 'aborted');
+            return;
+        }
+        if (typeof page?.isClosed === 'function' && page.isClosed()) {
+            finish(false, 'page_closed');
+            return;
+        }
+        if (typeof isPageOwner === 'function' && !isPageOwner()) {
+            finish(false, 'not_page_owner');
+            return;
+        }
+
+        if (signal && typeof signal.addEventListener === 'function') {
+            onAbort = () => finish(false, 'aborted');
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const scheduleNext = () => {
+            if (stopped) return;
+            timerId = setTimeout(runTick, effectiveInterval);
+        };
+
+        const runTick = async () => {
+            timerId = null;
+            if (stopped) return;
+            if (signal?.aborted) {
+                finish(false, 'aborted');
+                return;
+            }
+            if (typeof page?.isClosed === 'function' && page.isClosed()) {
+                finish(false, 'page_closed');
+                return;
+            }
+            if (typeof isPageOwner === 'function' && !isPageOwner()) {
+                finish(false, 'not_page_owner');
+                return;
+            }
+
+            stats.pollCount += 1;
+            try {
+                const sample = await sampleChatglmNativeToolDom(page, baseline, {
+                    timeoutMs: effectiveEvalTimeout,
+                    signal
+                });
+                if (stopped) return;
+                if (signal?.aborted) {
+                    finish(false, 'aborted');
+                    return;
+                }
+                if (typeof isPageOwner === 'function' && !isPageOwner()) {
+                    finish(false, 'not_page_owner');
+                    return;
+                }
+
+                if (sample.toolCount > stats.toolCount) {
+                    stats.toolCount = sample.toolCount;
+                }
+                if (sample.qingyanContextCount > stats.qingyanContextCount) {
+                    stats.qingyanContextCount = sample.qingyanContextCount;
+                }
+                if (sample.toolCount > 0 && stats.firstDetectedAt === null) {
+                    stats.firstDetectedAt = Date.now();
+                }
+
+                if (sample.toolCount >= effectiveThreshold) {
+                    finish(true, 'native_tool_loop_threshold');
+                    return;
+                }
+            } catch (err) {
+                if (isClientAbortError(err, signal) || signal?.aborted) {
+                    finish(false, 'aborted');
+                    return;
+                }
+                // 单次采样超时或页面暂态不可读：绝不中断主响应等待，等待下一轮继续监测
+            }
+
+            scheduleNext();
+        };
+
+        scheduleNext();
+    });
+
+    return {
+        promise,
+        stop: () => finish(false, 'stopped'),
+        getStats: () => ({ ...stats })
+    };
 }
 
 /**
@@ -2361,6 +2717,45 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     };
 
     let routeRegistered = false;
+    let finalResult = null;
+    const finish = (obj) => {
+        finalResult = obj;
+        return obj;
+    };
+    const unrouteTimeoutMs = Number.isFinite(meta?.unrouteTimeoutMs) && meta.unrouteTimeoutMs > 0
+        ? Math.floor(meta.unrouteTimeoutMs)
+        : 3000;
+    let stopOncePromise = null;
+    let nativeToolWatcher = null;
+    const stopChatglmGenerationOnce = async (triggerReason = 'cleanup') => {
+        if (stopOncePromise) return await stopOncePromise;
+        if (typeof isPageOwner === 'function' && !isPageOwner()) {
+            return { attempted: false, clicked: false, stopped: false, isolated: false, reason: 'not_page_owner' };
+        }
+        stopOncePromise = (async () => {
+            try {
+                return await stopChatglmGeneration(page, {
+                    isPageOwner,
+                    recreateIsolatedPage,
+                    streamCompleted,
+                    ...(Number.isFinite(meta?.stopBudgetMs) ? { budgetMs: meta.stopBudgetMs } : {}),
+                    ...(Number.isFinite(meta?.stopAppearBudgetMs) ? { appearBudgetMs: meta.stopAppearBudgetMs } : {}),
+                    meta: { ...meta, stopTrigger: triggerReason }
+                });
+            } catch (stopErr) {
+                logger.warn('适配器', `ChatGLM 停止清理异常 (${triggerReason}): ${stopErr.message}`, meta);
+                return {
+                    attempted: true,
+                    clicked: false,
+                    stopped: false,
+                    isolated: false,
+                    reason: 'stop_exception',
+                    error: stopErr.message
+                };
+            }
+        })();
+        return await stopOncePromise;
+    };
 
     try {
         throwIfAborted(signal);
@@ -2413,9 +2808,13 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         }
         const activeInput = inputRes.input;
 
-        // 5.5 采集发送前 DOM 基线
+        // 5.5 采集发送前 DOM 基线（与工具模式原生工具看门狗基线，严格隔离历史轮次）
         throwIfAborted(signal);
         const domBaseline = await captureChatglmDomBaseline(page);
+        const allowNativeToolWatchdog = meta?.allowNativeToolRecovery === true;
+        const nativeToolBaseline = allowNativeToolWatchdog
+            ? await captureChatglmNativeToolBaseline(page)
+            : null;
 
         // 6. 注册精确 fail-closed 路由拦截器（finally 精准解绑）
         throwIfAborted(signal);
@@ -2506,7 +2905,12 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
             throwIfAborted(signal);
             sendInitiated = true;
-            await trackInFlightPageOperation(page, page.keyboard.press('Enter'));
+            await runWithTimeout(
+                () => trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter'))),
+                4000,
+                'CLICK_TIMEOUT(keyboard_send)',
+                signal
+            );
         }
 
         // 8.5 发送后快速核查拦截中止与阻塞弹窗
@@ -2515,49 +2919,147 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             if (routeAbortReason === 'client_aborted' || signal?.aborted) {
                 throw createClientAbortError();
             }
-            return {
+            return finish({
                 error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
                 retryable: false
-            };
+            });
         }
         const postBlock = await detectChatglmBlockingDialog(page);
         if (postBlock) {
             logger.warn('适配器', postBlock, meta);
-            return { error: postBlock, retryable: false };
+            return finish({ error: postBlock, retryable: false });
         }
 
         logger.info('适配器', '等待 ChatGLM 生成结果...', meta);
 
-        // 9. 等待响应完成
+        // 9. 等待响应完成（工具调用模式下联动有界原生工具死循环 DOM 看门狗）
         let parsedResult = null;
         try {
-            parsedResult = await responseWaiter.promise;
+            if (allowNativeToolWatchdog) {
+                nativeToolWatcher = watchChatglmNativeToolLoop(page, {
+                    baseline: nativeToolBaseline,
+                    threshold: Number.isInteger(meta?.nativeToolLoopThreshold) && meta.nativeToolLoopThreshold > 0
+                        ? meta.nativeToolLoopThreshold
+                        : 3,
+                    pollIntervalMs: Number.isFinite(meta?.nativeToolWatchIntervalMs) && meta.nativeToolWatchIntervalMs > 0
+                        ? meta.nativeToolWatchIntervalMs
+                        : 1200,
+                    evalTimeoutMs: Number.isFinite(meta?.nativeToolWatchEvalTimeoutMs) && meta.nativeToolWatchEvalTimeoutMs > 0
+                        ? meta.nativeToolWatchEvalTimeoutMs
+                        : 1000,
+                    signal,
+                    isPageOwner
+                });
+            }
+
+            const waitRespPromise = responseWaiter.promise.then(
+                (value) => ({ source: 'response', ok: true, value }),
+                (error) => ({ source: 'response', ok: false, error })
+            );
+            waitRespPromise.catch(() => { });
+
+            const racers = [waitRespPromise];
+            if (nativeToolWatcher) {
+                const watchTriggerPromise = nativeToolWatcher.promise.then((watchRes) => {
+                    if (watchRes?.triggered) {
+                        return { source: 'native_tool_loop', watchRes };
+                    }
+                    // 看门狗未触发时绝不提前结束主响应等待
+                    return new Promise(() => { });
+                });
+                watchTriggerPromise.catch(() => { });
+                racers.push(watchTriggerPromise);
+            }
+
+            const winner = await Promise.race(racers);
+            nativeToolWatcher?.stop();
+
+            if (winner.source === 'native_tool_loop') {
+                const watchRes = winner.watchRes;
+                responseWaiter?.dispose();
+                if (signal?.aborted) {
+                    throw createClientAbortError();
+                }
+                const stopResult = await stopChatglmGenerationOnce('native_tool_loop_aborted');
+                const pageCleanupConfirmed = Boolean(stopResult?.stopped);
+                logger.warn(
+                    '适配器',
+                    `检测到 ChatGLM 连续误调平台原生工具/MCP (${watchRes.toolCount} 次, qingyanContext=${watchRes.qingyanContextCount})，已主动熔断死循环并停止生成`,
+                    {
+                        ...meta,
+                        toolCount: watchRes.toolCount,
+                        qingyanContextCount: watchRes.qingyanContextCount,
+                        pollCount: watchRes.pollCount,
+                        firstDetectedAt: watchRes.firstDetectedAt,
+                        stopClicked: Boolean(stopResult?.clicked),
+                        stopConfirmed: pageCleanupConfirmed,
+                        stopReason: stopResult?.reason || 'unknown'
+                    }
+                );
+                return finish({
+                    text: '',
+                    nativeToolAttempted: true,
+                    nativeToolLoopAborted: true,
+                    pageCleanupConfirmed,
+                    stopResult,
+                    nativeToolWatchDiagnostics: {
+                        toolCount: watchRes.toolCount,
+                        qingyanContextCount: watchRes.qingyanContextCount,
+                        pollCount: watchRes.pollCount,
+                        firstDetectedAt: watchRes.firstDetectedAt,
+                        stopSucceeded: pageCleanupConfirmed,
+                        cleanupConfirmed: pageCleanupConfirmed
+                    }
+                });
+            }
+
+            if (!winner.ok) {
+                throw winner.error;
+            }
+            parsedResult = winner.value;
             streamCompleted = Boolean(parsedResult && (parsedResult.isComplete || parsedResult.isTerminalError));
         } catch (e) {
+            nativeToolWatcher?.stop();
+            responseWaiter?.dispose();
             if (isClientAbortError(e, signal) || signal?.aborted) {
                 throw createClientAbortError();
             }
             if (routeAbortReason) {
-                return {
+                return finish({
                     error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
                     retryable: false
-                };
+                });
             }
+            const stopResult = (sendInitiated || chatRequestObserved) && !streamCompleted
+                ? await stopChatglmGenerationOnce('response_wait_timeout')
+                : null;
+            const cleanupFields = stopResult
+                ? { pageCleanupConfirmed: Boolean(stopResult.stopped), stopResult }
+                : {};
             const blockAfterTimeout = await detectChatglmBlockingDialog(page);
             if (blockAfterTimeout) {
-                return { error: blockAfterTimeout, retryable: false };
+                return finish({ error: blockAfterTimeout, retryable: false, ...cleanupFields });
             }
             const pageError = normalizePageError(e, meta);
-            if (pageError) return pageError;
+            if (pageError) {
+                return finish({ ...pageError, ...cleanupFields });
+            }
+            if (stopResult) {
+                return finish({
+                    error: `等待 ChatGLM 响应失败: ${e.message}`,
+                    retryable: true,
+                    ...cleanupFields
+                });
+            }
             throw e;
         }
 
         throwIfAborted(signal);
         if (routeAbortReason) {
-            return {
+            return finish({
                 error: `ChatGLM 请求在安全校验拦截阶段已中止 (${routeAbortReason})`,
                 retryable: false
-            };
+            });
         }
 
         const diagnostics = parsedResult?.diagnostics
@@ -2576,7 +3078,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
         if (!parsedResult || parsedResult.isTerminalError || !parsedResult.isComplete) {
             logger.warn('适配器', `ChatGLM 响应未正常完成 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
             const detail = parsedResult?.errorMessage ? `: ${parsedResult.errorMessage}` : '';
-            return { error: `回复未完成 (${diagnostics.finishStatus}${detail})` };
+            return finish({ error: `回复未完成 (${diagnostics.finishStatus}${detail})` });
         }
 
         let textContent = parsedResult.text || '';
@@ -2616,10 +3118,10 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 if (thinkingContent.trim()) {
                     recoveryResult.reasoning = thinkingContent.trim();
                 }
-                return recoveryResult;
+                return finish(recoveryResult);
             }
             logger.warn('适配器', `ChatGLM 回复内容为空 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
-            return { error: '回复内容为空' };
+            return finish({ error: '回复内容为空' });
         }
 
         logger.info('适配器', `已获取 ChatGLM 文本内容 (${textContent.length} 字符)`, meta);
@@ -2631,36 +3133,17 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             logger.info('适配器', `已获取 ChatGLM 思考过程 (${thinkingContent.trim().length} 字符)`, meta);
             result.reasoning = thinkingContent.trim();
         }
-        return result;
+        return finish(result);
     } catch (err) {
+        nativeToolWatcher?.stop();
         if (isClientAbortError(err, signal) || signal?.aborted) {
             responseWaiter?.dispose();
             let stopResult = null;
             let pageCleanupConfirmed = false;
 
             if (sendInitiated || chatRequestObserved) {
-                try {
-                    stopResult = await stopChatglmGeneration(page, {
-                        isPageOwner,
-                        recreateIsolatedPage,
-                        streamCompleted,
-                        ...(Number.isFinite(meta?.stopBudgetMs) ? { budgetMs: meta.stopBudgetMs } : {}),
-                        ...(Number.isFinite(meta?.stopAppearBudgetMs) ? { appearBudgetMs: meta.stopAppearBudgetMs } : {}),
-                        meta
-                    });
-                    pageCleanupConfirmed = Boolean(stopResult?.stopped);
-                } catch (stopErr) {
-                    stopResult = {
-                        attempted: true,
-                        clicked: false,
-                        stopped: false,
-                        isolated: false,
-                        reason: 'stop_exception',
-                        error: stopErr.message
-                    };
-                    pageCleanupConfirmed = false;
-                    logger.warn('适配器', `ChatGLM 取消后停止清理异常: ${stopErr.message}`, meta);
-                }
+                stopResult = await stopChatglmGenerationOnce('client_abort');
+                pageCleanupConfirmed = Boolean(stopResult?.stopped);
             } else {
                 const preDrain = await waitForInFlightPageOperations(page, 1000);
                 if (preDrain.drained) {
@@ -2701,23 +3184,47 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 });
             }
 
-            return {
+            return finish({
                 ...createClientAbortResult(),
                 pageCleanupConfirmed,
                 ...(stopResult ? { stopResult } : {})
-            };
+            });
         }
+
+        responseWaiter?.dispose();
+        const stopResult = (sendInitiated || chatRequestObserved) && !streamCompleted
+            ? await stopChatglmGenerationOnce('generate_exception')
+            : null;
+        const cleanupFields = stopResult
+            ? { pageCleanupConfirmed: Boolean(stopResult.stopped), stopResult }
+            : {};
         const pageError = normalizePageError(err, meta);
-        if (pageError) return pageError;
+        if (pageError) return finish({ ...pageError, ...cleanupFields });
         logger.error('适配器', 'ChatGLM 生成任务失败', { ...meta, error: err.message });
-        return { error: `生成任务失败: ${err.message}` };
+        return finish({ error: `生成任务失败: ${err.message}`, ...cleanupFields });
     } finally {
+        nativeToolWatcher?.stop();
         responseWaiter?.dispose();
         if (signal && typeof signal.removeEventListener === 'function') {
             signal.removeEventListener('abort', onGenerateAbort);
         }
         if (routeRegistered && typeof page.unroute === 'function') {
-            await page.unroute(routeMatcher, routeHandler).catch(() => { });
+            try {
+                await runWithTimeout(
+                    () => page.unroute(routeMatcher, routeHandler),
+                    unrouteTimeoutMs,
+                    'CLICK_TIMEOUT(route_cleanup)'
+                );
+            } catch (unrouteErr) {
+                const pageClosed = typeof page?.isClosed === 'function' && page.isClosed();
+                if (!pageClosed) {
+                    logger.warn('适配器', `ChatGLM 路由拦截器解绑超时或失败，已标记页面需要安全隔离: ${unrouteErr.message}`, meta);
+                    markPageInteractionPoisoned(page, 'route_cleanup_timeout');
+                    if (finalResult && typeof finalResult === 'object') {
+                        finalResult.pageCleanupConfirmed = false;
+                    }
+                }
+            }
         }
     }
 }

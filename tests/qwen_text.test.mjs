@@ -2030,3 +2030,193 @@ test('22. Qwen 连续切模后自动重置 cursor 状态并保持第二轮完整
     assert.ok(moves.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '两轮切模全过程不得出现 NaN 鼠标坐标');
     assert.ok(clicks.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)), '两轮点击坐标必须全部有限');
 });
+
+test('23. Qwen 响应超时自动停止生成、unroute 清理超时有界保护与 Worker 脏页自动隔离', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { isPageInteractionPoisoned } = await import('../src/backend/engine/utils.js');
+    const { Worker } = await import('../src/backend/pool/Worker.js');
+
+    const createTimeoutQwenPage = ({ hangUnroute = false, stopSucceeds = true } = {}) => {
+        const emitter = new EventEmitter();
+        const routes = [];
+        let inputVal = '';
+        let inputFocused = false;
+        let generating = false;
+        let modeMenuOpen = false;
+        let stopClicks = 0;
+        let closed = false;
+        let ctrlDown = false;
+        let selectAll = false;
+
+        const makeLoc = ({ visible = () => true, text = () => '', attrs = () => ({}), box = () => ({ x: 200, y: 260, width: 100, height: 34 }), onClick = () => { } }) => {
+            const loc = {
+                count: async () => (visible() ? 1 : 0),
+                nth: () => loc,
+                first: () => loc,
+                isVisible: async () => Boolean(visible()),
+                isDisabled: async () => false,
+                getAttribute: async (k) => (k in attrs() ? attrs()[k] : null),
+                innerText: async () => text(),
+                boundingBox: async () => (visible() ? box() : null),
+                focus: async () => { inputFocused = true; },
+                click: async () => { onClick(); },
+                elementHandle: async () => {
+                    const b = box();
+                    return {
+                        asElement() { return this; },
+                        boundingBox: async () => (visible() ? b : null),
+                        click: async () => { onClick(); },
+                        focus: async () => { inputFocused = true; },
+                        evaluate: async () => ({ x: b.x, y: b.y, width: b.width, height: b.height, valid: true, inView: true, occluded: false, ok: true })
+                    };
+                },
+                evaluate: async (fn) => {
+                    const src = String(fn);
+                    if (src.includes('document.activeElement')) return inputFocused;
+                    if (src.includes('el.value')) return inputVal;
+                    if (src.includes('stop-button') && src.includes('icon-stop') && src.includes('hasStopMarker')) return generating;
+                    if (src.includes('stop-button')) return !generating && inputVal.length > 0;
+                    return { valid: true };
+                }
+            };
+            return loc;
+        };
+
+        const page = {
+            name: 'qwen-timeout-page',
+            _humanizeCursorMode: false,
+            url: () => 'https://chat.qwen.ai/',
+            isClosed: () => closed,
+            on: (ev, fn) => emitter.on(ev, fn),
+            once: (ev, fn) => emitter.once(ev, fn),
+            off: (ev, fn) => emitter.off(ev, fn),
+            goto: async () => ({ status: () => 200 }),
+            close: async () => { closed = true; emitter.emit('close'); },
+            route: async (matcher, handler) => { routes.push({ matcher, handler }); },
+            unroute: async (matcher, handler) => {
+                if (hangUnroute) {
+                    return await new Promise(() => { });
+                }
+                const idx = routes.findIndex(r => r.matcher === matcher && r.handler === handler);
+                if (idx >= 0) routes.splice(idx, 1);
+            },
+            keyboard: {
+                down: async (k) => { if (k === 'Control' || k === 'Meta') ctrlDown = true; },
+                up: async (k) => { if (k === 'Control' || k === 'Meta') ctrlDown = false; },
+                press: async (k) => {
+                    if (k === 'Escape') { modeMenuOpen = false; return; }
+                    if (ctrlDown && (k === 'A' || k === 'a')) selectAll = true;
+                    else if (k === 'Backspace') { inputVal = selectAll ? '' : inputVal.slice(0, -1); selectAll = false; }
+                },
+                type: async (ch) => {
+                    if (selectAll) { inputVal = ''; selectAll = false; }
+                    inputVal += ch;
+                }
+            },
+            evaluate: async (fn, arg) => {
+                const src = String(fn);
+                if (src.includes('insertText')) { inputVal = String(arg || ''); return true; }
+                if (src.includes('window.innerWidth')) return { width: 1280, height: 720, safeWidth: 1260, safeHeight: 720 };
+                if (src.includes('qwen-chat-message-assistant')) return { assistantTurns: [] };
+                return null;
+            },
+            locator: (sel) => {
+                if (sel.includes('mode-select-open') || sel.includes('Select Mode') || sel.includes('选择模式')) {
+                    return makeLoc({
+                        visible: () => true,
+                        onClick: () => { modeMenuOpen = !modeMenuOpen; }
+                    });
+                }
+                if (sel === '.qwen-chat-v2-dropdown-menu-popup') {
+                    return makeLoc({ visible: () => modeMenuOpen });
+                }
+                if (sel.includes('ant-switch') || sel.includes('role="switch"')) {
+                    return makeLoc({
+                        visible: () => modeMenuOpen,
+                        attrs: () => ({ 'aria-checked': 'false', role: 'switch' })
+                    });
+                }
+                if (sel.includes('message-input-textarea') || sel === 'textarea') {
+                    return makeLoc({ visible: () => true, onClick: () => { inputFocused = true; } });
+                }
+                if (sel.includes('button.stop-button') || sel.includes('.icon-stop')) {
+                    return makeLoc({
+                        visible: () => generating,
+                        attrs: () => ({ class: generating ? 'stop-button' : 'send-button', 'aria-label': generating ? '停止生成' : '发送' }),
+                        onClick: () => {
+                            stopClicks += 1;
+                            if (stopSucceeds) generating = false;
+                        }
+                    });
+                }
+                if (sel.includes('send-button') || sel.includes('aria-label="Send"') || sel.includes('aria-label="发送"')) {
+                    return makeLoc({
+                        visible: () => !generating,
+                        attrs: () => ({ class: 'send-button', 'aria-label': '发送' }),
+                        onClick: () => { generating = true; }
+                    });
+                }
+                return makeLoc({ visible: () => false });
+            },
+            getStats: () => ({ stopClicks, generating, remainingRoutes: routes.length, closed })
+        };
+        return page;
+    };
+
+    // 23a. responseWaiter 超时 -> 自动点击 Qwen 停止按钮停止生成，并精准解绑 route
+    {
+        const page = createTimeoutQwenPage({ hangUnroute: false, stopSucceeds: true });
+        const res = await manifest.generate(
+            { page, config: { backend: { pool: { waitTimeout: 160 } } } },
+            '测试超时停止',
+            [],
+            'unknown-fast-skip-ui-model',
+            { skipDomFallbackDelay: true, disableWebTools: false, stopBudgetMs: 900 }
+        );
+        assert.ok(res.error, '响应超时必须返回错误');
+        assert.equal(page.getStats().stopClicks, 1, 'Qwen 响应超时必须自动点击一次停止按钮');
+        assert.equal(res.pageCleanupConfirmed, true);
+        assert.equal(page.getStats().remainingRoutes, 0);
+    }
+
+    // 23b. unroute 清理挂死 -> 有界超时退出、标记毒化与 pageCleanupConfirmed=false，经 Worker 执行后自动隔离换页而不阻塞下一请求
+    {
+        let browserClosed = false;
+        const page = createTimeoutQwenPage({ hangUnroute: true, stopSucceeds: true });
+        const freshPage = new EventEmitter();
+        freshPage.name = 'qwen-fresh-clean-page';
+        freshPage.isClosed = () => false;
+        freshPage.url = () => 'about:blank';
+
+        const worker = new Worker({ backend: { pool: { waitTimeout: 160 } } }, {
+            name: 'qwen-unroute-hang-worker',
+            type: 'qwen_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = page;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => freshPage
+        };
+
+        const t0 = Date.now();
+        const res = await worker._executeAdapter({}, 'qwen_text', 'unknown-fast-skip-ui-model', '测试 unroute 挂死', [], {
+            skipDomFallbackDelay: true,
+            disableWebTools: false,
+            stopBudgetMs: 900,
+            unrouteTimeoutMs: 120
+        });
+        const elapsed = Date.now() - t0;
+
+        assert.ok(elapsed < 5000, `unroute 挂死时必须在有界时间内完成隔离，实际 ${elapsed}ms`);
+        assert.ok(res.error);
+        assert.equal(isPageInteractionPoisoned(page), true, 'unroute 超时必须标记旧页毒化');
+        assert.equal(page.getStats().closed, true, 'Worker 必须关闭毒化旧页并换上干净新页');
+        assert.equal(worker.page, freshPage, 'Worker 必须切换至全新干净页面供后续任务使用');
+        assert.equal(browserClosed, false, '绝不得关闭共享 Browser');
+        assert.equal(worker.busyCount, 0);
+        assert.equal(worker._activePageOwner, null);
+    }
+});

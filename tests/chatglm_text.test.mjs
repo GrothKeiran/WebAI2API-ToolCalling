@@ -20,13 +20,16 @@ import {
     rewriteChatglmRequestPayload,
     verifyChatglmRequestSafeForSend,
     selectChatglmAnswerFromDomSnapshot,
+    captureChatglmNativeToolBaseline,
+    sampleChatglmNativeToolDom,
+    watchChatglmNativeToolLoop,
     ensureChatglmWebSearchDisabled,
     closeChatglmPopups,
     syncModels
 } from '../src/backend/adapter/chatglm_text.js';
 import { registry } from '../src/backend/registry.js';
 import { Worker } from '../src/backend/pool/Worker.js';
-import { trackInFlightPageOperation } from '../src/backend/engine/utils.js';
+import { trackInFlightPageOperation, isPageInteractionPoisoned } from '../src/backend/engine/utils.js';
 import { parseRequest } from '../src/server/api/openai/parse.js';
 import { runToolCallingPipeline } from '../src/server/tools/index.js';
 import { normalizeToolCallingConfig } from '../src/config/index.js';
@@ -1012,5 +1015,315 @@ test('7. ChatGLM 工具菜单非遮挡 CLICK_TIMEOUT 受控回退、TARGET_OCCLU
         assert.equal(closeRes.closed, true, 'Escape 无效时应通过安全空白区点击收起浮层');
         assert.equal(outsideClicks.length, 1);
         assert.deepEqual(outsideClicks[0], { x: 704, y: 24 });
+    }
+});
+
+test('8. ChatGLM 原生工具死循环看门狗：旧 DOM 不误计、1~2 次放过、第 3 次仅停止 1 次并早退熔断；普通聊天/取消/失权均安全退出', async () => {
+    // 8a. 单元测试 watchChatglmNativeToolLoop：历史轮次节点绝不计入；1~2 次不触发；第 3 次 qingyan-context 立即触发
+    {
+        const turns = [
+            { messageId: 'hist-1', nativeToolNodes: [{ name: 'qingyan-context' }, { name: 'qingyan-context' }, { name: 'qingyan-context' }] }
+        ];
+        let evalCount = 0;
+        const page = {
+            isClosed: () => false,
+            async evaluate() {
+                evalCount += 1;
+                if (evalCount === 1) {
+                    // 仅历史轮次有 3 个工具节点，当前无新轮次 -> 必须为 0
+                    return { assistantTurns: turns.map(t => ({ ...t })) };
+                }
+                if (evalCount === 2) {
+                    // 新轮次出现 1 次 -> 不触发
+                    return { assistantTurns: [...turns, { messageId: 'cur-1', nativeToolNodes: [{ name: 'qingyan-context' }] }] };
+                }
+                if (evalCount === 3) {
+                    // 新轮次出现 2 次 -> 不触发（留出模型自恢复空间）
+                    return { assistantTurns: [...turns, { messageId: 'cur-1', nativeToolNodes: [{ name: 'qingyan-context' }, { name: 'qingyan-context' }] }] };
+                }
+                // 第 4 次轮询：新轮次累计 3 次 -> 触发熔断
+                return {
+                    assistantTurns: [
+                        ...turns,
+                        {
+                            messageId: 'cur-1',
+                            nativeToolNodes: [
+                                { name: 'qingyan-context', text: '检索会话历史中的文献名称' },
+                                { name: 'qingyan-context', text: '检索会话历史中的文献名称' },
+                                { name: 'qingyan-context', text: '检索会话历史中的文献名称' }
+                            ]
+                        }
+                    ]
+                };
+            }
+        };
+
+        const baseline = { assistantTurnCount: 1, existingMessageIds: ['hist-1'] };
+        const watcher = watchChatglmNativeToolLoop(page, {
+            baseline,
+            threshold: 3,
+            pollIntervalMs: 30,
+            evalTimeoutMs: 300
+        });
+        const res = await watcher.promise;
+        assert.equal(res.triggered, true, '第 3 次 qingyan-context 必须触发熔断');
+        assert.equal(res.toolCount, 3);
+        assert.equal(res.qingyanContextCount, 3);
+        assert.equal(res.pollCount, 4, '前 3 轮采样（0/1/2）绝不得误触发');
+        assert.ok(Number.isFinite(res.firstDetectedAt), '必须记录首次发现时间戳');
+    }
+
+    // 8b. 取消信号与页面所有权失效时，看门狗必须立即停止且不触发熔断
+    {
+        const ac = new AbortController();
+        const page = {
+            isClosed: () => false,
+            async evaluate() {
+                return { assistantTurns: [{ messageId: 'cur', nativeToolNodes: [{ name: 'qingyan-context' }] }] };
+            }
+        };
+        const watcherAbort = watchChatglmNativeToolLoop(page, {
+            baseline: { assistantTurnCount: 0, existingMessageIds: [] },
+            threshold: 3,
+            pollIntervalMs: 30,
+            signal: ac.signal
+        });
+        setTimeout(() => ac.abort(), 45);
+        const abortRes = await watcherAbort.promise;
+        assert.equal(abortRes.triggered, false);
+        assert.equal(abortRes.reason, 'aborted');
+
+        let owner = true;
+        const watcherOwner = watchChatglmNativeToolLoop(page, {
+            baseline: { assistantTurnCount: 0, existingMessageIds: [] },
+            threshold: 3,
+            pollIntervalMs: 30,
+            isPageOwner: () => owner
+        });
+        setTimeout(() => { owner = false; }, 45);
+        const ownerRes = await watcherOwner.promise;
+        assert.equal(ownerRes.triggered, false);
+        assert.equal(ownerRes.reason, 'not_page_owner');
+    }
+
+    // 8c. 端到端 generate()：工具调用模式出现 3 次 qingyan-context 死循环 -> 远早于 waitTimeout 主动停止（Stop 仅点击 1 次）并返回 nativeToolAttempted + nativeToolLoopAborted
+    {
+        const baseTurns = [
+            { messageId: 'old-turn', nativeToolNodes: [{ name: 'qingyan-context' }, { name: 'qingyan-context' }, { name: 'qingyan-context' }] }
+        ];
+        const liveTurns = [...baseTurns];
+        let generating = false;
+        let stopClickCount = 0;
+
+        const page = createFakeChatglmPage({
+            initialMode: 'chat',
+            initialModel: 'GLM-5.4',
+            initialEffort: '极致',
+            initialNetworkOff: true,
+            sseFrames: null, // 模拟 SSE 流挂起不结束
+            domTurns: liveTurns
+        });
+        const origLocator = page.locator.bind(page);
+        page.locator = (sel) => {
+            if (sel.includes('send-button--stop')) {
+                const stopLoc = {
+                    count: async () => (generating ? 1 : 0),
+                    nth: () => stopLoc,
+                    first: () => stopLoc,
+                    isVisible: async () => generating,
+                    isDisabled: async () => false,
+                    getAttribute: async (k) => {
+                        if (k === 'class') return generating ? 'send-button send-button--stop' : 'send-button';
+                        if (k === 'aria-label') return generating ? '停止生成' : '发送';
+                        return null;
+                    },
+                    boundingBox: async () => (generating ? { x: 640, y: 580, width: 34, height: 34 } : null),
+                    elementHandle: async () => ({
+                        boundingBox: async () => (generating ? { x: 640, y: 580, width: 34, height: 34 } : null),
+                        click: async () => {
+                            stopClickCount += 1;
+                            generating = false;
+                        },
+                        evaluate: async () => ({ ok: true, x: 640, y: 580, width: 34, height: 34 })
+                    }),
+                    evaluate: async () => generating
+                };
+                return stopLoc;
+            }
+            const loc = origLocator(sel);
+            if (sel.includes('send-button') && !sel.includes('--stop')) {
+                const origHandle = loc.elementHandle.bind(loc);
+                loc.elementHandle = async () => {
+                    const h = await origHandle();
+                    const origClick = h.click.bind(h);
+                    h.click = async () => {
+                        generating = true;
+                        await origClick();
+                        // 模拟服务端不断追加 qingyan-context 原生工具节点（1 -> 2 -> 3）
+                        setTimeout(() => {
+                            liveTurns.push({
+                                messageId: 'new-loop-turn',
+                                nativeToolNodes: [{ name: 'qingyan-context' }]
+                            });
+                        }, 40);
+                        setTimeout(() => {
+                            liveTurns[liveTurns.length - 1].nativeToolNodes.push({ name: 'qingyan-context' });
+                        }, 90);
+                        setTimeout(() => {
+                            liveTurns[liveTurns.length - 1].nativeToolNodes.push({ name: 'qingyan-context' });
+                        }, 140);
+                    };
+                    return h;
+                };
+            }
+            return loc;
+        };
+
+        const t0 = Date.now();
+        const res = await manifest.generate(
+            { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+            '请读取本地 PDF',
+            [],
+            'glm-5.4-deep-thinking',
+            {
+                skipDomFallbackDelay: true,
+                allowNativeToolRecovery: true,
+                nativeToolLoopThreshold: 3,
+                nativeToolWatchIntervalMs: 35,
+                nativeToolWatchEvalTimeoutMs: 300,
+                stopBudgetMs: 1200
+            }
+        );
+        const elapsed = Date.now() - t0;
+
+        assert.ok(elapsed < 4000, `看门狗应在远早于 10s waitTimeout 内熔断，实际 ${elapsed}ms`);
+        assert.equal(res.error, undefined);
+        assert.equal(res.text, '');
+        assert.equal(res.nativeToolAttempted, true);
+        assert.equal(res.nativeToolLoopAborted, true);
+        assert.equal(res.pageCleanupConfirmed, true);
+        assert.equal(stopClickCount, 1, 'Stop 按钮必须且仅能点击 1 次');
+        assert.equal(res.nativeToolWatchDiagnostics?.toolCount, 3);
+        assert.equal(res.nativeToolWatchDiagnostics?.qingyanContextCount, 3);
+        assert.equal(res.nativeToolWatchDiagnostics?.stopSucceeded, true);
+        assert.equal(page.getStats().remainingRoutes, 0, '熔断后路由必须已解绑');
+
+        // 8d. 接续进入工具调用流水线：nativeToolLoopAborted 触发有限静默纠错，且纠错提示包含禁止 qingyan-context 与外部工具说明，成功后返回标准 tool_calls
+        let capturedRetryPrompt = '';
+        const tcOut = await runToolCallingPipeline({
+            initialResult: res,
+            toolContext: {
+                tools: [{
+                    name: 'Read',
+                    description: 'Read local file',
+                    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+                }],
+                toolChoice: { mode: 'auto' },
+                parallelToolCalls: true,
+                prompt: 'BASE_PROMPT'
+            },
+            toolConfig: {
+                fallback_cleaner: { enabled: false },
+                silent_retry: { enabled: true, max_retries: 1 }
+            },
+            retryGenerate: async (retryPrompt) => {
+                capturedRetryPrompt = retryPrompt;
+                return { text: '<bridge_call>\n<name>Read</name>\n<bridge_param name="path">/docs/paper.pdf</bridge_param>\n</bridge_call>' };
+            }
+        });
+        assert.equal(tcOut.mode, 'tool_calls');
+        assert.equal(tcOut.toolCalls[0].function.name, 'Read');
+        assert.ok(capturedRetryPrompt.includes('循环被强制中止'));
+        assert.ok(capturedRetryPrompt.includes('qingyan-context'));
+    }
+
+    // 8e. 普通聊天（allowNativeToolRecovery 未启用）绝不启动原生工具看门狗
+    {
+        let evalSawWatchdogQuery = false;
+        const page = createFakeChatglmPage({
+            initialMode: 'chat',
+            initialModel: 'GLM-5.4',
+            initialEffort: '快速',
+            initialNetworkOff: true,
+            sseFrames: [
+                { id: 'm-plain', conversation_id: 'c-plain', parts: [{ logic_id: 'a1', role: 'assistant', content: [{ type: 'text', text: '普通聊天回复' }], status: 'finish' }], status: 'finish', last_error: {}, meta_data: { full: true } }
+            ]
+        });
+        const origEval = page.evaluate.bind(page);
+        page.evaluate = async (fn, arg) => {
+            if (String(fn).includes('process-node--tool') || String(fn).includes('QINGYAN_RE')) {
+                evalSawWatchdogQuery = true;
+            }
+            return await origEval(fn, arg);
+        };
+        const plainRes = await manifest.generate({ page, config: {} }, '你好', [], 'glm-5.4', { skipDomFallbackDelay: true });
+        assert.equal(plainRes.text, '普通聊天回复');
+        assert.equal(evalSawWatchdogQuery, false, '普通聊天绝不得启动原生工具循环看门狗');
+    }
+
+    // 8f. 正常超时（responseWaiter 超时）与 unroute 挂死：超时自动点击 Stop；unroute 挂死在预算内返回并标记页面毒化与 pageCleanupConfirmed=false
+    {
+        let generating = false;
+        let stopClicks = 0;
+        const page = createFakeChatglmPage({
+            initialMode: 'chat',
+            initialModel: 'GLM-5.4',
+            initialEffort: '快速',
+            initialNetworkOff: true,
+            sseFrames: null // 模拟响应超时
+        });
+        // 让 page.unroute 永不返回以测试有界清理
+        page.unroute = () => new Promise(() => { });
+        const origLocator = page.locator.bind(page);
+        page.locator = (sel) => {
+            if (sel.includes('send-button--stop')) {
+                const stopLoc = {
+                    count: async () => (generating ? 1 : 0),
+                    nth: () => stopLoc,
+                    first: () => stopLoc,
+                    isVisible: async () => generating,
+                    isDisabled: async () => false,
+                    getAttribute: async (k) => (k === 'class' ? (generating ? 'send-button send-button--stop' : 'send-button') : (generating ? '停止生成' : '发送')),
+                    boundingBox: async () => (generating ? { x: 640, y: 580, width: 34, height: 34 } : null),
+                    elementHandle: async () => ({
+                        boundingBox: async () => (generating ? { x: 640, y: 580, width: 34, height: 34 } : null),
+                        click: async () => { stopClicks += 1; generating = false; },
+                        evaluate: async () => ({ ok: true, x: 640, y: 580, width: 34, height: 34 })
+                    }),
+                    evaluate: async () => generating
+                };
+                return stopLoc;
+            }
+            const loc = origLocator(sel);
+            if (sel.includes('send-button') && !sel.includes('--stop')) {
+                const origHandle = loc.elementHandle.bind(loc);
+                loc.elementHandle = async () => {
+                    const h = await origHandle();
+                    const origClick = h.click.bind(h);
+                    h.click = async () => {
+                        generating = true;
+                        await origClick();
+                    };
+                    return h;
+                };
+            }
+            return loc;
+        };
+
+        const t0 = Date.now();
+        const timeoutRes = await manifest.generate(
+            { page, config: { backend: { pool: { waitTimeout: 180 } } } },
+            '测试超时停止',
+            [],
+            'glm-5.4',
+            { skipDomFallbackDelay: true, stopBudgetMs: 900, unrouteTimeoutMs: 120 }
+        );
+        const elapsed = Date.now() - t0;
+
+        assert.ok(elapsed < 4000, `超时停止 + unroute 超时保护应在短时间内退出，实际 ${elapsed}ms`);
+        assert.ok(timeoutRes.error, '响应超时应返回错误');
+        assert.equal(stopClicks, 1, '响应超时必须自动点击一次 Stop 停止后台生成');
+        assert.equal(timeoutRes.pageCleanupConfirmed, false, 'unroute 超时必须上报 pageCleanupConfirmed=false 通知 Worker 隔离页面');
+        assert.equal(isPageInteractionPoisoned(page), true, 'unroute 超时必须标记页面毒化禁止直接复用');
     }
 });

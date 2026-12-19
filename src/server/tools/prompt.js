@@ -267,6 +267,7 @@ export function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
         '当前环境是纯文本 XML 工具桥接器。This is a text-only XML tool bridge.',
         '禁止调用平台原生 function、tool、MCP、记忆或上下文服务（包括 qingyan-context 等内置工具）。Never invoke platform-native functions, tools, MCP, or qingyan-context.',
         `所有已声明的外部工具只能通过最终回答正文中的 <${BRIDGE_CALL_TAG}> XML 调用块触发。Declared tools can ONLY be invoked by emitting <${BRIDGE_CALL_TAG}> XML blocks in the final answer.`,
+        '若需读取本地文档/代码或执行命令，仅能通过上方声明的外部工具（如 Read/Bash 等）输出 <bridge_call> 发起调用并等待工具返回结果；严禁使用 qingyan-context 或平台内置服务，也不得声称已读取未提供、未挂载或无工具权限的本地文件。',
         '',
         '可用工具签名 (TypeScript):',
         '```ts',
@@ -399,7 +400,8 @@ export function buildSilentRetryPrompt({
     failureReasons,
     toolChoice,
     sameSession = false,
-    nativeToolAttempted = false
+    nativeToolAttempted = false,
+    nativeToolLoopAborted = false
 }) {
     const normalizedReasons = (failureReasons && failureReasons.length > 0)
         ? failureReasons.map((r) => normalizeLegacyProtocolText(String(r)))
@@ -414,8 +416,10 @@ export function buildSilentRetryPrompt({
 
     const nativeCorrectionLines = nativeToolAttempted
         ? [
-            `特别纠错：你上一轮误调用了网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务），且未在回复正文中输出合法的 <${BRIDGE_CALL_TAG}> XML！`,
-            `CRITICAL: Do NOT invoke any platform-native function, tool, MCP, or qingyan-context. Declared tools can ONLY be invoked by emitting plain-text XML <${BRIDGE_CALL_TAG}> blocks in your final answer.`
+            nativeToolLoopAborted
+                ? `特别纠错：你上一轮连续多次误调用网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务）导致循环被强制中止，且未在回复正文中输出合法的 <${BRIDGE_CALL_TAG}> XML！`
+                : `特别纠错：你上一轮误调用了网页平台自带的原生工具/MCP（例如 qingyan-context 等内置上下文服务），且未在回复正文中输出合法的 <${BRIDGE_CALL_TAG}> XML！`,
+            `CRITICAL: Do NOT invoke any platform-native function, tool, MCP, or qingyan-context. Declared tools (including Read/Bash for local files) can ONLY be invoked by emitting plain-text XML <${BRIDGE_CALL_TAG}> blocks in your final answer, and wait for the external tool result without fabricating or claiming unreadable file contents.`
         ]
         : [];
 

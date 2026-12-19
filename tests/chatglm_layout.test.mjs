@@ -1256,3 +1256,215 @@ test('ChatGLM 真实 Chromium 取消加固回归：延迟出现 Stop 按钮、�
         await browser.close();
     }
 });
+
+test('ChatGLM 真实 Chromium 原生工具死循环看门狗回归：历史节点不误触发、第 3 次 qingyan-context 立即点击 Stop 停止，停止后可恢复发送下一轮', async () => {
+    const browser = await chromium.launch({
+        executablePath: '/usr/bin/chromium',
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+
+    try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await context.newPage();
+
+        // 在离线 Fixture 中预置一条包含 3 个 qingyan-context 工具节点的历史助手轮次（验证基线严格隔离历史节点）
+        const baseHtml = buildChatglmFixtureHtml({
+            initialMode: 'chat',
+            initialNetworkOn: false
+        }).replace(
+            '<div class="messages-wrapper" id="messages"></div>',
+            `<div class="messages-wrapper" id="messages">
+              <div class="chat-list__message-row" data-message-role="assistant" data-message-id="hist-msg-0" data-message-status="finish">
+                <div class="message-content-wrapper">
+                  <div class="part-bubble-container is-full-width"><div class="task-process">
+                    <div class="process-node process-node--tool" data-mcp-tool="qingyan-context">检索会话历史（旧轮次 1）</div>
+                    <div class="process-node process-node--tool" data-mcp-tool="qingyan-context">检索会话历史（旧轮次 2）</div>
+                    <div class="process-node process-node--tool" data-mcp-tool="qingyan-context">检索会话历史（旧轮次 3）</div>
+                  </div></div>
+                </div>
+              </div>
+            </div>`
+        );
+
+        let holdNextStream = false;
+        let streamAttempt = 0;
+        let pendingTimers = [];
+
+        await page.route('**/*', async (route) => {
+            const url = route.request().url();
+            if (url === `${CHATGLM_ORIGIN}/` || url === CHATGLM_ORIGIN) {
+                await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: baseHtml });
+                return;
+            }
+            if (url.startsWith(`${CHATGLM_ORIGIN}/chatglm/agent-api/chat/stream`)) {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'text/event-stream; charset=utf-8',
+                    body: makeMockSseBody('RECOVERED_NEXT_TURN_OK')
+                });
+                return;
+            }
+            await route.abort('failed');
+        });
+
+        const origPageRoute = page.route.bind(page);
+        const origPageUnroute = page.unroute.bind(page);
+        const wrappedHandlers = new Map();
+        page.route = async (matcher, handler) => {
+            const wrapped = async (route) => {
+                const proxiedRoute = new Proxy(route, {
+                    get(target, prop) {
+                        if (prop === 'continue') {
+                            return async () => {
+                                streamAttempt += 1;
+                                if (holdNextStream) {
+                                    // 在真实 Chromium DOM 中分阶段追加新助手轮次的 .process-node--tool（模拟 GLM-5.4 极致 qingyan-context 死循环）
+                                    const scheduleDomInject = (delayMs, fn) => {
+                                        const t = setTimeout(() => { fn().catch(() => { }); }, delayMs);
+                                        pendingTimers.push({ timer: t, resolve: () => { } });
+                                    };
+                                    scheduleDomInject(50, () => page.evaluate(() => {
+                                        const wrap = document.getElementById('messages');
+                                        const row = document.createElement('div');
+                                        row.className = 'chat-list__message-row';
+                                        row.setAttribute('data-message-role', 'assistant');
+                                        row.setAttribute('data-message-id', 'new-loop-msg-1');
+                                        row.innerHTML = `<div class="message-content-wrapper">
+                                          <div class="part-bubble-container is-full-width"><div class="task-process" id="liveLoopProcess">
+                                            <div class="process-node process-node--tool" data-mcp-tool="qingyan-context">↓ 检索会话历史中的文献名称 #1</div>
+                                          </div></div>
+                                        </div>`;
+                                        wrap.appendChild(row);
+                                    }));
+                                    scheduleDomInject(130, () => page.evaluate(() => {
+                                        const proc = document.getElementById('liveLoopProcess');
+                                        if (!proc) return;
+                                        const n = document.createElement('div');
+                                        n.className = 'process-node process-node--tool';
+                                        n.setAttribute('data-mcp-tool', 'qingyan-context');
+                                        n.textContent = '↓ 检索会话历史中的文献名称 #2';
+                                        proc.appendChild(n);
+                                    }));
+                                    scheduleDomInject(220, () => page.evaluate(() => {
+                                        const proc = document.getElementById('liveLoopProcess');
+                                        if (!proc) return;
+                                        const n = document.createElement('div');
+                                        n.className = 'process-node process-node--tool';
+                                        n.setAttribute('data-mcp-tool', 'qingyan-context');
+                                        n.textContent = '↓ 检索会话历史中的文献名称 #3';
+                                        proc.appendChild(n);
+                                    }));
+
+                                    await new Promise((resolve) => {
+                                        const t = setTimeout(resolve, 15000);
+                                        pendingTimers.push({ timer: t, resolve });
+                                    });
+                                    await target.fulfill({
+                                        status: 200,
+                                        contentType: 'text/event-stream; charset=utf-8',
+                                        body: makeMockSseBody('SHOULD_NOT_FINISH')
+                                    }).catch(() => { });
+                                    return;
+                                }
+                                await target.fulfill({
+                                    status: 200,
+                                    contentType: 'text/event-stream; charset=utf-8',
+                                    body: makeMockSseBody('RECOVERED_NEXT_TURN_OK')
+                                });
+                            };
+                        }
+                        const val = target[prop];
+                        return typeof val === 'function' ? val.bind(target) : val;
+                    }
+                });
+                return await handler(proxiedRoute);
+            };
+            wrappedHandlers.set(handler, wrapped);
+            return await origPageRoute(matcher, wrapped);
+        };
+        page.unroute = async (matcher, handler) => {
+            const wrapped = wrappedHandlers.get(handler) || handler;
+            wrappedHandlers.delete(handler);
+            return await origPageUnroute(matcher, wrapped);
+        };
+
+        try {
+            // 1. 仅存在历史 3 个原生工具节点、当前请求正常返回 -> 历史节点绝不误触发看门狗
+            holdNextStream = false;
+            const normalRes = await chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+                'Normal request with historical tool nodes (> 50 chars) must not trigger watchdog.',
+                [],
+                'glm-5.3-flash',
+                {
+                    skipDomFallbackDelay: true,
+                    controlClickTimeoutMs: 5000,
+                    allowNativeToolRecovery: true,
+                    nativeToolLoopThreshold: 3,
+                    nativeToolWatchIntervalMs: 40
+                }
+            );
+            assert.equal(normalRes.error, undefined);
+            assert.equal(normalRes.text, 'RECOVERED_NEXT_TURN_OK');
+            assert.equal(normalRes.nativeToolLoopAborted, undefined, '历史轮次的 3 个工具节点绝不得误触发本轮看门狗');
+
+            // 2. 当前新轮次连续出现 3 个 qingyan-context 工具节点 -> 远早于 15s waitTimeout 立即点击 Stop 停止，并返回 nativeToolLoopAborted
+            holdNextStream = true;
+            const t0 = Date.now();
+            const loopRes = await chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 15000 } } } },
+                'Native tool loop request (> 50 chars) verifying Chromium DOM watchdog clicks Stop once and aborts early.',
+                [],
+                'glm-5.3-flash',
+                {
+                    skipDomFallbackDelay: true,
+                    controlClickTimeoutMs: 5000,
+                    allowNativeToolRecovery: true,
+                    nativeToolLoopThreshold: 3,
+                    nativeToolWatchIntervalMs: 50,
+                    nativeToolWatchEvalTimeoutMs: 500
+                }
+            );
+            const elapsed = Date.now() - t0;
+            for (const item of pendingTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            pendingTimers = [];
+
+            assert.ok(elapsed < 6000, `真实 Chromium 看门狗应在远早于 15s waitTimeout 内熔断，实际 ${elapsed}ms`);
+            assert.equal(loopRes.error, undefined);
+            assert.equal(loopRes.text, '');
+            assert.equal(loopRes.nativeToolAttempted, true);
+            assert.equal(loopRes.nativeToolLoopAborted, true);
+            assert.equal(loopRes.pageCleanupConfirmed, true);
+            assert.equal(loopRes.stopResult?.clicked, true, '必须真实点击 Stop 按钮');
+            assert.equal(loopRes.stopResult?.stopped, true);
+            const probe = await page.evaluate(() => window.__PROBE__);
+            assert.equal(probe.stopClickCount, 1, 'Stop 按钮只应点击 1 次');
+            assert.equal(probe.nanEvents, 0);
+
+            // 3. Stop 清理完成后，紧接着发送下一轮请求完全恢复正常
+            holdNextStream = false;
+            const afterRes = await chatglmManifest.generate(
+                { page, config: { backend: { pool: { waitTimeout: 10000 } } } },
+                'Recovery request after native tool loop stop (> 50 chars) must succeed cleanly.',
+                [],
+                'glm-5.3-flash',
+                { skipDomFallbackDelay: true, controlClickTimeoutMs: 5000 }
+            );
+            assert.equal(afterRes.error, undefined);
+            assert.equal(afterRes.text, 'RECOVERED_NEXT_TURN_OK');
+            assert.ok(streamAttempt >= 3);
+        } finally {
+            for (const item of pendingTimers) {
+                clearTimeout(item.timer);
+                item.resolve();
+            }
+            await context.close();
+        }
+    } finally {
+        await browser.close();
+    }
+});

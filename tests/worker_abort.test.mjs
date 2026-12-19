@@ -577,3 +577,267 @@ test('5. 取消后已提交底层操作落地门禁与超时自动换页隔离�
         }
     }
 });
+
+test('6. Worker 硬 watchdog、非取消脏页自动隔离、close() 挂死有界保护与 newPage() 失败禁复用', async () => {
+    // 6a. 非取消超时/错误返回 pageCleanupConfirmed: false -> Worker 必须自动换页隔离，下一次任务拿到干净新页
+    {
+        let oldClosed = false;
+        let browserClosed = false;
+        const dirtyPage = new EventEmitter();
+        dirtyPage.name = 'dirty-timeout-page';
+        dirtyPage.isClosed = () => oldClosed;
+        dirtyPage.url = () => 'https://chatglm.cn/chat/general/stuck';
+        dirtyPage.goto = async () => { throw new Error('Renderer busy after timeout'); };
+        dirtyPage.close = async () => { oldClosed = true; dirtyPage.emit('close'); };
+
+        const freshPage = new EventEmitter();
+        freshPage.name = 'fresh-after-timeout-page';
+        freshPage.isClosed = () => false;
+        freshPage.url = () => 'about:blank';
+        freshPage.goto = async () => { };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'non-abort-dirty-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = dirtyPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => freshPage
+        };
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_timeout_dirty__') {
+                return {
+                    async generate(ctx, prompt) {
+                        if (prompt === 'first') {
+                            return { error: '请求超时', retryable: true, pageCleanupConfirmed: false };
+                        }
+                        return { text: `RECOVERED:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const r1 = await worker._executeAdapter({}, '__mock_timeout_dirty__', 'm1', 'first', [], {});
+            assert.equal(r1.error, '请求超时');
+            assert.equal(oldClosed, true, '非取消场景 pageCleanupConfirmed=false 必须触发页面隔离');
+            assert.equal(browserClosed, false, '绝不得关闭共享 Browser');
+            assert.equal(worker.busyCount, 0);
+            assert.equal(worker._activePageOwner, null);
+
+            const r2 = await worker._executeAdapter({}, '__mock_timeout_dirty__', 'm1', 'second', [], {});
+            assert.equal(r2.text, 'RECOVERED:fresh-after-timeout-page');
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+
+    // 6b. 适配器永久挂死（且 oldPage.close() 同样永不返回）-> Worker 硬 watchdog 触发、有界放弃旧页、不关共享 Browser、释放锁与 busyCount，下一排队任务在干净新页成功！
+    {
+        let browserClosed = false;
+        let closeAttempted = 0;
+        let watchdogAbortedSignal = false;
+
+        const deadlockedPage = new EventEmitter();
+        deadlockedPage.name = 'deadlocked-ipc-page';
+        deadlockedPage.isClosed = () => false;
+        deadlockedPage.url = () => 'https://chatglm.cn/';
+        deadlockedPage.goto = () => new Promise(() => { });
+        deadlockedPage.close = () => {
+            closeAttempted += 1;
+            return new Promise(() => { }); // 模拟 close() 挂死
+        };
+
+        const freshPage = new EventEmitter();
+        freshPage.name = 'fresh-after-watchdog-page';
+        freshPage.isClosed = () => false;
+        freshPage.url = () => 'about:blank';
+        freshPage.goto = async () => { };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'hard-watchdog-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = deadlockedPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => freshPage
+        };
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_deadlock_adapter__') {
+                return {
+                    async generate(ctx, prompt, _paths, _modelId, meta) {
+                        if (prompt === 'hang-forever') {
+                            meta.signal?.addEventListener('abort', () => {
+                                watchdogAbortedSignal = true;
+                            }, { once: true });
+                            return await new Promise(() => { });
+                        }
+                        return { text: `NEXT_OK:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const t0 = Date.now();
+            const pHung = worker._executeAdapter({}, '__mock_deadlock_adapter__', 'm1', 'hang-forever', [], {
+                hardTaskTimeoutMs: 120,
+                watchdogGraceMs: 60,
+                isolationCloseTimeoutMs: 80,
+                isolationDrainTimeoutMs: 60
+            });
+            const pQueued = worker._executeAdapter({}, '__mock_deadlock_adapter__', 'm1', 'follow-up', [], {});
+
+            const [rHung, rQueued] = await Promise.all([pHung, pQueued]);
+            const elapsed = Date.now() - t0;
+
+            assert.ok(elapsed < 2500, `硬 watchdog 与挂死 close() 保护应在短时间内结束，实际 ${elapsed}ms`);
+            assert.equal(watchdogAbortedSignal, true, '硬 watchdog 必须通过内部 signal 通知适配器中止');
+            assert.equal(rHung.watchdogTriggered, true);
+            assert.equal(rHung.retryable, true);
+            assert.equal(closeAttempted, 1);
+            assert.equal(browserClosed, false, 'close() 挂死时也绝不得关闭共享 Browser');
+            assert.equal(rQueued.text, 'NEXT_OK:fresh-after-watchdog-page', '排队任务必须在重建的干净标签页成功执行');
+            assert.equal(worker.busyCount, 0, '异常路径后 busyCount 必须归零');
+            assert.equal(worker._activePageOwner, null, '异常路径后页面锁必须释放');
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+
+    // 6c. 客户端取消后 stop 清理自身挂死 -> abortCleanupTimeoutMs 有界兜底隔离页面并释放锁
+    {
+        let browserClosed = false;
+        const stuckStopPage = new EventEmitter();
+        stuckStopPage.name = 'stuck-stop-page';
+        stuckStopPage.isClosed = () => false;
+        stuckStopPage.url = () => 'https://chatglm.cn/';
+        stuckStopPage.close = async () => { stuckStopPage.emit('close'); };
+
+        const cleanPage = new EventEmitter();
+        cleanPage.name = 'clean-after-stuck-stop';
+        cleanPage.isClosed = () => false;
+        cleanPage.url = () => 'about:blank';
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'stuck-stop-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = stuckStopPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => cleanPage
+        };
+
+        let enteredResolve = null;
+        const entered = new Promise((r) => { enteredResolve = r; });
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_stuck_stop__') {
+                return {
+                    async generate(ctx, prompt, _paths, _modelId, meta) {
+                        if (prompt === 'stuck-stop') {
+                            enteredResolve();
+                            // 忽略 abort，模拟 stop 清理卡死
+                            return await new Promise(() => { });
+                        }
+                        return { text: `AFTER_STUCK_STOP:${ctx.page?.name}` };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            const ac = new AbortController();
+            const pStuck = worker._executeAdapter({}, '__mock_stuck_stop__', 'm1', 'stuck-stop', [], {
+                signal: ac.signal,
+                abortCleanupTimeoutMs: 100
+            });
+            await entered;
+            ac.abort(createClientAbortError());
+            const res = await pStuck;
+            assert.equal(res.aborted, true);
+            assert.equal(worker.busyCount, 0);
+            assert.equal(worker._activePageOwner, null);
+            assert.equal(browserClosed, false);
+
+            const rNext = await worker._executeAdapter({}, '__mock_stuck_stop__', 'm1', 'next', [], {});
+            assert.equal(rNext.text, 'AFTER_STUCK_STOP:clean-after-stuck-stop');
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+
+    // 6d. newPage() 失败时：Worker 必须保持 this.page=null, initialized=false（严禁复用脏页），释放锁且不关闭共享 Browser
+    {
+        let browserClosed = false;
+        const dirtyPage = new EventEmitter();
+        dirtyPage.name = 'poisoned-unrecreatable-page';
+        dirtyPage.isClosed = () => false;
+        dirtyPage.url = () => 'https://chatglm.cn/';
+        dirtyPage.goto = async () => { throw new Error('goto failed'); };
+        dirtyPage.close = async () => { dirtyPage.emit('close'); };
+
+        const worker = new Worker({ browser: {} }, {
+            name: 'newpage-fail-test',
+            type: 'chatglm_text',
+            userDataDir: '/tmp/unused'
+        });
+        worker.initialized = true;
+        worker.page = dirtyPage;
+        worker.browser = {
+            isClosed: () => browserClosed,
+            close: async () => { browserClosed = true; },
+            newPage: async () => { throw new Error('newPage target limit reached'); }
+        };
+
+        const origGetAdapter = registry.getAdapter.bind(registry);
+        registry.getAdapter = (type) => {
+            if (type === '__mock_newpage_fail__') {
+                return {
+                    async generate() {
+                        return { error: '请求超时', retryable: true, pageCleanupConfirmed: false };
+                    }
+                };
+            }
+            return origGetAdapter(type);
+        };
+
+        try {
+            await worker._executeAdapter({}, '__mock_newpage_fail__', 'm1', 'p1', [], {});
+            assert.equal(worker.page, null, '重建失败时必须禁止保留原脏页引用');
+            assert.equal(worker.initialized, false);
+            assert.equal(browserClosed, false, '绝不得关闭共享 Browser');
+            assert.equal(worker.busyCount, 0);
+            assert.equal(worker._activePageOwner, null);
+
+            // 下次调用尝试重建仍失败时应返回明确错误，绝不复用脏页
+            const r2 = await worker._executeAdapter({}, '__mock_newpage_fail__', 'm1', 'p2', [], {});
+            assert.match(String(r2.error || ''), /重建标签页失败/);
+            assert.equal(worker.page, null);
+            assert.equal(worker.busyCount, 0);
+            assert.equal(worker._activePageOwner, null);
+        } finally {
+            registry.getAdapter = origGetAdapter;
+        }
+    }
+});

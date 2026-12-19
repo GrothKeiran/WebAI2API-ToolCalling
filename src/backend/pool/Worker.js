@@ -6,7 +6,13 @@
 import fs from 'fs';
 import { logger } from '../../utils/logger.js';
 import { initBrowserBase, createCursor } from '../engine/launcher.js';
-import { resetPageInteractionState, waitForInFlightPageOperations } from '../engine/utils.js';
+import {
+    resetPageInteractionState,
+    waitForInFlightPageOperations,
+    isPageInteractionPoisoned,
+    markPageInteractionPoisoned,
+    runWithTimeout
+} from '../engine/utils.js';
 import { registry } from '../registry.js';
 import { tryGotoWithCheck } from '../utils/page.js';
 import {
@@ -217,7 +223,11 @@ export class Worker {
      * @private
      */
     async _recreatePage() {
-        this.page = await this.browser.newPage();
+        this.page = await runWithTimeout(
+            () => this.browser.newPage(),
+            10000,
+            'CLICK_TIMEOUT(page_isolation)'
+        );
         this._setupPageRuntime(this.page);
 
         if (this._navigationHandler) {
@@ -671,16 +681,24 @@ export class Worker {
         if (this._activePageOwner !== lockToken) return false;
         const drainTimeoutMs = Number.isFinite(options.drainTimeoutMs) ? options.drainTimeoutMs : 1200;
         const gotoTimeoutMs = Number.isFinite(options.gotoTimeoutMs) ? options.gotoTimeoutMs : 3000;
+        const closeTimeoutMs = Number.isFinite(options.closeTimeoutMs) ? options.closeTimeoutMs : 4000;
+        const newPageTimeoutMs = Number.isFinite(options.newPageTimeoutMs) ? options.newPageTimeoutMs : 10000;
+        const forceRecreate = options.forceRecreate === true;
         const oldPage = this.page;
+        const pagePoisoned = oldPage ? isPageInteractionPoisoned(oldPage) : false;
 
-        const drain = oldPage
+        const drain = (oldPage && !pagePoisoned && !forceRecreate)
             ? await waitForInFlightPageOperations(oldPage, drainTimeoutMs)
-            : { drained: true, remaining: 0 };
+            : { drained: !oldPage || (!pagePoisoned && !forceRecreate), remaining: oldPage ? 1 : 0 };
 
-        // Step A: 无滞留底层操作时，优先通过 about:blank 轻量隔离并严格校验结果（绝不吞掉导航异常）
-        if (oldPage && !oldPage.isClosed?.() && drain.drained && typeof oldPage.goto === 'function') {
+        // Step A: 无毒化且无滞留底层操作时，优先通过 about:blank 轻量隔离并严格校验结果（绝不吞掉导航异常）
+        if (!forceRecreate && !pagePoisoned && oldPage && !oldPage.isClosed?.() && drain.drained && typeof oldPage.goto === 'function') {
             try {
-                await oldPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: gotoTimeoutMs });
+                await runWithTimeout(
+                    () => oldPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: gotoTimeoutMs }),
+                    gotoTimeoutMs + 500,
+                    'CLICK_TIMEOUT(page_isolation)'
+                );
                 const currentUrl = typeof oldPage.url === 'function' ? String(oldPage.url() || '') : 'about:blank';
                 if (currentUrl === 'about:blank' || currentUrl === '') {
                     resetPageInteractionState(oldPage);
@@ -690,11 +708,11 @@ export class Worker {
             } catch (navErr) {
                 logger.warn('工作池', `[${this.name}] 页面隔离导航 about:blank 失败 (${navErr.message})，升级为关闭并重建独占标签页`);
             }
-        } else if (oldPage && !oldPage.isClosed?.() && !drain.drained) {
-            logger.warn('工作池', `[${this.name}] 页面仍有 ${drain.remaining} 个未结束底层操作，升级为关闭并重建独占标签页`);
+        } else if (oldPage && !oldPage.isClosed?.() && (pagePoisoned || forceRecreate || !drain.drained)) {
+            logger.warn('工作池', `[${this.name}] 页面存在毒化或滞留操作 (poisoned=${pagePoisoned}, forceRecreate=${forceRecreate}, remaining=${drain.remaining})，升级为关闭并重建独占标签页`);
         }
 
-        // Step B: 先解除当前页面引用再关闭原独占标签页，彻底杜绝异步 close 事件竞态；并在现有 Browser/Context 上重建新标签页（严禁关闭共享 Browser/Context）
+        // Step B: 先解除当前页面引用再有界关闭原独占标签页，彻底杜绝异步 close 事件竞态；并在现有 Browser/Context 上有界重建新标签页（严禁关闭共享 Browser/Context）
         if (this.page === oldPage) {
             this.page = null;
         }
@@ -704,7 +722,13 @@ export class Worker {
             if (!oldPage || oldPage.isClosed?.() || typeof oldPage.close !== 'function') return;
             this._suppressPageCloseRecovery = true;
             try {
-                await oldPage.close().catch(() => { });
+                await runWithTimeout(
+                    () => oldPage.close(),
+                    closeTimeoutMs,
+                    'CLICK_TIMEOUT(page_isolation)'
+                ).catch((closeErr) => {
+                    logger.warn('工作池', `[${this.name}] 关闭原独占标签页超时或异常（已放弃引用，绝不关闭共享 Browser）: ${closeErr.message}`);
+                });
             } finally {
                 this._suppressPageCloseRecovery = false;
             }
@@ -714,7 +738,11 @@ export class Worker {
 
         if (this.browser && !this.browser.isClosed?.() && typeof this.browser.newPage === 'function') {
             try {
-                const newPage = await this.browser.newPage();
+                const newPage = await runWithTimeout(
+                    () => this.browser.newPage(),
+                    newPageTimeoutMs,
+                    'CLICK_TIMEOUT(page_isolation)'
+                );
                 this.page = newPage;
                 this._setupPageRuntime(newPage);
                 if (this._navigationHandler && typeof newPage.on === 'function') {
@@ -740,49 +768,60 @@ export class Worker {
      * @private
      */
     async _executeAdapter(ctx, type, modelId, prompt, paths, meta) {
-        const signal = meta?.signal || null;
-        if (signal?.aborted) {
+        const clientSignal = meta?.signal || null;
+        if (clientSignal?.aborted) {
             return createClientAbortResult();
         }
 
         let lock = null;
         try {
-            lock = await this._acquirePageExecutionLock(signal);
+            lock = await this._acquirePageExecutionLock(clientSignal);
         } catch (err) {
-            if (isClientAbortError(err, signal) || signal?.aborted) {
+            if (isClientAbortError(err, clientSignal) || clientSignal?.aborted) {
                 return createClientAbortResult();
             }
             throw err;
         }
 
         this.busyCount++;
+        const taskAbortController = new AbortController();
+        let onClientAbort = null;
+        let watchdogTimer = null;
+        let abortCleanupTimer = null;
+
         try {
-            if (signal?.aborted) {
+            if (clientSignal?.aborted) {
                 return createClientAbortResult();
             }
 
             // 检查 Worker 是否已初始化（浏览器断开或上一次页面被隔离废弃时按需恢复）
-            if (!this.initialized || !this.page || this.page.isClosed()) {
-                if (this.browser && !this.browser.isClosed?.() && typeof this.browser.newPage === 'function') {
-                    logger.info('工作池', `[${this.name}] 当前独占标签页不可用，正在现有浏览器上重建标签页...`, meta);
-                    try {
-                        await this._recreatePage();
-                    } catch (e) {
-                        logger.error('工作池', `[${this.name}] 重建标签页失败`, { error: e.message, ...meta });
-                        return { error: `Worker 重建标签页失败: ${e.message}` };
-                    }
-                } else {
-                    logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
-                    try {
-                        await this._reinit();
-                    } catch (e) {
-                        logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
-                        return { error: `Worker 重新初始化失败: ${e.message}` };
+            if (!this.initialized || !this.page || this.page.isClosed() || isPageInteractionPoisoned(this.page)) {
+                if (this.page && isPageInteractionPoisoned(this.page)) {
+                    logger.warn('工作池', `[${this.name}] 检测到残留毒化页面，任务启动前强制关闭并重建标签页...`, meta);
+                    await this._isolateExclusivePage(lock.token, { forceRecreate: true, drainTimeoutMs: 200 });
+                }
+                if (!this.initialized || !this.page || this.page.isClosed()) {
+                    if (this.browser && !this.browser.isClosed?.() && typeof this.browser.newPage === 'function') {
+                        logger.info('工作池', `[${this.name}] 当前独占标签页不可用，正在现有浏览器上重建标签页...`, meta);
+                        try {
+                            await this._recreatePage();
+                        } catch (e) {
+                            logger.error('工作池', `[${this.name}] 重建标签页失败`, { error: e.message, ...meta });
+                            return { error: `Worker 重建标签页失败: ${e.message}` };
+                        }
+                    } else {
+                        logger.info('工作池', `[${this.name}] 浏览器已断开，正在自动重新初始化...`, meta);
+                        try {
+                            await this._reinit();
+                        } catch (e) {
+                            logger.error('工作池', `[${this.name}] 重新初始化失败`, { error: e.message, ...meta });
+                            return { error: `Worker 重新初始化失败: ${e.message}` };
+                        }
                     }
                 }
             }
 
-            if (signal?.aborted) {
+            if (clientSignal?.aborted) {
                 return createClientAbortResult();
             }
 
@@ -793,7 +832,38 @@ export class Worker {
 
             logger.info('工作池', `[${this.name}] 执行任务 -> ${type}/${modelId}`, meta);
 
-            const isolateThisPage = (opts) => this._isolateExclusivePage(lock.token, opts);
+            const isolationOptions = {
+                drainTimeoutMs: Number.isFinite(meta?.isolationDrainTimeoutMs) ? meta.isolationDrainTimeoutMs : 400,
+                ...(Number.isFinite(meta?.isolationGotoTimeoutMs) ? { gotoTimeoutMs: meta.isolationGotoTimeoutMs } : {}),
+                ...(Number.isFinite(meta?.isolationCloseTimeoutMs) ? { closeTimeoutMs: meta.isolationCloseTimeoutMs } : {}),
+                ...(Number.isFinite(meta?.isolationNewPageTimeoutMs) ? { newPageTimeoutMs: meta.isolationNewPageTimeoutMs } : {})
+            };
+
+            const isolateThisPage = (opts) => this._isolateExclusivePage(lock.token, {
+                ...isolationOptions,
+                ...(opts || {})
+            });
+
+            const ensurePageClean = async ({ forceRecreate = false, res = null } = {}) => {
+                if (!this.page) return false;
+                const poisoned = isPageInteractionPoisoned(this.page);
+                const drain = poisoned
+                    ? { drained: false, remaining: 1 }
+                    : await waitForInFlightPageOperations(this.page, forceRecreate ? 200 : 1000);
+                const needsIsolation = forceRecreate || poisoned || !drain.drained || res?.pageCleanupConfirmed === false;
+                if (!needsIsolation) return true;
+
+                const isolated = await isolateThisPage({
+                    forceRecreate: forceRecreate || poisoned || !drain.drained
+                });
+                if (!isolated) {
+                    this.page = null;
+                    this.initialized = false;
+                    logger.warn('工作池', `[${this.name}] 页面清理/隔离未确认成功，已禁止复用该页面`, meta);
+                }
+                return isolated;
+            };
+
             const subContext = {
                 ...ctx,
                 page: this.page,
@@ -804,48 +874,200 @@ export class Worker {
                 recreateIsolatedPage: isolateThisPage
             };
 
-            // 扩展 meta，添加 adapter、model 及页面独占所有权令牌
+            // 扩展 meta，添加 adapter、model、内部联动 signal 及页面独占所有权令牌
             const enrichedMeta = {
                 ...meta,
+                signal: taskAbortController.signal,
                 adapter: type,
                 model: modelId,
                 pageOperationToken: lock.token,
                 isPageOwner: () => this._activePageOwner === lock.token
             };
 
-            // 传递原始 modelId，由适配器自己解析（只有适配器彻底完成停止生成、底层操作落地/隔离与监听清理后才释放锁与 busyCount）
-            const res = await adapter.generate(subContext, prompt, paths, modelId, enrichedMeta);
-            if (isClientAbortResult(res, signal) || signal?.aborted) {
-                const drain = this.page
-                    ? await waitForInFlightPageOperations(this.page, 1000)
-                    : { drained: true, remaining: 0 };
-                if (!drain.drained || res?.pageCleanupConfirmed === false) {
-                    const isolated = await isolateThisPage({ drainTimeoutMs: 400 });
-                    if (!isolated) {
-                        this.page = null;
-                        this.initialized = false;
-                        logger.warn('工作池', `[${this.name}] 取消后页面清理/隔离未确认成功，已禁止复用该页面`, meta);
+            const configuredWaitTimeout = Number.isFinite(this.globalConfig?.backend?.pool?.waitTimeout)
+                ? this.globalConfig.backend.pool.waitTimeout
+                : 120000;
+            const hardTaskTimeoutMs = Number.isFinite(meta?.hardTaskTimeoutMs) && meta.hardTaskTimeoutMs > 0
+                ? Math.floor(meta.hardTaskTimeoutMs)
+                : Math.max(configuredWaitTimeout + 90000, 180000);
+            const watchdogGraceMs = Number.isFinite(meta?.watchdogGraceMs) && meta.watchdogGraceMs >= 0
+                ? Math.floor(meta.watchdogGraceMs)
+                : 4000;
+            const abortCleanupTimeoutMs = Number.isFinite(meta?.abortCleanupTimeoutMs) && meta.abortCleanupTimeoutMs > 0
+                ? Math.floor(meta.abortCleanupTimeoutMs)
+                : 15000;
+
+            let adapterSettled = false;
+            let adapterOutcome = null;
+            let adapterPromise = null;
+            let triggerAbortCleanupTimeout = null;
+
+            const abortCleanupRace = new Promise((resolve) => {
+                triggerAbortCleanupTimeout = () => resolve({ kind: 'abort_cleanup_timeout' });
+            });
+
+            if (clientSignal) {
+                onClientAbort = () => {
+                    if (!taskAbortController.signal.aborted) {
+                        taskAbortController.abort(clientSignal.reason || createClientAbortError());
+                    }
+                    // 若客户端取消后适配器停止清理本身卡死，也在有界时间内强制兜底收尾并隔离页面
+                    if (!abortCleanupTimer && !adapterSettled) {
+                        abortCleanupTimer = setTimeout(() => {
+                            if (!adapterSettled) {
+                                triggerAbortCleanupTimeout?.();
+                            }
+                        }, abortCleanupTimeoutMs);
+                    }
+                };
+                if (clientSignal.aborted) {
+                    onClientAbort();
+                } else {
+                    clientSignal.addEventListener('abort', onClientAbort, { once: true });
+                }
+            }
+
+            // 启动适配器执行并与 Worker 级硬 watchdog 竞速（防止任意底层 IPC 死锁永久占用 Worker 锁）
+            adapterPromise = Promise.resolve()
+                .then(() => adapter.generate(subContext, prompt, paths, modelId, enrichedMeta))
+                .then(
+                    (value) => {
+                        adapterSettled = true;
+                        adapterOutcome = { ok: true, value };
+                        return { kind: 'settled', ok: true, value };
+                    },
+                    (error) => {
+                        adapterSettled = true;
+                        adapterOutcome = { ok: false, error };
+                        return { kind: 'settled', ok: false, error };
+                    }
+                );
+            // 防止 watchdog 提前返回后 adapterPromise 迟到 reject 造成 unhandledRejection
+            adapterPromise.catch(() => { });
+
+            const watchdogRace = new Promise((resolve) => {
+                watchdogTimer = setTimeout(() => {
+                    if (!adapterSettled) {
+                        resolve({ kind: 'watchdog_timeout' });
+                    }
+                }, hardTaskTimeoutMs);
+            });
+
+            const raceResult = await Promise.race([adapterPromise, watchdogRace, abortCleanupRace]);
+
+            if (raceResult.kind === 'watchdog_timeout' || raceResult.kind === 'abort_cleanup_timeout') {
+                const isClientAbortCase = raceResult.kind === 'abort_cleanup_timeout' || Boolean(clientSignal?.aborted);
+                logger.warn(
+                    '工作池',
+                    `[${this.name}] ${isClientAbortCase ? '客户端取消后停止清理超时' : `任务超过 Worker 硬看门狗 (${hardTaskTimeoutMs}ms)`}，强制中止并隔离独占标签页...`,
+                    meta
+                );
+
+                if (!taskAbortController.signal.aborted) {
+                    taskAbortController.abort(createClientAbortError(
+                        isClientAbortCase ? undefined : 'WORKER_WATCHDOG_TIMEOUT'
+                    ));
+                }
+
+                // 给适配器一个短优雅退出窗口，允许其自行点击 Stop 或结束清理
+                if (!adapterSettled && !isClientAbortCase && watchdogGraceMs > 0) {
+                    let graceTimer = null;
+                    try {
+                        await Promise.race([
+                            adapterPromise,
+                            new Promise((resolve) => { graceTimer = setTimeout(resolve, watchdogGraceMs); })
+                        ]);
+                    } finally {
+                        if (graceTimer) clearTimeout(graceTimer);
+                    }
+                }
+
+                if (!adapterSettled && this.page) {
+                    markPageInteractionPoisoned(this.page, isClientAbortCase ? 'abort_cleanup_timeout' : 'worker_watchdog_timeout');
+                }
+
+                const isolated = await ensurePageClean({
+                    forceRecreate: !adapterSettled || isPageInteractionPoisoned(this.page),
+                    res: adapterOutcome?.ok ? adapterOutcome.value : { pageCleanupConfirmed: false }
+                });
+
+                if (isClientAbortCase) {
+                    return createClientAbortResult();
+                }
+                return {
+                    error: `Worker 执行超时 (${hardTaskTimeoutMs}ms)，已强制隔离标签页以恢复服务`,
+                    retryable: true,
+                    watchdogTriggered: true,
+                    pageCleanupConfirmed: isolated
+                };
+            }
+
+            // 适配器已正常 settle
+            if (!raceResult.ok) {
+                throw raceResult.error;
+            }
+
+            const res = raceResult.value;
+            if (isClientAbortResult(res, clientSignal) || clientSignal?.aborted) {
+                await ensurePageClean({ res });
+                return createClientAbortResult();
+            }
+
+            // 非取消路径（含适配器超时/发送失败/清理未确认/页面交互毒化）同样必须检查脏页并隔离，绝不把脏页留给下一请求
+            if (
+                res?.pageCleanupConfirmed === false
+                || (this.page && isPageInteractionPoisoned(this.page))
+                || res?.error
+            ) {
+                await ensurePageClean({ res });
+            }
+
+            return res;
+        } catch (err) {
+            if (isClientAbortError(err, clientSignal) || clientSignal?.aborted) {
+                if (this.page) {
+                    const poisoned = isPageInteractionPoisoned(this.page);
+                    const drain = poisoned
+                        ? { drained: false, remaining: 1 }
+                        : await waitForInFlightPageOperations(this.page, 1000);
+                    if (poisoned || !drain.drained) {
+                        const isolated = await this._isolateExclusivePage(lock.token, {
+                            drainTimeoutMs: 400,
+                            forceRecreate: true
+                        });
+                        if (!isolated) {
+                            this.page = null;
+                            this.initialized = false;
+                        }
                     }
                 }
                 return createClientAbortResult();
             }
-            return res;
-        } catch (err) {
-            if (isClientAbortError(err, signal) || signal?.aborted) {
-                const drain = this.page
-                    ? await waitForInFlightPageOperations(this.page, 1000)
-                    : { drained: true, remaining: 0 };
-                if (!drain.drained) {
-                    const isolated = await this._isolateExclusivePage(lock.token, { drainTimeoutMs: 400 });
+
+            // 非取消未捕获异常同样校验并隔离脏页，避免异常留下毒化页面
+            if (this.page) {
+                const poisoned = isPageInteractionPoisoned(this.page);
+                const drain = poisoned
+                    ? { drained: false, remaining: 1 }
+                    : await waitForInFlightPageOperations(this.page, 600);
+                if (poisoned || !drain.drained) {
+                    const isolated = await this._isolateExclusivePage(lock.token, {
+                        drainTimeoutMs: 400,
+                        forceRecreate: true
+                    });
                     if (!isolated) {
                         this.page = null;
                         this.initialized = false;
                     }
                 }
-                return createClientAbortResult();
             }
             throw err;
         } finally {
+            if (watchdogTimer) clearTimeout(watchdogTimer);
+            if (abortCleanupTimer) clearTimeout(abortCleanupTimer);
+            if (clientSignal && onClientAbort) {
+                clientSignal.removeEventListener('abort', onClientAbort);
+            }
             this.busyCount--;
             lock.release();
         }

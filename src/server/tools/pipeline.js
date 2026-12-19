@@ -357,6 +357,7 @@ async function evaluateSingleAttempt({
     const rawText = typeof result?.text === 'string' ? result.text : '';
     const reasoning = result?.reasoning || null;
     const nativeToolAttempted = result?.nativeToolAttempted === true;
+    const nativeToolLoopAborted = result?.nativeToolLoopAborted === true;
 
     // tool_choice === "none"：明确禁止调用工具，仅剥离思考块并安全返回纯文本
     if (toolChoice?.mode === 'none') {
@@ -461,17 +462,20 @@ async function evaluateSingleAttempt({
     // 禁止通过 fast_path_plain_text 或 fallback_cleaner 误放行或由小模型凭空推测参数
     if (nativeToolAttempted) {
         const nativeFailureReasons = Array.from(new Set([
+            ...(nativeToolLoopAborted ? ['native_tool_loop_aborted'] : []),
             'native_tool_attempt_without_valid_xml',
             ...failureReasons
         ]));
         logger.warn('工具调用', '[ToolCall] native_tool_attempt_detected', {
             ...meta,
             attempt,
+            nativeToolLoopAborted,
             reasons: nativeFailureReasons
         });
         return {
             resolved: false,
             nativeToolAttempted: true,
+            nativeToolLoopAborted,
             failureReasons: nativeFailureReasons,
             cleanedText: parsed.cleanedText
         };
@@ -689,13 +693,15 @@ export async function runToolCallingPipeline({
 
         const nextAttempt = attempt + 1;
         const currentNativeAttempted = evalRes.nativeToolAttempted === true || currentResult?.nativeToolAttempted === true;
+        const currentNativeLoopAborted = evalRes.nativeToolLoopAborted === true || currentResult?.nativeToolLoopAborted === true;
         const retryPrompt = buildSilentRetryPrompt({
             basePrompt: toolContext.prompt,
             previousOutput: evalRes.cleanedText,
             failureReasons: lastFailureReasons,
             toolChoice: toolContext.toolChoice,
             sameSession: false,
-            nativeToolAttempted: currentNativeAttempted
+            nativeToolAttempted: currentNativeAttempted,
+            nativeToolLoopAborted: currentNativeLoopAborted
         });
 
         logger.info('工具调用', `[ToolCall] silent_retry_${nextAttempt}_start`, {
@@ -703,6 +709,7 @@ export async function runToolCallingPipeline({
             attempt: nextAttempt,
             maxRetries,
             nativeToolAttempted: currentNativeAttempted,
+            nativeToolLoopAborted: currentNativeLoopAborted,
             reasons: lastFailureReasons
         });
 

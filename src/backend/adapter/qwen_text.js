@@ -20,6 +20,8 @@ import {
     getRealViewport,
     getVisibleClickRect,
     resetPageInteractionState,
+    markPageInteractionPoisoned,
+    runWithTimeout,
     trackInFlightPageOperation,
     waitForInFlightPageOperations
 } from '../engine/utils.js';
@@ -462,26 +464,31 @@ export async function syncModels(context = {}) {
  * @param {import('playwright-core').Page} page
  * @returns {Promise<string|null>} 阻塞原因文案，无阻塞返回 null
  */
-export async function detectQwenBlockingDialog(page) {
+export async function detectQwenBlockingDialog(page, options = {}) {
     if (!page || typeof page.evaluate !== 'function') return null;
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 2000;
     try {
-        const result = await page.evaluate(() => {
-            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .age-confirmation-mobile-wheel'));
-            for (const d of dialogs) {
-                const text = (d.innerText || d.textContent || '').trim();
-                if (!text) continue;
-                if (/请确认你的年龄|出生于哪一年|confirm your age|year were you born/i.test(text)) {
-                    return 'AGE_VERIFICATION';
+        const result = await runWithTimeout(
+            () => page.evaluate(() => {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .age-confirmation-mobile-wheel'));
+                for (const d of dialogs) {
+                    const text = (d.innerText || d.textContent || '').trim();
+                    if (!text) continue;
+                    if (/请确认你的年龄|出生于哪一年|confirm your age|year were you born/i.test(text)) {
+                        return 'AGE_VERIFICATION';
+                    }
+                    if (/登录以继续|请先登录|sign in to continue|log in to continue/i.test(text)) {
+                        return 'LOGIN_REQUIRED';
+                    }
+                    if (/验证码|人机验证|captcha|verify you are human/i.test(text)) {
+                        return 'CAPTCHA_REQUIRED';
+                    }
                 }
-                if (/登录以继续|请先登录|sign in to continue|log in to continue/i.test(text)) {
-                    return 'LOGIN_REQUIRED';
-                }
-                if (/验证码|人机验证|captcha|verify you are human/i.test(text)) {
-                    return 'CAPTCHA_REQUIRED';
-                }
-            }
-            return null;
-        });
+                return null;
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(blocking_dialog)'
+        );
 
         if (result === 'AGE_VERIFICATION') {
             return 'Qwen 页面触发年龄确认弹窗，请先在虚拟显示器中完成登录或年龄确认';
@@ -528,7 +535,7 @@ async function readOptionModelTitle(opt) {
 async function isLocatorVisibleSafe(loc) {
     if (!loc) return false;
     if (typeof loc.isVisible === 'function') {
-        return await loc.isVisible().catch(() => false);
+        return await runWithTimeout(() => loc.isVisible(), 1200, 'CLICK_TIMEOUT(locator_visible)').catch(() => false);
     }
     return true;
 }
@@ -541,11 +548,11 @@ async function isLocatorVisibleSafe(loc) {
 async function isLocatorClickableVisible(loc) {
     if (!loc) return false;
     if (typeof loc.isVisible === 'function') {
-        const visible = await loc.isVisible().catch(() => false);
+        const visible = await runWithTimeout(() => loc.isVisible(), 1200, 'CLICK_TIMEOUT(locator_visible)').catch(() => false);
         if (!visible) return false;
     }
     if (typeof loc.boundingBox === 'function') {
-        const box = await loc.boundingBox({ timeout: 1000 }).catch(() => null);
+        const box = await runWithTimeout(() => loc.boundingBox({ timeout: 1000 }), 1400, 'CLICK_TIMEOUT(locator_box)').catch(() => null);
         if (!box || !(box.width > 0 && box.height > 0)) {
             return false;
         }
@@ -562,7 +569,7 @@ async function isLocatorClickableVisible(loc) {
 async function enumerateLocatorCandidates(group, maxItems = 12) {
     if (!group) return [];
     if (typeof group.count === 'function' && typeof group.nth === 'function') {
-        const total = await group.count().catch(() => 0);
+        const total = await runWithTimeout(() => group.count(), 1200, 'CLICK_TIMEOUT(locator_count)').catch(() => 0);
         const items = [];
         for (let i = 0; i < Math.min(total, maxItems); i++) {
             items.push(group.nth(i));
@@ -571,7 +578,7 @@ async function enumerateLocatorCandidates(group, maxItems = 12) {
     }
     if (typeof group.first === 'function') {
         const first = group.first();
-        if (first && (await first.count?.().catch(() => 0)) > 0) {
+        if (first && (await runWithTimeout(() => first.count?.(), 1200, 'CLICK_TIMEOUT(locator_count)').catch(() => 0)) > 0) {
             return [first];
         }
     }
@@ -2018,13 +2025,17 @@ export async function resolveQwenMessageInput(page, options = {}) {
  * @param {import('playwright-core').Locator|import('playwright-core').ElementHandle} target
  * @returns {Promise<boolean>}
  */
-async function isInputElementFocused(target) {
+async function isInputElementFocused(target, timeoutMs = 2000) {
     if (!target || typeof target.evaluate !== 'function') return true;
     try {
-        return await target.evaluate((el) => {
-            if (typeof document === 'undefined') return true;
-            return document.activeElement === el;
-        });
+        return await runWithTimeout(
+            () => target.evaluate((el) => {
+                if (typeof document === 'undefined') return true;
+                return document.activeElement === el;
+            }),
+            timeoutMs,
+            'CLICK_TIMEOUT(input_focus)'
+        );
     } catch {
         return false;
     }
@@ -2035,15 +2046,19 @@ async function isInputElementFocused(target) {
  * @param {import('playwright-core').Locator|import('playwright-core').ElementHandle} target
  * @returns {Promise<{ available: boolean, value: string }>}
  */
-async function readInputElementValue(target) {
+async function readInputElementValue(target, timeoutMs = 2000) {
     if (!target) return { available: false, value: '' };
     if (typeof target.evaluate === 'function') {
         try {
-            const val = await target.evaluate((el) => {
-                if (!el) return null;
-                if (typeof el.value === 'string') return el.value;
-                return typeof el.textContent === 'string' ? el.textContent : null;
-            });
+            const val = await runWithTimeout(
+                () => target.evaluate((el) => {
+                    if (!el) return null;
+                    if (typeof el.value === 'string') return el.value;
+                    return typeof el.textContent === 'string' ? el.textContent : null;
+                }),
+                timeoutMs,
+                'CLICK_TIMEOUT(input_read)'
+            );
             if (typeof val === 'string') {
                 return { available: true, value: val };
             }
@@ -2118,7 +2133,7 @@ export async function focusQwenMessageInput(page, prompt, meta = {}) {
     // 4. 校验 document.activeElement 确为目标聊天输入框（若刚点击后未获得焦点，仅尝试一次非遮挡聚焦并复核）
     let focused = await isInputElementFocused(inputTarget);
     if (!focused && typeof inputTarget.focus === 'function') {
-        await inputTarget.focus().catch(() => { });
+        await runWithTimeout(() => inputTarget.focus(), 2000, 'CLICK_TIMEOUT(input_focus)', signal).catch(() => { });
         focused = await isInputElementFocused(inputTarget);
     }
     if (!focused) {
@@ -2175,23 +2190,27 @@ export async function resolveQwenSendButton(page, options = {}) {
             if (disabledAttr !== null || ariaDisabled === 'true') return false;
         }
         if (typeof cand.evaluate === 'function') {
-            const ok = await cand.evaluate((el) => {
-                if (!el) return false;
-                if (el.disabled) return false;
-                if (el.classList?.contains('stop-button') || el.classList?.contains('disabled')) return false;
-                if (el.querySelector?.('.icon-stop')) return false;
-                const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
-                if (/停止|stop/i.test(ariaLabel)) return false;
-                const aria = (el.getAttribute?.('aria-disabled') || '').toLowerCase();
-                if (aria === 'true') return false;
-                if (typeof getComputedStyle === 'function') {
-                    const cs = getComputedStyle(el);
-                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
-                        return false;
+            const ok = await runWithTimeout(
+                () => cand.evaluate((el) => {
+                    if (!el) return false;
+                    if (el.disabled) return false;
+                    if (el.classList?.contains('stop-button') || el.classList?.contains('disabled')) return false;
+                    if (el.querySelector?.('.icon-stop')) return false;
+                    const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+                    if (/停止|stop/i.test(ariaLabel)) return false;
+                    const aria = (el.getAttribute?.('aria-disabled') || '').toLowerCase();
+                    if (aria === 'true') return false;
+                    if (typeof getComputedStyle === 'function') {
+                        const cs = getComputedStyle(el);
+                        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                            return false;
+                        }
                     }
-                }
-                return true;
-            }).catch(() => true);
+                    return true;
+                }),
+                1500,
+                'CLICK_TIMEOUT(send_check)'
+            ).catch(() => true);
             if (!ok) return false;
         }
         return true;
@@ -2237,22 +2256,26 @@ async function isQwenStopButtonActive(cand) {
         if (/^(?:发送|send|语音模式|voice(?:\s*mode)?|recording|录音)$/i.test(ariaLabel)) return false;
     }
     if (typeof cand.evaluate === 'function') {
-        const valid = await cand.evaluate((el) => {
-            if (!el || el.disabled) return false;
-            if (el.classList?.contains('send-button') || el.classList?.contains('disabled')) return false;
-            if (el.querySelector?.('.icon-send')) return false;
-            const hasStopMarker = el.classList?.contains('stop-button') || Boolean(el.querySelector?.('.icon-stop'));
-            if (!hasStopMarker) return false;
-            const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
-            if (/^(?:发送|send|语音模式|voice(?:\s*mode)?|recording|录音)$/i.test(ariaLabel)) return false;
-            if (typeof getComputedStyle === 'function') {
-                const cs = getComputedStyle(el);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
-                    return false;
+        const valid = await runWithTimeout(
+            () => cand.evaluate((el) => {
+                if (!el || el.disabled) return false;
+                if (el.classList?.contains('send-button') || el.classList?.contains('disabled')) return false;
+                if (el.querySelector?.('.icon-send')) return false;
+                const hasStopMarker = el.classList?.contains('stop-button') || Boolean(el.querySelector?.('.icon-stop'));
+                if (!hasStopMarker) return false;
+                const ariaLabel = (el.getAttribute?.('aria-label') || '').trim();
+                if (/^(?:发送|send|语音模式|voice(?:\s*mode)?|recording|录音)$/i.test(ariaLabel)) return false;
+                if (typeof getComputedStyle === 'function') {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                        return false;
+                    }
                 }
-            }
-            return true;
-        }).catch(() => false);
+                return true;
+            }),
+            1200,
+            'CLICK_TIMEOUT(stop_check)'
+        ).catch(() => false);
         if (!valid) return false;
     }
     return true;
@@ -2335,7 +2358,10 @@ export async function stopQwenGeneration(page, options = {}) {
         try {
             if (await isQwenStopButtonActive(stopBtn)) {
                 const clickBudget = Math.max(400, Math.min(1200, deadline - Date.now()));
-                logger.info('适配器', '客户端已取消，正在点击 Qwen「停止生成」按钮...', meta);
+                const triggerPrefix = meta?.stopTrigger === 'response_wait_timeout'
+                    ? '响应等待超时'
+                    : (meta?.stopTrigger === 'generate_exception' ? '生成阶段异常' : '客户端已取消');
+                logger.info('适配器', `${triggerPrefix}，正在点击 Qwen「停止生成」按钮...`, meta);
                 await safeClick(page, stopBtn, {
                     bias: 'button',
                     waitStable: false,
@@ -2376,7 +2402,11 @@ export async function stopQwenGeneration(page, options = {}) {
     let isolated = false;
     if (typeof recreateIsolatedPage === 'function') {
         try {
-            isolated = Boolean(await recreateIsolatedPage());
+            isolated = Boolean(await runWithTimeout(
+                () => recreateIsolatedPage(),
+                Math.max(4000, totalBudget * 2),
+                'CLICK_TIMEOUT(page_isolation)'
+            ));
         } catch (isoErr) {
             logger.warn('适配器', `Qwen 独占页面重建隔离抛错: ${isoErr.message}`, meta);
             isolated = false;
@@ -2388,7 +2418,11 @@ export async function stopQwenGeneration(page, options = {}) {
             isolated = false;
         } else {
             try {
-                await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 });
+                await runWithTimeout(
+                    () => page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 2500 }),
+                    3000,
+                    'CLICK_TIMEOUT(page_isolation)'
+                );
                 const currentUrl = typeof page.url === 'function' ? String(page.url() || '') : 'about:blank';
                 if (currentUrl === 'about:blank' || currentUrl === '') {
                     resetPageInteractionState(page);
@@ -2422,11 +2456,12 @@ export async function stopQwenGeneration(page, options = {}) {
  * @param {import('playwright-core').Page} page
  * @returns {Promise<{ assistantTurns: Array<object> }>}
  */
-export async function collectQwenDomSnapshot(page) {
+export async function collectQwenDomSnapshot(page, options = {}) {
     if (!page || typeof page.evaluate !== 'function') {
         return { assistantTurns: [] };
     }
-    return await page.evaluate(() => {
+    const timeoutMs = Number.isFinite(options?.timeoutMs) ? Math.max(100, options.timeoutMs) : 2500;
+    return await runWithTimeout(() => page.evaluate(() => {
         const EXCLUDED_CONTAINER_RE = /qwen-chat-thinking|thinking-and-sources|tool-status-card|search-result|web-search|citation|qwen-chat-message-user|message-input|sidebar|age-confirmation/i;
 
         const isExcludedNode = (el) => {
@@ -2481,7 +2516,7 @@ export async function collectQwenDomSnapshot(page) {
             });
 
         return { assistantTurns };
-    });
+    }), timeoutMs, 'CLICK_TIMEOUT(dom_snapshot)');
 }
 
 /**
@@ -2685,6 +2720,44 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     };
 
     let routeRegistered = false;
+    let finalResult = null;
+    const finish = (obj) => {
+        finalResult = obj;
+        return obj;
+    };
+    const unrouteTimeoutMs = Number.isFinite(meta?.unrouteTimeoutMs) && meta.unrouteTimeoutMs > 0
+        ? Math.floor(meta.unrouteTimeoutMs)
+        : 3000;
+    let stopOncePromise = null;
+    const stopQwenGenerationOnce = async (triggerReason = 'cleanup') => {
+        if (stopOncePromise) return await stopOncePromise;
+        if (typeof isPageOwner === 'function' && !isPageOwner()) {
+            return { attempted: false, clicked: false, stopped: false, isolated: false, reason: 'not_page_owner' };
+        }
+        stopOncePromise = (async () => {
+            try {
+                return await stopQwenGeneration(page, {
+                    isPageOwner,
+                    recreateIsolatedPage,
+                    streamCompleted,
+                    ...(Number.isFinite(meta?.stopBudgetMs) ? { budgetMs: meta.stopBudgetMs } : {}),
+                    ...(Number.isFinite(meta?.stopAppearBudgetMs) ? { appearBudgetMs: meta.stopAppearBudgetMs } : {}),
+                    meta: { ...meta, stopTrigger: triggerReason }
+                });
+            } catch (stopErr) {
+                logger.warn('适配器', `Qwen 停止清理异常 (${triggerReason}): ${stopErr.message}`, meta);
+                return {
+                    attempted: true,
+                    clicked: false,
+                    stopped: false,
+                    isolated: false,
+                    reason: 'stop_exception',
+                    error: stopErr.message
+                };
+            }
+        })();
+        return await stopOncePromise;
+    };
 
     try {
         throwIfAborted(signal);
@@ -2826,7 +2899,12 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
             throwIfAborted(signal);
             sendInitiated = true;
-            await trackInFlightPageOperation(page, page.keyboard.press('Enter'));
+            await runWithTimeout(
+                () => trackInFlightPageOperation(page, Promise.resolve(page.keyboard.press('Enter'))),
+                4000,
+                'CLICK_TIMEOUT(keyboard_send)',
+                signal
+            );
         }
 
         // 7.5 发送后快速检查是否被拦截器 fail-closed 中止或弹出了年龄验证/登录弹窗
@@ -2835,15 +2913,15 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             if (routeAbortReason === 'client_aborted' || signal?.aborted) {
                 throw createClientAbortError();
             }
-            return {
+            return finish({
                 error: `Qwen 请求在强制禁搜拦截阶段已安全中止 (${routeAbortReason})`,
                 retryable: false
-            };
+            });
         }
         const postBlock = await detectQwenBlockingDialog(page);
         if (postBlock) {
             logger.warn('适配器', postBlock, meta);
-            return { error: postBlock, retryable: false };
+            return finish({ error: postBlock, retryable: false });
         }
 
         logger.info('适配器', '等待 Qwen 生成结果...', meta);
@@ -2854,30 +2932,46 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             parsedResult = await responseWaiter.promise;
             streamCompleted = Boolean(parsedResult && (parsedResult.isComplete || parsedResult.isTerminalError));
         } catch (e) {
+            responseWaiter?.dispose();
             if (isClientAbortError(e, signal) || signal?.aborted) {
                 throw createClientAbortError();
             }
             if (routeAbortReason) {
-                return {
+                return finish({
                     error: `Qwen 请求在强制禁搜拦截阶段已安全中止 (${routeAbortReason})`,
                     retryable: false
-                };
+                });
             }
+            const stopResult = (sendInitiated || chatRequestObserved) && !streamCompleted
+                ? await stopQwenGenerationOnce('response_wait_timeout')
+                : null;
+            const cleanupFields = stopResult
+                ? { pageCleanupConfirmed: Boolean(stopResult.stopped), stopResult }
+                : {};
             const blockAfterTimeout = await detectQwenBlockingDialog(page);
             if (blockAfterTimeout) {
-                return { error: blockAfterTimeout, retryable: false };
+                return finish({ error: blockAfterTimeout, retryable: false, ...cleanupFields });
             }
             const pageError = normalizePageError(e, meta);
-            if (pageError) return pageError;
+            if (pageError) {
+                return finish({ ...pageError, ...cleanupFields });
+            }
+            if (stopResult) {
+                return finish({
+                    error: `等待 Qwen 响应失败: ${e.message}`,
+                    retryable: true,
+                    ...cleanupFields
+                });
+            }
             throw e;
         }
 
         throwIfAborted(signal);
         if (routeAbortReason) {
-            return {
+            return finish({
                 error: `Qwen 请求在强制禁搜拦截阶段已安全中止 (${routeAbortReason})`,
                 retryable: false
-            };
+            });
         }
 
         const diagnostics = parsedResult?.diagnostics
@@ -2895,7 +2989,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
         if (!parsedResult || parsedResult.isTerminalError || !parsedResult.isComplete) {
             logger.warn('适配器', `Qwen 响应未正常完成 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
-            return { error: `回复未完成 (${diagnostics.finishStatus})` };
+            return finish({ error: `回复未完成 (${diagnostics.finishStatus})` });
         }
 
         let textContent = parsedResult.text || '';
@@ -2930,7 +3024,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
         if (!textContent || textContent.trim() === '') {
             logger.warn('适配器', `回复内容为空 | 诊断: ${JSON.stringify(diagnostics)}`, meta);
-            return { error: '回复内容为空' };
+            return finish({ error: '回复内容为空' });
         }
 
         logger.info('适配器', `已获取 Qwen 文本内容 (${textContent.length} 字符)`, meta);
@@ -2939,7 +3033,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             logger.info('适配器', `已获取 Qwen 思考过程 (${thinkingContent.trim().length} 字符)`, meta);
             result.reasoning = thinkingContent.trim();
         }
-        return result;
+        return finish(result);
     } catch (err) {
         if (isClientAbortError(err, signal) || signal?.aborted) {
             responseWaiter?.dispose();
@@ -2947,28 +3041,8 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             let pageCleanupConfirmed = false;
 
             if (sendInitiated || chatRequestObserved) {
-                try {
-                    stopResult = await stopQwenGeneration(page, {
-                        isPageOwner,
-                        recreateIsolatedPage,
-                        streamCompleted,
-                        ...(Number.isFinite(meta?.stopBudgetMs) ? { budgetMs: meta.stopBudgetMs } : {}),
-                        ...(Number.isFinite(meta?.stopAppearBudgetMs) ? { appearBudgetMs: meta.stopAppearBudgetMs } : {}),
-                        meta
-                    });
-                    pageCleanupConfirmed = Boolean(stopResult?.stopped);
-                } catch (stopErr) {
-                    stopResult = {
-                        attempted: true,
-                        clicked: false,
-                        stopped: false,
-                        isolated: false,
-                        reason: 'stop_exception',
-                        error: stopErr.message
-                    };
-                    pageCleanupConfirmed = false;
-                    logger.warn('适配器', `Qwen 取消后停止清理异常: ${stopErr.message}`, meta);
-                }
+                stopResult = await stopQwenGenerationOnce('client_abort');
+                pageCleanupConfirmed = Boolean(stopResult?.stopped);
             } else {
                 const preDrain = await waitForInFlightPageOperations(page, 1000);
                 if (preDrain.drained) {
@@ -3009,24 +3083,47 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 });
             }
 
-            return {
+            return finish({
                 ...createClientAbortResult(),
                 pageCleanupConfirmed,
                 ...(stopResult ? { stopResult } : {})
-            };
+            });
         }
+
+        responseWaiter?.dispose();
+        const stopResult = (sendInitiated || chatRequestObserved) && !streamCompleted
+            ? await stopQwenGenerationOnce('generate_exception')
+            : null;
+        const cleanupFields = stopResult
+            ? { pageCleanupConfirmed: Boolean(stopResult.stopped), stopResult }
+            : {};
         const pageError = normalizePageError(err, meta);
-        if (pageError) return pageError;
+        if (pageError) return finish({ ...pageError, ...cleanupFields });
         logger.error('适配器', 'Qwen 生成任务失败', { ...meta, error: err.message });
-        return { error: `生成任务失败: ${err.message}` };
+        return finish({ error: `生成任务失败: ${err.message}`, ...cleanupFields });
     } finally {
         responseWaiter?.dispose();
         if (signal && typeof signal.removeEventListener === 'function') {
             signal.removeEventListener('abort', onGenerateAbort);
         }
-        // 精准解绑本次注册的拦截器，绝不调用 page.unroute('**/*')
+        // 精准解绑本次注册的拦截器（有界超时保护，绝不无限卡死 Worker 锁；超时或异常则标记页面需要隔离）
         if (routeRegistered && typeof page.unroute === 'function') {
-            await page.unroute(routeMatcher, routeHandler).catch(() => { });
+            try {
+                await runWithTimeout(
+                    () => page.unroute(routeMatcher, routeHandler),
+                    unrouteTimeoutMs,
+                    'CLICK_TIMEOUT(route_cleanup)'
+                );
+            } catch (unrouteErr) {
+                const pageClosed = typeof page?.isClosed === 'function' && page.isClosed();
+                if (!pageClosed) {
+                    logger.warn('适配器', `Qwen 路由拦截器解绑超时或失败，已标记页面需要安全隔离: ${unrouteErr.message}`, meta);
+                    markPageInteractionPoisoned(page, 'route_cleanup_timeout');
+                    if (finalResult && typeof finalResult === 'object') {
+                        finalResult.pageCleanupConfirmed = false;
+                    }
+                }
+            }
         }
     }
 }

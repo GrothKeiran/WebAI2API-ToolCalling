@@ -5,10 +5,13 @@ import {
     safeScroll,
     safeHover,
     humanType,
+    getRealViewport,
     getVisibleClickRect,
     buildSafeHumanPath,
     buildSubmenuHumanPath,
     resetPageInteractionState,
+    drainAndResetPageInteractionState,
+    isPageInteractionPoisoned,
     getPageInteractionSnapshot
 } from '../src/backend/engine/utils.js';
 import { CLIENT_ABORTED_CODE, createClientAbortError } from '../src/utils/abort.js';
@@ -847,5 +850,121 @@ test('11. verifyHit 命中检测超时或异常时必须 fail-closed（严禁伪
             /TARGET_OCCLUDED.*hit_test_timeout/
         );
         assert.equal(page.getMetrics().mouseClicks.length, 0, '移动后命中复验超时严禁继续执行 mouse.click');
+    }
+});
+
+test('12. 页面操作有界超时与交互队列毒化防死锁：viewport/queue/mouse.move/humanType 卡死均在预算内退出且不并发复用脏页', async () => {
+    // 12a. getRealViewport() 遇挂死 page.evaluate -> 有界超时后回退 viewportSize()，绝不永久阻塞
+    {
+        const hangVpPage = {
+            viewportSize: () => ({ width: 1100, height: 640 }),
+            evaluate: () => new Promise(() => { })
+        };
+        const t0 = Date.now();
+        const vp = await getRealViewport(hangVpPage, { timeoutMs: 120 });
+        const elapsed = Date.now() - t0;
+        assert.ok(elapsed < 800, `getRealViewport 应在超时预算内返回，实际 ${elapsed}ms`);
+        assert.equal(vp.width, 1100);
+        assert.equal(vp.height, 640);
+    }
+
+    // 12b. 前序交互操作永不返回 + mouse.move 挂死 -> 后续点击有界退出并标记页面毒化，resetPageInteractionState 绝不放行并发踩踏，换新页后正常恢复
+    {
+        let moveCallCount = 0;
+        const stuckPage = createMockClickPage({ humanizeCursorMode: true });
+        stuckPage.mouse.move = async () => {
+            moveCallCount += 1;
+            // 模拟底层 Camoufox/Playwright IPC 永不返回
+            return await new Promise(() => { });
+        };
+        const btn = createMockElement({ box: { x: 300, y: 260, width: 100, height: 36 } });
+
+        const p1 = safeClick(stuckPage, btn, { waitStable: false, timeout: 140, cursorSpeed: 1000 });
+        await assert.rejects(() => p1, /CLICK_TIMEOUT/);
+        assert.equal(stuckPage.getMetrics().mouseClicks.length, 0, 'mouse.move 挂死后绝不得发出迟到点击');
+
+        // 重置交互状态绝不可盲目清空 state.queue 允许与未落地旧操作并发
+        resetPageInteractionState(stuckPage);
+        const drainRes = await drainAndResetPageInteractionState(stuckPage, { timeoutMs: 120 });
+        assert.equal(drainRes.drained, false, '仍有挂死在途操作时 drain 必须报告未排空');
+        assert.equal(drainRes.poisoned, true, '排空失败必须标记页面交互已毒化');
+        assert.equal(isPageInteractionPoisoned(stuckPage), true);
+        assert.equal(getPageInteractionSnapshot(stuckPage)?.poisoned, true);
+
+        const movesBeforeSecond = moveCallCount;
+        await assert.rejects(
+            () => safeClick(stuckPage, btn, { waitStable: false, timeout: 200, cursorSpeed: 1000 }),
+            /PAGE_INTERACTION_POISONED/
+        );
+        assert.equal(moveCallCount, movesBeforeSecond, '毒化页面绝不得再次下发并发鼠标移动');
+
+        // 切至干净新页面后，拟人点击完全恢复正常（且 TARGET_OCCLUDED 仍 fail-closed）
+        const freshPage = createMockClickPage({ humanizeCursorMode: true });
+        await safeClick(freshPage, btn, { waitStable: false, timeout: 1500, cursorSpeed: 100, verifyHit: true });
+        assert.equal(freshPage.getMetrics().mouseClicks.length, 1);
+        assert.ok(freshPage.getMetrics().moves.length >= 4);
+
+        const occludedBtn = createMockElement({
+            box: { x: 300, y: 260, width: 100, height: 36 },
+            occludedBy: { tagName: 'DIV', className: 'modal-mask' }
+        });
+        await assert.rejects(
+            () => safeClick(freshPage, occludedBtn, { waitStable: false, timeout: 1000, verifyHit: true }),
+            /TARGET_OCCLUDED/
+        );
+        assert.equal(freshPage.getMetrics().mouseClicks.length, 1, 'TARGET_OCCLUDED 必须继续 fail-closed');
+    }
+
+    // 12c. serialized queue 并发场景：操作 A 挂死 -> 排队中的操作 B 在预算内报 CLICK_TIMEOUT(interaction_queue) 并标记毒化
+    {
+        let releaseFirstOp = null;
+        const slowPage = createMockClickPage({ humanizeCursorMode: true });
+        slowPage.mouse.move = async () => {
+            await new Promise((r) => { releaseFirstOp = r; });
+        };
+        const btnA = createMockElement({ box: { x: 200, y: 200, width: 80, height: 32 } });
+        const btnB = createMockElement({ box: { x: 400, y: 300, width: 80, height: 32 } });
+
+        const pA = safeClick(slowPage, btnA, { waitStable: false, timeout: 2000, cursorSpeed: 1000 });
+        await new Promise((r) => setTimeout(r, 40));
+        const t0 = Date.now();
+        await assert.rejects(
+            () => safeClick(slowPage, btnB, { waitStable: false, timeout: 120, cursorSpeed: 1000 }),
+            /CLICK_TIMEOUT\(interaction_queue\)/
+        );
+        assert.ok(Date.now() - t0 < 1000);
+        assert.equal(isPageInteractionPoisoned(slowPage), true);
+        // 清理首任务释放定时器
+        releaseFirstOp?.();
+        await pA.catch(() => { });
+    }
+
+    // 12d. humanType 遇挂死 keyboard.type -> 在 opTimeoutMs 预算内退出、标记页面毒化且无后续按键
+    {
+        const typed = [];
+        const hungTypePage = {
+            _humanizeCursorMode: false,
+            keyboard: {
+                async down() { },
+                async up() { },
+                async press() { },
+                async type(ch) {
+                    typed.push(ch);
+                    if (typed.length === 2) {
+                        return await new Promise(() => { });
+                    }
+                }
+            }
+        };
+        const t0 = Date.now();
+        await assert.rejects(
+            () => humanType(hungTypePage, null, 'abcdef', { skipFocus: true, opTimeoutMs: 120 }),
+            /CLICK_TIMEOUT\(keyboard_type\)/
+        );
+        assert.ok(Date.now() - t0 < 1200, 'humanType 遇挂死按键必须在预算内退出');
+        assert.equal(isPageInteractionPoisoned(hungTypePage), true, '挂死按键后必须标记页面毒化');
+        const countAfterTimeout = typed.length;
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(typed.length, countAfterTimeout, '超时后绝不得继续触发后续按键');
     }
 });
